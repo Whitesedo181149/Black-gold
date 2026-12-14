@@ -1,0 +1,264 @@
+{
+  "entities": {
+    "UserPublic": {
+      "title": "UserPublic",
+      "description": "Public-safe user profile summary without PII.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "photoUrl": { "type": "string", "maxLength": 100000 },
+        "verifiedStatus": { "type": "string", "enum": ["UNVERIFIED", "PENDING_OTP", "VERIFIED"] },
+        "accountStatus": { "type": "string", "enum": ["ACTIVE", "SUSPENDED"] },
+        "role": { "type": "string", "enum": ["USER", "MODERATOR", "SUPER_ADMIN"] },
+        "isAdultConfirmed": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "verifiedStatus", "accountStatus", "role", "isAdultConfirmed", "createdAt", "updatedAt"]
+    },
+    "UserPrivateProfile": {
+      "title": "UserPrivateProfile",
+      "description": "Strictly isolated PII record for an authenticated user (passwords never stored).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fullName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "mobileNumber": { "type": "string", "maxLength": 30 },
+        "dateOfBirth": { "type": "string", "maxLength": 20 },
+        "state": { "type": "string", "maxLength": 80 },
+        "city": { "type": "string", "maxLength": 80 },
+        "emailVerified": { "type": "boolean" },
+        "twoFactorEnabled": { "type": "boolean" },
+        "emailVerifiedAt": { "type": "string", "format": "date-time" },
+        "otpVerifiedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "fullName", "email", "emailVerified", "twoFactorEnabled", "updatedAt"]
+    },
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Authorized Super Admin or Moderator role assignment.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "role": { "type": "string", "enum": ["SUPER_ADMIN", "MODERATOR", "CMS_EDITOR", "AUDITOR"] },
+        "permissions": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "role", "permissions", "createdAt"]
+    },
+    "DemonstrationDraw": {
+      "title": "DemonstrationDraw",
+      "description": "Draw with entry cap and automated lifecycle.",
+      "type": "object",
+      "properties": {
+        "drawId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "description": { "type": "string", "maxLength": 1200 },
+        "prizeTitle": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "prizeDescription": { "type": "string", "maxLength": 1200 },
+        "prizeImageUrl": { "type": "string", "maxLength": 200000 },
+        "ticketPrice": { "type": "number" },
+        "currency": { "type": "string", "maxLength": 10 },
+        "maxEntries": { "type": "number" },
+        "currentEntries": { "type": "number" },
+        "startDate": { "type": "string", "maxLength": 40 },
+        "closingTime": { "type": "string", "maxLength": 60 },
+        "finalResultTime": { "type": "string", "maxLength": 60 },
+        "status": { "type": "string", "enum": ["DRAFT", "UPCOMING", "ACTIVE", "FULL", "LOCKED", "RESULT_PENDING", "COMPLETED"] },
+        "countdownEndsAtMs": { "type": "number" },
+        "auditHash": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["drawId", "name", "prizeTitle", "prizeDescription", "prizeImageUrl", "maxEntries", "currentEntries", "startDate", "status", "createdAt", "updatedAt"]
+    },
+    "DemonstrationEntry": {
+      "title": "DemonstrationEntry",
+      "description": "Unique user-draw entry record preventing duplicate entries.",
+      "type": "object",
+      "properties": {
+        "entryId": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "drawId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ticketId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["entryId", "userId", "drawId", "ticketId", "displayName", "createdAt"]
+    },
+    "Ticket": {
+      "title": "Ticket",
+      "description": "Generated draw ticket with QR verification code and payment record.",
+      "type": "object",
+      "properties": {
+        "ticketId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "drawId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "drawName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "ticketStatus": { "type": "string", "enum": ["ACTIVE", "LOCKED", "FINALIZED"] },
+        "resultStatus": { "type": "string", "enum": ["PENDING", "WINNER_1ST", "WINNER_2ND", "WINNER_3RD", "NOT_SELECTED"] },
+        "qrPayload": { "type": "string", "minLength": 10, "maxLength": 400 },
+        "ticketPrice": { "type": "number" },
+        "currency": { "type": "string", "maxLength": 10 },
+        "paymentMethod": { "type": "string", "maxLength": 40 },
+        "paymentRef": { "type": "string", "maxLength": 80 },
+        "paymentStatus": { "type": "string", "enum": ["PAID", "FREE"] },
+        "entryDate": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ticketId", "userId", "drawId", "drawName", "displayName", "ticketStatus", "resultStatus", "qrPayload", "entryDate"]
+    },
+    "DemonstrationWinner": {
+      "title": "DemonstrationWinner",
+      "description": "Published winner position (1st, 2nd, or 3rd) for a completed draw.",
+      "type": "object",
+      "properties": {
+        "winnerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "drawId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "drawName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "ticketId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "position": { "type": "number" },
+        "positionLabel": { "type": "string", "enum": ["First Demonstration Winner", "Second Demonstration Winner", "Third Demonstration Winner"] },
+        "prizeTitle": { "type": "string", "maxLength": 140 },
+        "showOnHomepage": { "type": "boolean" },
+        "auditSeed": { "type": "string", "minLength": 8, "maxLength": 128 },
+        "simulated": { "type": "boolean" },
+        "resultDate": { "type": "string", "format": "date-time" }
+      },
+      "required": ["winnerId", "drawId", "drawName", "userId", "displayName", "ticketId", "position", "positionLabel", "auditSeed", "simulated", "resultDate"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "In-app notification for a specific user or global broadcast.",
+      "type": "object",
+      "properties": {
+        "notificationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 800 },
+        "type": { "type": "string", "enum": ["INFO", "DRAW_UPDATE", "VERIFICATION", "RESULT", "ADMIN"] },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["notificationId", "userId", "title", "message", "type", "read", "createdAt"]
+    },
+    "WebsiteSettings": {
+      "title": "WebsiteSettings",
+      "description": "Dynamic CMS content and platform configuration edited from the Super Admin Panel.",
+      "type": "object",
+      "properties": {
+        "siteName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "tagline": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "logoUrl": { "type": "string", "maxLength": 500 },
+        "backgroundImageUrl": { "type": "string", "maxLength": 500 },
+        "heroHeadline": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "heroSubheadline": { "type": "string", "maxLength": 600 },
+        "aboutTitle": { "type": "string", "maxLength": 160 },
+        "aboutBody": { "type": "string", "maxLength": 4000 },
+        "footerNote": { "type": "string", "maxLength": 400 },
+        "contactEmail": { "type": "string", "maxLength": 160 },
+        "contactPhone": { "type": "string", "maxLength": 60 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["siteName", "tagline", "heroHeadline", "heroSubheadline", "updatedAt"]
+    },
+    "AdminLog": {
+      "title": "AdminLog",
+      "description": "Immutable audit log of administrative actions and system events.",
+      "type": "object",
+      "properties": {
+        "logId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorEmail": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "action": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "targetType": { "type": "string", "maxLength": 60 },
+        "targetId": { "type": "string", "maxLength": 128 },
+        "details": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["logId", "actorUid", "actorEmail", "action", "targetType", "targetId", "details", "createdAt"]
+    },
+    "SupportRequest": {
+      "title": "SupportRequest",
+      "description": "User support ticket or contact inquiry.",
+      "type": "object",
+      "properties": {
+        "requestId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "subject": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "message": { "type": "string", "minLength": 5, "maxLength": 2000 },
+        "status": { "type": "string", "enum": ["OPEN", "IN_REVIEW", "RESOLVED"] },
+        "adminReply": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["requestId", "userId", "email", "subject", "message", "status", "createdAt", "updatedAt"]
+    },
+    "TicketCounter": {
+      "title": "TicketCounter",
+      "description": "Sequential counter for BG-DEMO-XXXXXX ticket IDs.",
+      "type": "object",
+      "properties": {
+        "count": { "type": "number" }
+      },
+      "required": ["count"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserPublic" },
+      "description": "Public-safe participant identity records without PII."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateProfile" },
+      "description": "Strictly isolated PII profile subcollection."
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Admin role and permission assignments."
+    },
+    "/demonstrationDraws/{drawId}": {
+      "schema": { "$ref": "#/entities/DemonstrationDraw" },
+      "description": "Draws with capacity limits and lifecycle status."
+    },
+    "/demonstrationEntries/{entryId}": {
+      "schema": { "$ref": "#/entities/DemonstrationEntry" },
+      "description": "Unique entry constraint documents keyed by drawId_userId."
+    },
+    "/tickets/{ticketId}": {
+      "schema": { "$ref": "#/entities/Ticket" },
+      "description": "Generated draw tickets."
+    },
+    "/demonstrationWinners/{winnerId}": {
+      "schema": { "$ref": "#/entities/DemonstrationWinner" },
+      "description": "Published 1st, 2nd, and 3rd winner announcements."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "In-app notifications for users and platform announcements."
+    },
+    "/websiteSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/WebsiteSettings" },
+      "description": "Dynamic CMS content, About, Hero, SEO, and theme settings."
+    },
+    "/adminLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AdminLog" },
+      "description": "Administrative and security audit logs."
+    },
+    "/supportRequests/{requestId}": {
+      "schema": { "$ref": "#/entities/SupportRequest" },
+      "description": "User support center inquiries."
+    },
+    "/counters/{counterId}": {
+      "schema": { "$ref": "#/entities/TicketCounter" },
+      "description": "Atomic sequential counter for ticket generation."
+    }
+  }
+}

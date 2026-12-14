@@ -1,0 +1,6 @@
+{
+  "name": "BLACK GOLD",
+  "description": "BLACK GOLD — 18+ lottery-style draw platform featuring verified member access, unique QR tickets, automated draw locks, and transparent three-winner results.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

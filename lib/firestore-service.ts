@@ -1,0 +1,981 @@
+'use client';
+
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  orderBy,
+  query,
+  runTransaction,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import { db } from './firebase';
+import { handleFirestoreError, OperationType } from './firestore-errors';
+import {
+  ADMIN_BOOTSTRAP_EMAIL,
+  DEFAULT_WEBSITE_SETTINGS,
+  PREVIEW_DRAWS,
+  PREVIEW_WINNERS,
+} from './default-cms';
+import type {
+  AdminLog,
+  AdminUserRecord,
+  AppNotification,
+  DemonstrationDraw,
+  DemonstrationWinner,
+  SupportRequest,
+  TicketRecord,
+  UserPrivateProfile,
+  UserPublic,
+  WebsiteSettings,
+} from './types';
+
+export function calculateAgeFromDob(dob: string): number {
+  const birth = new Date(dob);
+  if (Number.isNaN(birth.getTime())) return 0;
+  const today = new Date();
+  let age = today.getFullYear() - birth.getFullYear();
+  const monthDiff = today.getMonth() - birth.getMonth();
+  if (monthDiff < 0 || (monthDiff === 0 && today.getDate() < birth.getDate())) {
+    age--;
+  }
+  return age;
+}
+
+export async function ensureUserDocuments(
+  uid: string,
+  email: string,
+  displayName: string,
+  emailVerified: boolean,
+  photoUrl?: string,
+): Promise<{ publicUser: UserPublic; privateProfile: UserPrivateProfile }> {
+  const publicRef = doc(db, 'users', uid);
+  const privateRef = doc(db, 'users', uid, 'private', 'profile');
+
+  try {
+    const [publicSnap, privateSnap] = await Promise.all([
+      getDoc(publicRef),
+      getDoc(privateRef),
+    ]);
+
+    let publicUser: UserPublic;
+    let privateProfile: UserPrivateProfile;
+    const isBootstrapAdmin = email.toLowerCase() === ADMIN_BOOTSTRAP_EMAIL;
+    const targetVerifiedStatus = emailVerified ? 'VERIFIED' : 'UNVERIFIED';
+
+    if (!publicSnap.exists()) {
+      const safeName = (displayName || email.split('@')[0] || 'Participant').slice(0, 80);
+      publicUser = {
+        uid,
+        displayName: safeName,
+        ...(photoUrl ? { photoUrl: photoUrl.slice(0, 500) } : {}),
+        verifiedStatus: targetVerifiedStatus,
+        accountStatus: 'ACTIVE',
+        role: 'USER', // Firestore rules enforce role == 'USER' on self-create; Admin panel checks email or /admins
+        isAdultConfirmed: false,
+      };
+      await setDoc(publicRef, {
+        ...publicUser,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      if (isBootstrapAdmin) {
+        publicUser.role = 'SUPER_ADMIN';
+      }
+    } else {
+      publicUser = publicSnap.data() as UserPublic;
+      if (emailVerified && publicUser.verifiedStatus !== 'VERIFIED') {
+        await updateDoc(publicRef, {
+          verifiedStatus: 'VERIFIED',
+          updatedAt: serverTimestamp(),
+        });
+        publicUser = { ...publicUser, verifiedStatus: 'VERIFIED' };
+      }
+      if (isBootstrapAdmin) {
+        publicUser = { ...publicUser, role: 'SUPER_ADMIN' };
+      }
+    }
+
+    if (!privateSnap.exists()) {
+      privateProfile = {
+        uid,
+        fullName: (displayName || email.split('@')[0] || 'Participant').slice(0, 120),
+        email,
+        emailVerified,
+        twoFactorEnabled: false,
+      };
+      await setDoc(privateRef, {
+        ...privateProfile,
+        ...(emailVerified ? { emailVerifiedAt: serverTimestamp() } : {}),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      privateProfile = privateSnap.data() as UserPrivateProfile;
+      if (emailVerified && !privateProfile.emailVerified) {
+        await updateDoc(privateRef, {
+          emailVerified: true,
+          emailVerifiedAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        privateProfile = { ...privateProfile, emailVerified: true };
+      }
+    }
+
+    return { publicUser, privateProfile };
+  } catch (error) {
+    return handleFirestoreError(error, OperationType.WRITE, `users/${uid}`);
+  }
+}
+
+export async function checkIsAdminUser(uid: string, email?: string | null): Promise<boolean> {
+  if (email && email.toLowerCase() === ADMIN_BOOTSTRAP_EMAIL) {
+    return true;
+  }
+  try {
+    const adminSnap = await getDoc(doc(db, 'admins', uid));
+    return adminSnap.exists();
+  } catch {
+    return false;
+  }
+}
+
+export async function fetchWebsiteSettings(): Promise<WebsiteSettings> {
+  try {
+    const snap = await getDoc(doc(db, 'websiteSettings', 'main'));
+    if (!snap.exists()) {
+      return DEFAULT_WEBSITE_SETTINGS;
+    }
+    const raw = snap.data() as Partial<WebsiteSettings>;
+    const merged: WebsiteSettings = { ...DEFAULT_WEBSITE_SETTINGS, ...raw };
+    const hasLegacyText = (val?: string) =>
+      typeof val === 'string' &&
+      /social experiment|behavioral|non-monetary research|email otp/i.test(val);
+
+    if (hasLegacyText(merged.heroSubheadline)) {
+      merged.heroSubheadline = DEFAULT_WEBSITE_SETTINGS.heroSubheadline;
+    }
+    if (hasLegacyText(merged.aboutTitle)) {
+      merged.aboutTitle = DEFAULT_WEBSITE_SETTINGS.aboutTitle;
+    }
+    if (hasLegacyText(merged.aboutBody)) {
+      merged.aboutBody = DEFAULT_WEBSITE_SETTINGS.aboutBody;
+    }
+    if (hasLegacyText(merged.footerNote)) {
+      merged.footerNote = DEFAULT_WEBSITE_SETTINGS.footerNote;
+    }
+    if (hasLegacyText(merged.seoDescription)) {
+      merged.seoDescription = DEFAULT_WEBSITE_SETTINGS.seoDescription;
+    }
+    if (hasLegacyText(merged.contactAddress) || merged.contactAddress.includes('Research Collective')) {
+      merged.contactAddress = DEFAULT_WEBSITE_SETTINGS.contactAddress;
+    }
+    if (
+      merged.contactEmail === 'experiment@blackgold-demo.org' ||
+      merged.contactEmail === 'support@blackgold-platform.org'
+    ) {
+      merged.contactEmail = DEFAULT_WEBSITE_SETTINGS.contactEmail;
+    }
+    if (
+      Array.isArray(merged.faqs) &&
+      merged.faqs.some((f) => /social experiment|gambling, betting|email otp/i.test(`${f.question} ${f.answer}`))
+    ) {
+      merged.faqs = DEFAULT_WEBSITE_SETTINGS.faqs;
+    }
+    if (
+      Array.isArray(merged.howItWorksSteps) &&
+      merged.howItWorksSteps.some((s) =>
+        /demonstration draw|demonstration pass|email otp/i.test(`${s.title} ${s.description}`),
+      )
+    ) {
+      merged.howItWorksSteps = DEFAULT_WEBSITE_SETTINGS.howItWorksSteps;
+    }
+    return merged;
+  } catch (error) {
+    console.warn('Using default website settings:', error);
+    return DEFAULT_WEBSITE_SETTINGS;
+  }
+}
+
+export async function fetchDemonstrationDraws(): Promise<DemonstrationDraw[]> {
+  try {
+    const q = query(collection(db, 'demonstrationDraws'), orderBy('startDate', 'desc'), limit(30));
+    const snap = await getDocs(q);
+    if (snap.empty) {
+      return PREVIEW_DRAWS;
+    }
+    return snap.docs.map((d) => d.data() as DemonstrationDraw);
+  } catch (error) {
+    return handleFirestoreError(error, OperationType.LIST, 'demonstrationDraws');
+  }
+}
+
+export async function fetchDemonstrationWinners(): Promise<DemonstrationWinner[]> {
+  try {
+    const q = query(collection(db, 'demonstrationWinners'), orderBy('resultDate', 'desc'), limit(60));
+    const snap = await getDocs(q);
+    if (snap.empty) {
+      return PREVIEW_WINNERS;
+    }
+    return snap.docs.map((d) => d.data() as DemonstrationWinner);
+  } catch (error) {
+    return handleFirestoreError(error, OperationType.LIST, 'demonstrationWinners');
+  }
+}
+
+export async function fetchUserTickets(uid: string): Promise<TicketRecord[]> {
+  try {
+    const q = query(collection(db, 'tickets'), where('userId', '==', uid), limit(100));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as TicketRecord);
+  } catch (error) {
+    return handleFirestoreError(error, OperationType.LIST, 'tickets');
+  }
+}
+
+export async function fetchUserNotifications(uid: string): Promise<AppNotification[]> {
+  try {
+    const userQ = query(collection(db, 'notifications'), where('userId', '==', uid), limit(50));
+    const allQ = query(collection(db, 'notifications'), where('userId', '==', 'ALL'), limit(25));
+    const [userSnap, allSnap] = await Promise.all([getDocs(userQ), getDocs(allQ)]);
+    const merged = [
+      ...userSnap.docs.map((d) => d.data() as AppNotification),
+      ...allSnap.docs.map((d) => d.data() as AppNotification),
+    ];
+    return merged;
+  } catch (error) {
+    return handleFirestoreError(error, OperationType.LIST, 'notifications');
+  }
+}
+
+export async function markNotificationRead(notificationId: string): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'notifications', notificationId), { read: true });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `notifications/${notificationId}`);
+  }
+}
+
+export async function updateUserProfileDetails(
+  uid: string,
+  payload: {
+    displayName: string;
+    fullName: string;
+    mobileNumber: string;
+    dateOfBirth: string;
+    state: string;
+    city: string;
+    photoUrl?: string;
+    twoFactorEnabled?: boolean;
+  },
+): Promise<{ isAdult: boolean }> {
+  const age = payload.dateOfBirth ? calculateAgeFromDob(payload.dateOfBirth) : 0;
+  if (payload.dateOfBirth && age < 18) {
+    throw new Error('Only adults aged 18 years or older are eligible to participate.');
+  }
+  const isAdult = age >= 18;
+  try {
+    const batch = writeBatch(db);
+    const publicPatch: Record<string, unknown> = {
+      displayName: payload.displayName.trim().slice(0, 80),
+      isAdultConfirmed: isAdult,
+      updatedAt: serverTimestamp(),
+    };
+    if (typeof payload.photoUrl === 'string' && payload.photoUrl.length <= 100000) {
+      publicPatch.photoUrl = payload.photoUrl;
+    }
+    batch.update(doc(db, 'users', uid), publicPatch);
+    batch.update(doc(db, 'users', uid, 'private', 'profile'), {
+      fullName: payload.fullName.trim().slice(0, 120),
+      mobileNumber: payload.mobileNumber.trim().slice(0, 30),
+      dateOfBirth: payload.dateOfBirth.trim().slice(0, 20),
+      state: payload.state.trim().slice(0, 80),
+      city: payload.city.trim().slice(0, 80),
+      ...(typeof payload.twoFactorEnabled === 'boolean'
+        ? { twoFactorEnabled: payload.twoFactorEnabled }
+        : {}),
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
+    return { isAdult };
+  } catch (error) {
+    return handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
+  }
+}
+
+// Legacy custom OTP helpers removed in favor of Firebase Authentication Email Verification.
+
+export interface TicketPaymentInput {
+  method: string;
+  ref: string;
+  amount: number;
+  currency: string;
+}
+
+export async function enterDemonstrationDraw(
+  uid: string,
+  drawId: string,
+  displayName: string,
+  payment?: TicketPaymentInput,
+): Promise<{ ticket: TicketRecord; drawClosedAutomatically: boolean }> {
+  const safeDisplayName = (displayName || 'Participant').trim().slice(0, 80);
+  const drawRef = doc(db, 'demonstrationDraws', drawId);
+  const entryId = `${drawId}_${uid}`;
+  const entryRef = doc(db, 'demonstrationEntries', entryId);
+  const counterRef = doc(db, 'counters', 'tickets');
+
+  try {
+    const outcome = await runTransaction(db, async (tx) => {
+      const [drawSnap, existingEntrySnap, counterSnap] = await Promise.all([
+        tx.get(drawRef),
+        tx.get(entryRef),
+        tx.get(counterRef),
+      ]);
+
+      if (!drawSnap.exists()) {
+        throw new Error('Draw not found. Ask an Admin to initialize live draws.');
+      }
+      if (existingEntrySnap.exists()) {
+        throw new Error('You already have a ticket for this draw.');
+      }
+
+      const draw = drawSnap.data() as DemonstrationDraw;
+      if (draw.status !== 'ACTIVE') {
+        throw new Error(`This draw is currently ${draw.status} and not accepting entries.`);
+      }
+      if (draw.currentEntries >= draw.maxEntries) {
+        throw new Error('This draw has reached its maximum ticket capacity.');
+      }
+
+      const expectedPrice = typeof draw.ticketPrice === 'number' ? draw.ticketPrice : 0;
+      const expectedCurrency = draw.currency || 'INR';
+      const paidAmount = typeof payment?.amount === 'number' ? payment.amount : 0;
+      if (expectedPrice > 0 && paidAmount < expectedPrice) {
+        throw new Error(
+          `Full ticket payment of ${expectedCurrency} ${expectedPrice} is required to generate this ticket.`,
+        );
+      }
+
+      const prevCount = counterSnap.exists() ? Number(counterSnap.data().count || 0) : 0;
+      const nextCount = prevCount + 1;
+      const ticketId = `BG-DEMO-${String(nextCount).padStart(6, '0')}`;
+      const ticketRef = doc(db, 'tickets', ticketId);
+
+      const newEntries = draw.currentEntries + 1;
+      const reachedLimit = newEntries >= draw.maxEntries;
+      const countdownEndsAtMs = reachedLimit ? Date.now() + 2 * 60 * 60 * 1000 : draw.countdownEndsAtMs;
+
+      if (counterSnap.exists()) {
+        tx.update(counterRef, { count: nextCount });
+      } else {
+        tx.set(counterRef, { count: 1 });
+      }
+
+      const drawUpdate: Record<string, unknown> = {
+        currentEntries: newEntries,
+        status: reachedLimit ? 'RESULT_PENDING' : 'ACTIVE',
+        updatedAt: serverTimestamp(),
+      };
+      if (reachedLimit) {
+        drawUpdate.lockedAt = serverTimestamp();
+        drawUpdate.countdownEndsAtMs = countdownEndsAtMs;
+      }
+      tx.update(drawRef, drawUpdate);
+
+      tx.set(entryRef, {
+        entryId,
+        userId: uid,
+        drawId,
+        ticketId,
+        displayName: safeDisplayName,
+        createdAt: serverTimestamp(),
+      });
+
+      const qrPayload = JSON.stringify({
+        platform: 'BLACK_GOLD',
+        ticketId,
+        drawId,
+        amount: expectedPrice,
+        currency: expectedCurrency,
+        issuedAt: new Date().toISOString(),
+      });
+
+      const paymentRef =
+        payment?.ref?.trim().slice(0, 80) ||
+        (expectedPrice > 0 ? `PAY-${ticketId}` : `FREE-${ticketId}`);
+      const paymentMethod =
+        payment?.method?.trim().slice(0, 40) || (expectedPrice > 0 ? 'UPI' : 'FREE');
+
+      const ticketRecord: TicketRecord = {
+        ticketId,
+        userId: uid,
+        drawId,
+        drawName: draw.name,
+        displayName: safeDisplayName,
+        ticketStatus: 'ACTIVE',
+        resultStatus: 'PENDING',
+        qrPayload,
+        ticketPrice: expectedPrice,
+        currency: expectedCurrency,
+        paymentMethod,
+        paymentRef,
+        paymentStatus: expectedPrice > 0 ? 'PAID' : 'FREE',
+      };
+
+      tx.set(ticketRef, {
+        ...ticketRecord,
+        entryDate: serverTimestamp(),
+      });
+
+      return { ticket: ticketRecord, drawClosedAutomatically: reachedLimit };
+    });
+
+    // Best-effort user notification
+    const notifId = `ntf-${Date.now()}-${uid.slice(0, 8)}`;
+    await setDoc(doc(db, 'notifications', notifId), {
+      notificationId: notifId,
+      userId: uid,
+      title: outcome.drawClosedAutomatically
+        ? 'Ticket Purchased & Draw Capacity Reached'
+        : 'Ticket Purchased & Confirmed',
+      message: outcome.drawClosedAutomatically
+        ? `Ticket ${outcome.ticket.ticketId} generated. Draw ${drawId} reached 100% capacity and entered the 2-hour verification countdown.`
+        : `Your ticket ${outcome.ticket.ticketId} for ${outcome.ticket.drawName} is confirmed.`,
+      type: 'DRAW_UPDATE',
+      read: false,
+      createdAt: serverTimestamp(),
+    });
+
+    return outcome;
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message.includes('already have a ticket') ||
+        error.message.includes('not found') ||
+        error.message.includes('currently') ||
+        error.message.includes('maximum') ||
+        error.message.includes('payment'))
+    ) {
+      throw error;
+    }
+    return handleFirestoreError(error, OperationType.WRITE, `demonstrationDraws/${drawId}`);
+  }
+}
+
+export async function submitSupportRequest(
+  uid: string,
+  email: string,
+  subject: string,
+  message: string,
+): Promise<string> {
+  const requestId = `sup-${Date.now()}-${uid.slice(0, 6)}`;
+  try {
+    await setDoc(doc(db, 'supportRequests', requestId), {
+      requestId,
+      userId: uid,
+      email,
+      subject: subject.trim().slice(0, 160),
+      message: message.trim().slice(0, 2000),
+      status: 'OPEN',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return requestId;
+  } catch (error) {
+    return handleFirestoreError(error, OperationType.CREATE, `supportRequests/${requestId}`);
+  }
+}
+
+export async function fetchUserSupportRequests(uid: string): Promise<SupportRequest[]> {
+  try {
+    const q = query(collection(db, 'supportRequests'), where('userId', '==', uid), limit(30));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as SupportRequest);
+  } catch (error) {
+    return handleFirestoreError(error, OperationType.LIST, 'supportRequests');
+  }
+}
+
+// --- Admin Operations ---
+
+export async function logAdminAction(
+  actorUid: string,
+  actorEmail: string,
+  action: string,
+  targetType: string,
+  targetId: string,
+  details: string,
+): Promise<void> {
+  const logId = `log-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  try {
+    await setDoc(doc(db, 'adminLogs', logId), {
+      logId,
+      actorUid,
+      actorEmail,
+      action: action.slice(0, 120),
+      targetType: targetType.slice(0, 60),
+      targetId: targetId.slice(0, 128),
+      details: details.slice(0, 1000),
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    console.error('Failed to record admin log:', error);
+  }
+}
+
+export async function seedInitialPlatformData(actorUid: string, actorEmail: string): Promise<void> {
+  try {
+    const batch = writeBatch(db);
+
+    batch.set(doc(db, 'websiteSettings', 'main'), {
+      ...DEFAULT_WEBSITE_SETTINGS,
+      updatedAt: serverTimestamp(),
+    });
+
+    const counterRef = doc(db, 'counters', 'tickets');
+    const counterSnap = await getDoc(counterRef);
+    if (!counterSnap.exists()) {
+      batch.set(counterRef, { count: 14900 });
+    }
+
+    for (const draw of PREVIEW_DRAWS) {
+      batch.set(doc(db, 'demonstrationDraws', draw.drawId), {
+        ...draw,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    for (const win of PREVIEW_WINNERS) {
+      batch.set(doc(db, 'demonstrationWinners', win.winnerId), {
+        ...win,
+        resultDate: serverTimestamp(),
+      });
+    }
+
+    await batch.commit();
+    await logAdminAction(
+      actorUid,
+      actorEmail,
+      'SEED_PLATFORM_DATA',
+      'SYSTEM',
+      'initial-seed',
+      'Initialized CMS settings, sequential ticket counter, 3 demonstration draws, and founding simulated winners.',
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, 'websiteSettings/main');
+  }
+}
+
+export async function saveWebsiteSettings(
+  settings: WebsiteSettings,
+  actorUid: string,
+  actorEmail: string,
+): Promise<void> {
+  try {
+    await setDoc(doc(db, 'websiteSettings', 'main'), {
+      ...settings,
+      updatedAt: serverTimestamp(),
+    });
+    await logAdminAction(
+      actorUid,
+      actorEmail,
+      'UPDATE_CMS_SETTINGS',
+      'websiteSettings',
+      'main',
+      `Updated CMS configuration (${settings.siteName}).`,
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, 'websiteSettings/main');
+  }
+}
+
+export async function saveDemonstrationDraw(
+  draw: DemonstrationDraw,
+  actorUid: string,
+  actorEmail: string,
+  isNew: boolean,
+): Promise<void> {
+  try {
+    const ref = doc(db, 'demonstrationDraws', draw.drawId);
+    const parsedCloseMs = draw.closingTime ? Date.parse(draw.closingTime) : NaN;
+    const computedCountdown =
+      draw.countdownEndsAtMs ?? (!Number.isNaN(parsedCloseMs) ? parsedCloseMs : undefined);
+
+    const payload: Record<string, unknown> = {
+      drawId: draw.drawId,
+      name: draw.name,
+      description: draw.description ?? '',
+      prizeTitle: draw.prizeTitle,
+      prizeDescription: draw.prizeDescription,
+      prizeImageUrl: draw.prizeImageUrl,
+      ticketPrice: typeof draw.ticketPrice === 'number' ? draw.ticketPrice : 199,
+      currency: draw.currency || 'INR',
+      maxEntries: draw.maxEntries,
+      currentEntries: draw.currentEntries,
+      startDate: draw.startDate,
+      ...(draw.closingTime ? { closingTime: draw.closingTime } : {}),
+      ...(draw.finalResultTime ? { finalResultTime: draw.finalResultTime } : {}),
+      status: draw.status,
+      ...(computedCountdown ? { countdownEndsAtMs: computedCountdown } : {}),
+      ...(draw.auditHash ? { auditHash: draw.auditHash } : {}),
+      updatedAt: serverTimestamp(),
+    };
+
+    if (isNew) {
+      await setDoc(ref, {
+        ...payload,
+        createdAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, payload);
+    }
+    await logAdminAction(
+      actorUid,
+      actorEmail,
+      isNew ? 'CREATE_DRAW' : 'UPDATE_DRAW',
+      'demonstrationDraws',
+      draw.drawId,
+      `${isNew ? 'Created' : 'Updated'} draw "${draw.name}" (Price: ${payload.currency} ${payload.ticketPrice}, ${draw.status}, ${draw.currentEntries}/${draw.maxEntries}).`,
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `demonstrationDraws/${draw.drawId}`);
+  }
+}
+
+export async function deleteDemonstrationDraw(
+  drawId: string,
+  actorUid: string,
+  actorEmail: string,
+): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'demonstrationDraws', drawId));
+    await logAdminAction(
+      actorUid,
+      actorEmail,
+      'DELETE_DRAW',
+      'demonstrationDraws',
+      drawId,
+      `Deleted demonstration draw ${drawId}.`,
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `demonstrationDraws/${drawId}`);
+  }
+}
+
+export async function adminFetchAllUsers(): Promise<
+  Array<{ pub: UserPublic; priv?: UserPrivateProfile }>
+> {
+  try {
+    const q = query(collection(db, 'users'), limit(100));
+    const snap = await getDocs(q);
+    const results = await Promise.all(
+      snap.docs.map(async (d) => {
+        const pub = d.data() as UserPublic;
+        try {
+          const privSnap = await getDoc(doc(db, 'users', pub.uid, 'private', 'profile'));
+          return {
+            pub,
+            priv: privSnap.exists() ? (privSnap.data() as UserPrivateProfile) : undefined,
+          };
+        } catch {
+          return { pub };
+        }
+      }),
+    );
+    return results;
+  } catch (error) {
+    return handleFirestoreError(error, OperationType.LIST, 'users');
+  }
+}
+
+export async function adminUpdateUserStatus(
+  targetUid: string,
+  accountStatus: 'ACTIVE' | 'SUSPENDED',
+  verifiedStatus: 'UNVERIFIED' | 'PENDING_OTP' | 'VERIFIED',
+  actorUid: string,
+  actorEmail: string,
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'users', targetUid), {
+      accountStatus,
+      verifiedStatus,
+      updatedAt: serverTimestamp(),
+    });
+    await logAdminAction(
+      actorUid,
+      actorEmail,
+      'UPDATE_USER_STATUS',
+      'users',
+      targetUid,
+      `Set accountStatus=${accountStatus}, verifiedStatus=${verifiedStatus}.`,
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${targetUid}`);
+  }
+}
+
+export async function adminFetchAllTickets(): Promise<TicketRecord[]> {
+  try {
+    const q = query(collection(db, 'tickets'), limit(150));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as TicketRecord);
+  } catch (error) {
+    return handleFirestoreError(error, OperationType.LIST, 'tickets');
+  }
+}
+
+export async function adminFetchDrawTickets(drawId: string): Promise<TicketRecord[]> {
+  try {
+    const q = query(collection(db, 'tickets'), where('drawId', '==', drawId), limit(500));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as TicketRecord);
+  } catch (error) {
+    return handleFirestoreError(error, OperationType.LIST, 'tickets');
+  }
+}
+
+export async function adminPublishSimulatedWinners(
+  drawId: string,
+  winners: Omit<DemonstrationWinner, 'resultDate'>[],
+  auditHash: string,
+  actorUid: string,
+  actorEmail: string,
+  defaultPrizeTitle?: string,
+): Promise<void> {
+  try {
+    const batch = writeBatch(db);
+    for (const w of winners) {
+      const winnerDoc: Record<string, unknown> = {
+        ...w,
+        prizeTitle: w.prizeTitle || defaultPrizeTitle || '',
+        showOnHomepage: typeof w.showOnHomepage === 'boolean' ? w.showOnHomepage : true,
+        resultDate: serverTimestamp(),
+      };
+      batch.set(doc(db, 'demonstrationWinners', w.winnerId), winnerDoc);
+      const resultStatus =
+        w.position === 1 ? 'WINNER_1ST' : w.position === 2 ? 'WINNER_2ND' : 'WINNER_3RD';
+      // Update winning ticket if it exists in Firestore
+      const ticketSnap = await getDoc(doc(db, 'tickets', w.ticketId));
+      if (ticketSnap.exists()) {
+        batch.update(doc(db, 'tickets', w.ticketId), {
+          ticketStatus: 'FINALIZED',
+          resultStatus,
+        });
+      }
+    }
+
+    batch.update(doc(db, 'demonstrationDraws', drawId), {
+      status: 'COMPLETED',
+      auditHash,
+      updatedAt: serverTimestamp(),
+    });
+
+    const notifId = `ntf-res-${drawId}-${Date.now()}`;
+    batch.set(doc(db, 'notifications', notifId), {
+      notificationId: notifId,
+      userId: 'ALL',
+      title: `Draw Results Announced: ${drawId}`,
+      message: `Verified 1st, 2nd & 3rd position winners have been announced for ${drawId}. Audit Hash: ${auditHash.slice(0, 16)}...`,
+      type: 'RESULT',
+      read: false,
+      createdAt: serverTimestamp(),
+    });
+
+    await batch.commit();
+    await logAdminAction(
+      actorUid,
+      actorEmail,
+      'PUBLISH_WINNERS',
+      'demonstrationDraws',
+      drawId,
+      `Published ${winners.length} verified winners. AuditHash=${auditHash}.`,
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `demonstrationWinners`);
+  }
+}
+
+export async function adminSaveCustomWinner(
+  winner: Omit<DemonstrationWinner, 'resultDate'>,
+  actorUid: string,
+  actorEmail: string,
+): Promise<void> {
+  try {
+    await setDoc(doc(db, 'demonstrationWinners', winner.winnerId), {
+      ...winner,
+      showOnHomepage: typeof winner.showOnHomepage === 'boolean' ? winner.showOnHomepage : true,
+      resultDate: serverTimestamp(),
+    });
+    const ticketSnap = await getDoc(doc(db, 'tickets', winner.ticketId));
+    if (ticketSnap.exists()) {
+      const resultStatus =
+        winner.position === 1
+          ? 'WINNER_1ST'
+          : winner.position === 2
+            ? 'WINNER_2ND'
+            : 'WINNER_3RD';
+      await updateDoc(doc(db, 'tickets', winner.ticketId), {
+        ticketStatus: 'FINALIZED',
+        resultStatus,
+      });
+    }
+    await logAdminAction(
+      actorUid,
+      actorEmail,
+      'ANNOUNCE_CUSTOM_WINNER',
+      'demonstrationWinners',
+      winner.winnerId,
+      `Announced Position #${winner.position} (${winner.displayName} / ${winner.ticketId}) for ${winner.drawId}.`,
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `demonstrationWinners/${winner.winnerId}`);
+  }
+}
+
+export async function adminToggleWinnerHomepage(
+  winnerId: string,
+  showOnHomepage: boolean,
+  actorUid: string,
+  actorEmail: string,
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'demonstrationWinners', winnerId), {
+      showOnHomepage,
+    });
+    await logAdminAction(
+      actorUid,
+      actorEmail,
+      'TOGGLE_HOMEPAGE_WINNER',
+      'demonstrationWinners',
+      winnerId,
+      `Set showOnHomepage=${showOnHomepage} for ${winnerId}.`,
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `demonstrationWinners/${winnerId}`);
+  }
+}
+
+export async function adminDeleteWinner(
+  winnerId: string,
+  actorUid: string,
+  actorEmail: string,
+): Promise<void> {
+  try {
+    await deleteDoc(doc(db, 'demonstrationWinners', winnerId));
+    await logAdminAction(
+      actorUid,
+      actorEmail,
+      'DELETE_WINNER',
+      'demonstrationWinners',
+      winnerId,
+      `Deleted winner record ${winnerId}.`,
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, `demonstrationWinners/${winnerId}`);
+  }
+}
+
+export async function adminFetchLogsAndSupport() {
+  try {
+    const [logsSnap, supportSnap, adminsSnap] = await Promise.all([
+      getDocs(query(collection(db, 'adminLogs'), orderBy('createdAt', 'desc'), limit(100))),
+      getDocs(query(collection(db, 'supportRequests'), limit(100))),
+      getDocs(query(collection(db, 'admins'), limit(50))),
+    ]);
+    return {
+      logs: logsSnap.docs.map((d) => d.data() as AdminLog),
+      supportRequests: supportSnap.docs.map((d) => d.data() as SupportRequest),
+      admins: adminsSnap.docs.map((d) => d.data() as AdminUserRecord),
+    };
+  } catch (error) {
+    return handleFirestoreError(error, OperationType.LIST, 'adminLogs');
+  }
+}
+
+export async function adminBroadcastNotification(
+  userId: string,
+  title: string,
+  message: string,
+  type: AppNotification['type'],
+  actorUid: string,
+  actorEmail: string,
+): Promise<void> {
+  const notificationId = `ntf-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  try {
+    await setDoc(doc(db, 'notifications', notificationId), {
+      notificationId,
+      userId: userId.trim() || 'ALL',
+      title: title.trim().slice(0, 140),
+      message: message.trim().slice(0, 800),
+      type,
+      read: false,
+      createdAt: serverTimestamp(),
+    });
+    await logAdminAction(
+      actorUid,
+      actorEmail,
+      'SEND_NOTIFICATION',
+      'notifications',
+      notificationId,
+      `Sent ${type} notification to ${userId || 'ALL'}: ${title}`,
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, `notifications/${notificationId}`);
+  }
+}
+
+export async function adminResolveSupportRequest(
+  requestId: string,
+  status: SupportRequest['status'],
+  adminReply: string,
+  actorUid: string,
+  actorEmail: string,
+): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'supportRequests', requestId), {
+      status,
+      adminReply: adminReply.trim().slice(0, 2000),
+      updatedAt: serverTimestamp(),
+    });
+    await logAdminAction(
+      actorUid,
+      actorEmail,
+      'UPDATE_SUPPORT_REQUEST',
+      'supportRequests',
+      requestId,
+      `Updated status=${status}.`,
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `supportRequests/${requestId}`);
+  }
+}
+
+export async function adminSaveAdminRole(
+  record: AdminUserRecord,
+  actorUid: string,
+  actorEmail: string,
+): Promise<void> {
+  try {
+    await setDoc(doc(db, 'admins', record.uid), {
+      ...record,
+      createdAt: serverTimestamp(),
+    });
+    await logAdminAction(
+      actorUid,
+      actorEmail,
+      'ASSIGN_ADMIN_ROLE',
+      'admins',
+      record.uid,
+      `Assigned role ${record.role} to ${record.email}.`,
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, `admins/${record.uid}`);
+  }
+}

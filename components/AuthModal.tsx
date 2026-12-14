@@ -1,0 +1,895 @@
+'use client';
+
+import { useEffect, useState } from 'react';
+import {
+  AlertCircle,
+  ArrowLeft,
+  Camera,
+  CheckCircle2,
+  Eye,
+  EyeOff,
+  KeyRound,
+  MailCheck,
+  RefreshCw,
+  Send,
+  ShieldCheck,
+  Trash2,
+  UserCheck,
+  X,
+} from 'lucide-react';
+import { motion, AnimatePresence } from 'motion/react';
+import { usePlatform } from './PlatformProvider';
+import {
+  calculateAgeFromDob,
+  updateUserProfileDetails,
+} from '@/lib/firestore-service';
+import { compressImageFile } from '@/lib/image-compress';
+import { formatFirebaseAuthError } from '@/lib/firebase';
+import { DEFAULT_LOGO_URL } from '@/lib/default-cms';
+
+type ModalScreen = 'signin' | 'register' | 'forgot' | 'verify' | 'verified_success' | 'profile';
+
+export function AuthModal() {
+  const {
+    user,
+    isEmailVerified,
+    publicUser,
+    privateProfile,
+    settings,
+    authModalOpen,
+    authModalMode,
+    closeAuthModal,
+    handleGoogleSignIn,
+    handleEmailSignIn,
+    handleEmailRegister,
+    handleResendVerification,
+    handleCheckEmailVerification,
+    handleForgotPassword,
+    handleSignOut,
+    refreshUserData,
+  } = usePlatform();
+
+  const [screenOverride, setScreenOverride] = useState<ModalScreen | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [info, setInfo] = useState('');
+
+  // Sign-In / Registration / Reset fields
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [regFullName, setRegFullName] = useState('');
+  const [regEmail, setRegEmail] = useState('');
+  const [regPassword, setRegPassword] = useState('');
+  const [regConfirmPassword, setRegConfirmPassword] = useState('');
+  const [resetEmail, setResetEmail] = useState('');
+  const [cooldownLeft, setCooldownLeft] = useState(0);
+  const [showLoginPw, setShowLoginPw] = useState(false);
+  const [showRegPw, setShowRegPw] = useState(false);
+  const [showRegConfirmPw, setShowRegConfirmPw] = useState(false);
+
+  // 18+ Profile completion overrides
+  const [profileEdits, setProfileEdits] = useState<{
+    fullName?: string;
+    displayName?: string;
+    mobileNumber?: string;
+    dateOfBirth?: string;
+    stateName?: string;
+    city?: string;
+    photoUrl?: string;
+  }>({});
+
+  const derivedScreen: ModalScreen = !user
+    ? authModalMode === 'register'
+      ? 'register'
+      : authModalMode === 'forgot'
+        ? 'forgot'
+        : 'signin'
+    : !isEmailVerified
+      ? 'verify'
+      : 'profile';
+
+  const screen = screenOverride ?? derivedScreen;
+
+  const fullName = profileEdits.fullName ?? privateProfile?.fullName ?? user?.displayName ?? '';
+  const displayName = profileEdits.displayName ?? publicUser?.displayName ?? '';
+  const mobileNumber = profileEdits.mobileNumber ?? privateProfile?.mobileNumber ?? '';
+  const dateOfBirth = profileEdits.dateOfBirth ?? privateProfile?.dateOfBirth ?? '';
+  const stateName = profileEdits.stateName ?? privateProfile?.state ?? '';
+  const city = profileEdits.city ?? privateProfile?.city ?? '';
+  const photoUrl = profileEdits.photoUrl ?? publicUser?.photoUrl ?? user?.photoURL ?? '';
+
+  useEffect(() => {
+    if (cooldownLeft <= 0) return;
+    const id = setInterval(() => {
+      setCooldownLeft((prev) => Math.max(0, prev - 1));
+    }, 1000);
+    return () => clearInterval(id);
+  }, [cooldownLeft]);
+
+  if (!authModalOpen) return null;
+
+  const handleClose = () => {
+    setError('');
+    setInfo('');
+    setScreenOverride(null);
+    closeAuthModal();
+  };
+
+  const switchScreen = (next: ModalScreen) => {
+    setError('');
+    setInfo('');
+    setScreenOverride(next);
+  };
+
+  const onGoogleClick = async () => {
+    setBusy(true);
+    setError('');
+    setInfo('');
+    try {
+      const signedIn = await handleGoogleSignIn();
+      if (signedIn?.emailVerified) {
+        setScreenOverride('profile');
+      } else if (signedIn) {
+        setScreenOverride('verify');
+      }
+    } catch (err) {
+      setError(formatFirebaseAuthError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const onEmailLoginSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    setInfo('');
+    try {
+      const signedIn = await handleEmailSignIn(loginEmail, loginPassword);
+      if (!signedIn.emailVerified) {
+        setInfo(
+          `Your email (${signedIn.email}) is not verified yet. Please click the verification link in your inbox or resend the email below.`,
+        );
+        setScreenOverride('verify');
+      } else {
+        setScreenOverride('profile');
+      }
+    } catch (err) {
+      setError(formatFirebaseAuthError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const onRegisterSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setInfo('');
+    if (regFullName.trim().length < 2) {
+      setError('Please enter your full name.');
+      return;
+    }
+    if (regPassword.length < 6) {
+      setError('Password must be at least 6 characters.');
+      return;
+    }
+    if (regPassword !== regConfirmPassword) {
+      setError('Passwords do not match.');
+      return;
+    }
+
+    setBusy(true);
+    try {
+      const created = await handleEmailRegister(regFullName, regEmail, regPassword);
+      setCooldownLeft(60);
+      setInfo(
+        `Account created. A verification link has been sent to ${created.email || regEmail}.`,
+      );
+      setScreenOverride('verify');
+    } catch (err) {
+      setError(formatFirebaseAuthError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const onForgotSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    setInfo('');
+    try {
+      await handleForgotPassword(resetEmail);
+      setInfo(
+        `Password reset instructions have been sent to ${resetEmail.trim()}. Check your inbox and spam folder.`,
+      );
+    } catch (err) {
+      setError(formatFirebaseAuthError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const onResendClick = async () => {
+    if (cooldownLeft > 0) return;
+    setBusy(true);
+    setError('');
+    setInfo('');
+    try {
+      await handleResendVerification();
+      setCooldownLeft(60);
+      setInfo(
+        `Verification email sent to ${user?.email || 'your registered email'}. Please check your inbox and spam folder.`,
+      );
+    } catch (err) {
+      setError(formatFirebaseAuthError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const onCheckVerification = async () => {
+    setBusy(true);
+    setError('');
+    setInfo('');
+    try {
+      const verifiedNow = await handleCheckEmailVerification();
+      if (verifiedNow) {
+        setScreenOverride('verified_success');
+      } else {
+        setError(
+          'Your email is still unverified. Click the link in your verification email first, then press Check Status again.',
+        );
+      }
+    } catch (err) {
+      setError(formatFirebaseAuthError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const onBackToLogin = async () => {
+    setBusy(true);
+    setError('');
+    setInfo('');
+    try {
+      await handleSignOut();
+      setScreenOverride('signin');
+    } catch (err) {
+      setError(formatFirebaseAuthError(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const onPhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setError('');
+    try {
+      const compressed = await compressImageFile(file, 200, 0.8, 85000);
+      setProfileEdits((p) => ({ ...p, photoUrl: compressed }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to process photo.');
+    }
+  };
+
+  const onSaveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    setError('');
+    setInfo('');
+    if (!dateOfBirth) {
+      setError('Date of Birth is required to confirm 18+ adult eligibility.');
+      return;
+    }
+    const age = calculateAgeFromDob(dateOfBirth);
+    if (age < 18) {
+      setError('This platform is strictly for adults aged 18 years or older.');
+      return;
+    }
+    setBusy(true);
+    try {
+      await updateUserProfileDetails(user.uid, {
+        displayName: displayName || user.displayName || 'Participant',
+        fullName: fullName || user.displayName || 'Participant',
+        mobileNumber,
+        dateOfBirth,
+        state: stateName,
+        city,
+        ...(profileEdits.photoUrl !== undefined ? { photoUrl: profileEdits.photoUrl } : {}),
+      });
+      await refreshUserData();
+      handleClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to save profile.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const activeStepIndex =
+    screen === 'signin' || screen === 'register' || screen === 'forgot'
+      ? 1
+      : screen === 'verify' || screen === 'verified_success'
+        ? 2
+        : 3;
+
+  return (
+    <AnimatePresence>
+      <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/80 p-4 backdrop-blur-md">
+        <motion.div
+          initial={{ opacity: 0, scale: 0.96, y: 12 }}
+          animate={{ opacity: 1, scale: 1, y: 0 }}
+          exit={{ opacity: 0, scale: 0.96, y: 12 }}
+          transition={{ duration: 0.18 }}
+          className="gold-border-surface relative my-auto w-full max-w-lg rounded-2xl p-6 shadow-2xl sm:p-8"
+        >
+          <button
+            type="button"
+            onClick={handleClose}
+            aria-label="Close authentication modal"
+            className="absolute right-4 top-4 rounded-lg p-2 text-[#a8a49c] transition-colors hover:bg-white/5 hover:text-white"
+          >
+            <X className="h-5 w-5" />
+          </button>
+
+          <div className="flex items-center gap-3">
+            <img
+              src={settings.logoUrl || DEFAULT_LOGO_URL}
+              alt="BLACK GOLD Emblem"
+              className="h-11 w-11 rounded-full border border-[#d4af37]/50 object-cover"
+            />
+            <div>
+              <h2 className="font-display text-xl font-semibold tracking-wide text-[#f3f1eb]">
+                BLACK GOLD Access
+              </h2>
+              <p className="text-xs text-[#a8a49c]">
+                18+ Adults Only · Voluntary Participation
+              </p>
+            </div>
+          </div>
+
+          {/* 3-Step Indicator */}
+          <div className="mt-5 grid grid-cols-3 gap-2 border-y border-white/10 py-3 text-xs">
+            <div
+              className={`flex items-center gap-1.5 ${
+                activeStepIndex === 1 ? 'font-semibold text-[#e6c25a]' : 'text-[#a8a49c]'
+              }`}
+            >
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+              <span>1. Account</span>
+            </div>
+            <div
+              className={`flex items-center gap-1.5 ${
+                activeStepIndex === 2 ? 'font-semibold text-[#e6c25a]' : 'text-[#a8a49c]'
+              }`}
+            >
+              <MailCheck className="h-3.5 w-3.5 shrink-0" />
+              <span>2. Email Verify</span>
+            </div>
+            <div
+              className={`flex items-center gap-1.5 ${
+                activeStepIndex === 3 ? 'font-semibold text-[#e6c25a]' : 'text-[#a8a49c]'
+              }`}
+            >
+              <UserCheck className="h-3.5 w-3.5 shrink-0" />
+              <span>3. 18+ Profile</span>
+            </div>
+          </div>
+
+          {error && (
+            <div className="mt-4 flex items-start gap-2 rounded-lg border border-red-500/35 bg-red-950/40 px-3.5 py-2.5 text-xs text-red-200">
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
+              <span>{error}</span>
+            </div>
+          )}
+
+          {info && (
+            <div className="mt-4 rounded-lg border border-[#d4af37]/40 bg-[#d4af37]/10 px-3.5 py-2.5 text-xs text-[#f8e59d]">
+              {info}
+            </div>
+          )}
+
+          {/* SCREEN: SIGN IN */}
+          {screen === 'signin' && (
+            <div className="mt-5 space-y-4">
+              <div className="grid grid-cols-2 rounded-xl border border-white/10 bg-black/50 p-1 text-xs font-semibold">
+                <button
+                  type="button"
+                  onClick={() => switchScreen('signin')}
+                  className="rounded-lg bg-[#d4af37] py-2 text-[#09090b]"
+                >
+                  Sign In
+                </button>
+                <button
+                  type="button"
+                  onClick={() => switchScreen('register')}
+                  className="rounded-lg py-2 text-[#c9c5bc] hover:text-white"
+                >
+                  Create Account
+                </button>
+              </div>
+
+              <form onSubmit={onEmailLoginSubmit} className="space-y-3.5">
+                <div>
+                  <label className="block text-xs font-medium text-[#d4d0c8]">
+                    Email Address
+                  </label>
+                  <input
+                    type="email"
+                    required
+                    value={loginEmail}
+                    onChange={(e) => setLoginEmail(e.target.value)}
+                    placeholder="you@example.com"
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <div className="flex items-center justify-between">
+                    <label className="block text-xs font-medium text-[#d4d0c8]">
+                      Password
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setResetEmail(loginEmail);
+                        switchScreen('forgot');
+                      }}
+                      className="text-xs font-medium text-[#f3d27a] hover:underline"
+                    >
+                      Forgot Password?
+                    </button>
+                  </div>
+                  <div className="relative mt-1">
+                    <input
+                      type={showLoginPw ? 'text' : 'password'}
+                      required
+                      value={loginPassword}
+                      onChange={(e) => setLoginPassword(e.target.value)}
+                      placeholder="••••••••"
+                      className="w-full rounded-lg border border-white/15 bg-black/50 py-2.5 pl-3.5 pr-10 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowLoginPw((prev) => !prev)}
+                      aria-label={showLoginPw ? 'Hide password' : 'Show password'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-1 text-[#a8a49c] hover:text-[#f3d27a]"
+                    >
+                      {showLoginPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="gold-cta-btn flex w-full items-center justify-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-60"
+                >
+                  <KeyRound className="h-4 w-4" />
+                  <span>{busy ? 'Signing In...' : 'Sign In with Email'}</span>
+                </button>
+              </form>
+
+              <div className="flex items-center gap-3 text-[11px] text-[#8d8980]">
+                <span className="h-px flex-1 bg-white/10" />
+                <span>OR</span>
+                <span className="h-px flex-1 bg-white/10" />
+              </div>
+
+              <button
+                type="button"
+                disabled={busy}
+                onClick={onGoogleClick}
+                className="flex w-full items-center justify-center gap-2.5 rounded-xl border border-[#d4af37]/40 bg-black/40 px-5 py-2.5 text-sm font-semibold text-[#f3f1eb] transition-colors hover:border-[#d4af37] hover:text-[#f3d27a] disabled:opacity-60"
+              >
+                <span>Continue with Google</span>
+              </button>
+
+              <p className="text-center text-xs text-[#a8a49c]">
+                18+ only. Participation is completely voluntary at your own thought, understanding,
+                and choice — no compulsion.
+              </p>
+            </div>
+          )}
+
+          {/* SCREEN: REGISTER */}
+          {screen === 'register' && (
+            <div className="mt-5 space-y-4">
+              <div className="grid grid-cols-2 rounded-xl border border-white/10 bg-black/50 p-1 text-xs font-semibold">
+                <button
+                  type="button"
+                  onClick={() => switchScreen('signin')}
+                  className="rounded-lg py-2 text-[#c9c5bc] hover:text-white"
+                >
+                  Sign In
+                </button>
+                <button
+                  type="button"
+                  onClick={() => switchScreen('register')}
+                  className="rounded-lg bg-[#d4af37] py-2 text-[#09090b]"
+                >
+                  Create Account
+                </button>
+              </div>
+
+              <form onSubmit={onRegisterSubmit} className="space-y-3">
+                <div>
+                  <label className="block text-xs font-medium text-[#d4d0c8]">Full Name</label>
+                  <input
+                    type="text"
+                    required
+                    value={regFullName}
+                    onChange={(e) => setRegFullName(e.target.value)}
+                    placeholder="Your full legal name"
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#d4d0c8]">
+                    Email Address
+                  </label>
+                  <input
+                    type="email"
+                    required
+                    value={regEmail}
+                    onChange={(e) => setRegEmail(e.target.value)}
+                    placeholder="you@example.com"
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                  />
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="block text-xs font-medium text-[#d4d0c8]">Password</label>
+                    <div className="relative mt-1">
+                      <input
+                        type={showRegPw ? 'text' : 'password'}
+                        required
+                        minLength={6}
+                        value={regPassword}
+                        onChange={(e) => setRegPassword(e.target.value)}
+                        placeholder="Min 6 characters"
+                        className="w-full rounded-lg border border-white/15 bg-black/50 py-2 pl-3.5 pr-9 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowRegPw((prev) => !prev)}
+                        aria-label={showRegPw ? 'Hide password' : 'Show password'}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-[#a8a49c] hover:text-[#f3d27a]"
+                      >
+                        {showRegPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-[#d4d0c8]">
+                      Confirm Password
+                    </label>
+                    <div className="relative mt-1">
+                      <input
+                        type={showRegConfirmPw ? 'text' : 'password'}
+                        required
+                        minLength={6}
+                        value={regConfirmPassword}
+                        onChange={(e) => setRegConfirmPassword(e.target.value)}
+                        placeholder="Repeat password"
+                        className="w-full rounded-lg border border-white/15 bg-black/50 py-2 pl-3.5 pr-9 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowRegConfirmPw((prev) => !prev)}
+                        aria-label={showRegConfirmPw ? 'Hide password' : 'Show password'}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-[#a8a49c] hover:text-[#f3d27a]"
+                      >
+                        {showRegConfirmPw ? (
+                          <EyeOff className="h-4 w-4" />
+                        ) : (
+                          <Eye className="h-4 w-4" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="gold-cta-btn mt-1 w-full rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-60"
+                >
+                  {busy ? 'Creating Account...' : 'Register & Send Verification Email'}
+                </button>
+              </form>
+
+              <p className="text-center text-xs text-[#a8a49c]">
+                A genuine Firebase email verification link will be sent to your email address.
+              </p>
+            </div>
+          )}
+
+          {/* SCREEN: FORGOT PASSWORD */}
+          {screen === 'forgot' && (
+            <form onSubmit={onForgotSubmit} className="mt-6 space-y-4">
+              <div>
+                <h3 className="font-display text-lg font-semibold text-[#f3f1eb]">
+                  Reset Your Password
+                </h3>
+                <p className="mt-1 text-xs leading-relaxed text-[#a8a49c]">
+                  Enter your registered email address and Firebase Authentication will send a secure
+                  password reset link to your inbox.
+                </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-[#d4d0c8]">
+                  Registered Email Address
+                </label>
+                <input
+                  type="email"
+                  required
+                  value={resetEmail}
+                  onChange={(e) => setResetEmail(e.target.value)}
+                  placeholder="you@example.com"
+                  className="mt-1.5 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={busy}
+                className="gold-cta-btn flex w-full items-center justify-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-60"
+              >
+                <Send className="h-4 w-4" />
+                <span>{busy ? 'Sending Reset Link...' : 'Send Password Reset Email'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => switchScreen('signin')}
+                className="flex w-full items-center justify-center gap-2 rounded-xl border border-white/15 px-4 py-2.5 text-xs font-semibold text-[#d4d0c8] hover:border-[#d4af37]/50 hover:text-white"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span>Back to Login</span>
+              </button>
+            </form>
+          )}
+
+          {/* SCREEN: PROFESSIONAL EMAIL VERIFICATION */}
+          {screen === 'verify' && (
+            <div className="mt-6 space-y-5">
+              <div className="rounded-xl border border-[#d4af37]/40 bg-black/50 p-5 text-center">
+                <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full border border-[#d4af37]/50 bg-[#d4af37]/10">
+                  <MailCheck className="h-6 w-6 text-[#f3d27a]" />
+                </div>
+                <h3 className="font-display mt-3 text-lg font-semibold text-[#f3f1eb]">
+                  Verify Your Email Address
+                </h3>
+                <p className="mt-2 text-xs leading-relaxed text-[#c9c5bc]">
+                  We sent a verification link to your registered email address:
+                </p>
+                <p className="mt-1.5 break-all rounded-lg border border-white/10 bg-black/60 px-3 py-2 font-mono-tabular text-sm font-semibold text-[#f3d27a]">
+                  {user?.email || privateProfile?.email}
+                </p>
+                <p className="mt-3 text-[11px] leading-relaxed text-[#a8a49c]">
+                  Open your inbox (and spam folder), click the Firebase verification link, and
+                  then click <strong className="text-[#f3f1eb]">I&apos;ve Verified Email</strong>{' '}
+                  below to unlock your BLACK GOLD Dashboard.
+                </p>
+              </div>
+
+              <div className="space-y-2.5">
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={onCheckVerification}
+                  className="gold-cta-btn flex w-full items-center justify-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-60"
+                >
+                  <RefreshCw className={`h-4 w-4 ${busy ? 'animate-spin' : ''}`} />
+                  <span>{busy ? 'Checking Status...' : "I've Verified Email · Check Status"}</span>
+                </button>
+
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    disabled={busy || cooldownLeft > 0}
+                    onClick={onResendClick}
+                    className="rounded-xl border border-[#d4af37]/45 bg-[#d4af37]/10 px-4 py-2.5 text-xs font-semibold text-[#f3d27a] transition-colors hover:bg-[#d4af37]/20 disabled:opacity-50"
+                  >
+                    {cooldownLeft > 0
+                      ? `Resend Email (${cooldownLeft}s)`
+                      : 'Resend Verification Email'}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={onBackToLogin}
+                    className="flex items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-black/40 px-4 py-2.5 text-xs font-semibold text-[#d4d0c8] hover:border-white/30 hover:text-white"
+                  >
+                    <ArrowLeft className="h-3.5 w-3.5" />
+                    <span>Back to Login</span>
+                  </button>
+                </div>
+              </div>
+
+              <p className="text-center text-[11px] text-[#8d8980]">
+                Need help? Contact official support at{' '}
+                <span className="text-[#f3d27a]">{settings.contactEmail}</span>
+              </p>
+            </div>
+          )}
+
+          {/* SCREEN: VERIFICATION SUCCESS */}
+          {screen === 'verified_success' && (
+            <div className="mt-6 space-y-5 text-center">
+              <div className="rounded-xl border border-emerald-500/40 bg-emerald-950/25 p-6">
+                <CheckCircle2 className="mx-auto h-12 w-12 text-emerald-400" />
+                <h3 className="font-display mt-3 text-xl font-bold text-[#f3f1eb]">
+                  Email Verified Successfully
+                </h3>
+                <p className="mt-2 text-xs leading-relaxed text-[#c9c5bc]">
+                  Your email address{' '}
+                  <span className="font-semibold text-[#f3d27a]">{user?.email}</span> is now
+                  confirmed. Complete your 18+ participant profile to enter draws and access all
+                  dashboard features.
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => switchScreen('profile')}
+                className="gold-cta-btn w-full rounded-xl px-5 py-3 text-sm font-semibold"
+              >
+                Continue to 18+ Profile
+              </button>
+            </div>
+          )}
+
+          {/* SCREEN: 18+ PROFILE COMPLETION */}
+          {screen === 'profile' && (
+            <form onSubmit={onSaveProfile} className="mt-5 space-y-3.5">
+              {/* Profile Photo Upload */}
+              <div className="flex items-center gap-4 rounded-xl border border-white/10 bg-black/40 p-3.5">
+                <div className="relative h-14 w-14 shrink-0 overflow-hidden rounded-full border border-[#d4af37]/60 bg-[#141418]">
+                  {photoUrl ? (
+                    <img
+                      src={photoUrl}
+                      alt="Profile Avatar"
+                      className="h-full w-full object-cover"
+                    />
+                  ) : (
+                    <div className="flex h-full w-full items-center justify-center text-[#a8a49c]">
+                      <Camera className="h-5 w-5" />
+                    </div>
+                  )}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-semibold text-[#f3f1eb]">Profile Photo (Optional)</p>
+                  <p className="mt-0.5 text-[11px] text-[#a8a49c]">
+                    Upload your avatar photo for your BLACK GOLD member profile.
+                  </p>
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#d4af37]/45 bg-[#d4af37]/10 px-3 py-1 text-[11px] font-semibold text-[#f3d27a] hover:bg-[#d4af37]/20">
+                      <Camera className="h-3.5 w-3.5" />
+                      <span>{photoUrl ? 'Change Photo' : 'Add Photo'}</span>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        onChange={onPhotoUpload}
+                        className="sr-only"
+                      />
+                    </label>
+                    {photoUrl && (
+                      <button
+                        type="button"
+                        onClick={() => setProfileEdits((p) => ({ ...p, photoUrl: '' }))}
+                        className="inline-flex items-center gap-1 rounded-lg border border-white/15 px-2.5 py-1 text-[11px] text-[#a8a49c] hover:text-red-300"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        <span>Remove</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-medium text-[#d4d0c8]">Full Name</label>
+                  <input
+                    type="text"
+                    required
+                    value={fullName}
+                    onChange={(e) =>
+                      setProfileEdits((p) => ({ ...p, fullName: e.target.value }))
+                    }
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#d4d0c8]">
+                    Public Display Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={displayName}
+                    onChange={(e) =>
+                      setProfileEdits((p) => ({ ...p, displayName: e.target.value }))
+                    }
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-medium text-[#d4d0c8]">
+                    Date of Birth (18+ Required)
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={dateOfBirth}
+                    onChange={(e) =>
+                      setProfileEdits((p) => ({ ...p, dateOfBirth: e.target.value }))
+                    }
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#d4d0c8]">
+                    Mobile Number (Optional)
+                  </label>
+                  <input
+                    type="tel"
+                    value={mobileNumber}
+                    onChange={(e) =>
+                      setProfileEdits((p) => ({ ...p, mobileNumber: e.target.value }))
+                    }
+                    placeholder="+91 9876543210"
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-medium text-[#d4d0c8]">State / Region</label>
+                  <input
+                    type="text"
+                    value={stateName}
+                    onChange={(e) =>
+                      setProfileEdits((p) => ({ ...p, stateName: e.target.value }))
+                    }
+                    placeholder="Maharashtra"
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#d4d0c8]">City</label>
+                  <input
+                    type="text"
+                    value={city}
+                    onChange={(e) =>
+                      setProfileEdits((p) => ({ ...p, city: e.target.value }))
+                    }
+                    placeholder="Mumbai"
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={busy}
+                className="gold-cta-btn mt-2 w-full rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-60"
+              >
+                {busy ? 'Saving Profile...' : 'Confirm 18+ Eligibility & Continue'}
+              </button>
+            </form>
+          )}
+        </motion.div>
+      </div>
+    </AnimatePresence>
+  );
+}
