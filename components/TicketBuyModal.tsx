@@ -137,7 +137,7 @@ export function TicketBuyModal({
                 <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
                   {(
                     [
-                      { id: 'UPI', label: 'UPI / QR', icon: Smartphone },
+                      { id: 'UPI', label: 'UPI', icon: Smartphone },
                       { id: 'CARD', label: 'Card', icon: CreditCard },
                       { id: 'NETBANKING', label: 'NetBank', icon: ShieldCheck },
                       { id: 'WALLET', label: 'Wallet', icon: Wallet },

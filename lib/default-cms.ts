@@ -20,11 +20,11 @@ export const DEFAULT_WEBSITE_SETTINGS: WebsiteSettings = {
   backgroundImageUrl: DEFAULT_COAL_BG_URL,
   heroHeadline: 'Where Carbon Pressure Forges Pure Gold',
   heroSubheadline:
-    'BLACK GOLD is a luxury 18+ lottery-style draw platform featuring verified email member access, unique QR-sealed tickets, automated capacity locks, and transparent three-winner draws. All ticket participation is strictly voluntary and at your own discretion.',
+    'BLACK GOLD is a luxury 18+ lottery-style draw platform featuring verified email member access, unique numbered tickets, automated capacity locks, and transparent three-winner draws. All ticket participation is strictly voluntary and at your own discretion.',
   heroTicketPreviewCode: 'BG-DEMO-000001',
   aboutTitle: 'About BLACK GOLD',
   aboutBody:
-    'BLACK GOLD operates in a transparent lottery-style draw format designed strictly for adults aged 18 years and older. Every participant registers with email verification and 18+ age confirmation, receives unique QR-verifiable ticket numbers, and participates solely by their own choice, thought, and understanding with zero compulsion. When a draw reaches full capacity, entries lock automatically and initiate a two-hour verification countdown before announcing First, Second, and Third position winners.',
+    'BLACK GOLD operates in a transparent lottery-style draw format designed strictly for adults aged 18 years and older. Every participant registers with email verification and 18+ age confirmation, receives unique verifiable ticket numbers, and participates solely by their own choice, thought, and understanding with zero compulsion. When a draw reaches full capacity, entries lock automatically and initiate a two-hour verification countdown before announcing First, Second, and Third position winners.',
   howItWorksSteps: [
     {
       step: '01',
@@ -36,7 +36,7 @@ export const DEFAULT_WEBSITE_SETTINGS: WebsiteSettings = {
       step: '02',
       title: 'Get Your Unique Ticket',
       description:
-        'Select any active draw voluntarily at your own discretion to generate a unique ticket ID (BG-DEMO-XXXXXX) with a QR verification seal.',
+        'Select any active draw voluntarily at your own discretion to generate a unique verified ticket ID (BG-DEMO-XXXXXX).',
     },
     {
       step: '03',
@@ -78,9 +78,9 @@ export const DEFAULT_WEBSITE_SETTINGS: WebsiteSettings = {
         'Winners are selected using a server-side cryptographic random generator across verified entries for that draw, producing First, Second, and Third winners along with a SHA-256 verification seed.',
     },
     {
-      question: 'Can I download or verify my ticket?',
+      question: 'Can I download or view my ticket?',
       answer:
-        'Yes. From your User Dashboard under My Tickets, you can inspect ticket details, view your QR verification code, and download your ticket pass.',
+        'Yes. From your User Dashboard under My Tickets, you can inspect all ticket details and download your official ticket pass.',
     },
   ],
   contactEmail: OFFICIAL_CONTACT_EMAIL,
@@ -90,7 +90,7 @@ export const DEFAULT_WEBSITE_SETTINGS: WebsiteSettings = {
     'BLACK GOLD IS A LOTTERY-STYLE DRAW PLATFORM STRICTLY FOR ADULTS (18+ ONLY). TICKET PARTICIPATION IS COMPLETELY VOLUNTARY AND MUST BE DONE AT YOUR OWN THOUGHT, UNDERSTANDING, AND CHOICE WITH NO COMPULSION.',
   seoTitle: 'BLACK GOLD — Your Luck. Your Moment. Your Reward.',
   seoDescription:
-    'BLACK GOLD is an 18+ lottery-style draw platform featuring verified member access, unique QR tickets, automated draw locks, and transparent three-winner results.',
+    'BLACK GOLD is an 18+ lottery-style draw platform featuring verified member access, unique numbered tickets, automated draw locks, and transparent three-winner results.',
   themeAccent: '#D4AF37',
   socialLinks: [
     { label: 'About BLACK GOLD', url: '/about' },
@@ -104,7 +104,7 @@ export const PREVIEW_DRAWS: DemonstrationDraw[] = [
     drawId: 'BG-DRAW-2026-01',
     name: 'Obsidian Chronometer Draw',
     description:
-      'Flagship high-capacity draw supporting up to 100,000 unique QR-verified ticket entries.',
+      'Flagship high-capacity draw supporting up to 100,000 unique verified ticket entries.',
     prizeTitle: 'Obsidian & 24K Gold Skeleton Timepiece',
     prizeDescription:
       'Flagship luxury timepiece featured in Series I with automated capacity tracking and three-tier winner selection.',

@@ -1,7 +1,5 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import QRCode from 'qrcode';
 import { BadgeCheck, Download, ShieldCheck, Ticket, X } from 'lucide-react';
 import { formatTicketPrice } from '@/lib/image-compress';
 import type { TicketRecord } from '@/lib/types';
@@ -13,19 +11,6 @@ export function TicketPassModal({
   ticket: TicketRecord | null;
   onClose: () => void;
 }) {
-  const [qrDataUrl, setQrDataUrl] = useState<string>('');
-
-  useEffect(() => {
-    if (!ticket) return;
-    QRCode.toDataURL(ticket.qrPayload, {
-      width: 240,
-      margin: 1,
-      color: { dark: '#09090b', light: '#f3d27a' },
-    })
-      .then(setQrDataUrl)
-      .catch(() => setQrDataUrl(''));
-  }, [ticket]);
-
   if (!ticket) return null;
 
   const priceDisplay =
@@ -48,7 +33,8 @@ export function TicketPassModal({
     .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; font-size: 13px; border-top: 1px dashed rgba(212,175,55,0.45); padding-top: 16px; }
     .label { color: #a8a49c; font-size: 11px; }
     .stub { border-top: 2px dashed rgba(212,175,55,0.5); padding: 20px 28px; text-align: center; background: rgba(0,0,0,0.45); }
-    .notice { margin-top: 14px; font-size: 11px; color: #a8a49c; }
+    .seal { display: inline-block; padding: 6px 14px; border: 1px solid #d4af37; border-radius: 8px; color: #f3d27a; font-weight: bold; font-size: 12px; letter-spacing: 1px; }
+    .notice { margin-top: 12px; font-size: 11px; color: #a8a49c; }
   </style>
 </head>
 <body>
@@ -70,7 +56,7 @@ export function TicketPassModal({
       </div>
     </div>
     <div class="stub">
-      ${qrDataUrl ? `<img src="${qrDataUrl}" width="150" height="150" style="border-radius:10px;border:2px solid #d4af37;" />` : ''}
+      <div class="seal">OFFICIAL VERIFIED TICKET PASS</div>
       <div class="notice">Issued for BLACK GOLD 18+ Lottery-Style Draw Platform. Voluntary adult participation only.</div>
     </div>
   </div>
@@ -155,40 +141,35 @@ export function TicketPassModal({
           <span className="h-6 w-3 rounded-l-full border-y border-l border-[#d4af37]/60 bg-[#08080a]" />
         </div>
 
-        {/* Stub & QR Seal */}
+        {/* Stub & Digital Verification Seal */}
         <div className="bg-black/45 px-6 pt-4 pb-6">
-          <div className="flex flex-col items-center sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-            {qrDataUrl && (
-              <div className="shrink-0 rounded-xl border border-[#d4af37]/60 bg-[#f3d27a] p-2">
-                <img
-                  src={qrDataUrl}
-                  alt={`QR verification code for ${ticket.ticketId}`}
-                  className="h-28 w-28"
-                />
-              </div>
-            )}
-            <div className="mt-3 text-center sm:mt-0 sm:text-left">
-              <div className="flex items-center justify-center gap-1.5 text-xs font-semibold text-[#f3d27a] sm:justify-start">
-                <ShieldCheck className="h-4 w-4" />
-                <span>QR Cryptographic Seal</span>
-              </div>
-              <p className="mt-1 text-[11px] text-[#a8a49c]">
-                Status: {ticket.ticketStatus} · Result: {ticket.resultStatus}
-              </p>
-              {ticket.paymentRef && (
-                <p className="font-mono-tabular mt-1 text-[10px] text-[#8d8980]">
-                  Ref: {ticket.paymentRef}
+          <div className="flex flex-col gap-3">
+            <div className="flex items-center justify-between rounded-xl border border-[#d4af37]/30 bg-black/50 px-4 py-3">
+              <div>
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-[#f3d27a]">
+                  <ShieldCheck className="h-4 w-4" />
+                  <span>Official Verified Ticket Seal</span>
+                </div>
+                <p className="mt-1 text-[11px] text-[#a8a49c]">
+                  Status: {ticket.ticketStatus} · Result: {ticket.resultStatus}
                 </p>
-              )}
-              <button
-                type="button"
-                onClick={handleDownloadTicket}
-                className="gold-cta-btn mt-3 inline-flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold"
-              >
-                <Download className="h-4 w-4" />
-                <span>Download Official Ticket</span>
-              </button>
+                {ticket.paymentRef && (
+                  <p className="font-mono-tabular mt-0.5 text-[10px] text-[#8d8980]">
+                    Ref: {ticket.paymentRef}
+                  </p>
+                )}
+              </div>
+              <BadgeCheck className="h-7 w-7 shrink-0 text-emerald-400" />
             </div>
+
+            <button
+              type="button"
+              onClick={handleDownloadTicket}
+              className="gold-cta-btn inline-flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold"
+            >
+              <Download className="h-4 w-4" />
+              <span>Download Official Ticket</span>
+            </button>
           </div>
         </div>
       </div>

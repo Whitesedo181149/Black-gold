@@ -28,11 +28,11 @@ const jetbrainsMono = JetBrains_Mono({
 export const metadata: Metadata = {
   title: 'BLACK GOLD — Your Luck. Your Moment. Your Reward.',
   description:
-    'BLACK GOLD is an 18+ lottery-style draw platform featuring verified member access, unique QR tickets, automated draw locks, and verifiable three-winner results.',
+    'BLACK GOLD is an 18+ lottery-style draw platform featuring verified member access, unique numbered tickets, automated draw locks, and verifiable three-winner results.',
   openGraph: {
     title: 'BLACK GOLD — Your Luck. Your Moment. Your Reward.',
     description:
-      '18+ lottery-style draw platform with verified access, unique QR tickets, and transparent winner announcements.',
+      '18+ lottery-style draw platform with verified access, unique numbered tickets, and transparent winner announcements.',
     type: 'website',
   },
   twitter: {

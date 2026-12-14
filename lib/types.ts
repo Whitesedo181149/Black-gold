@@ -38,6 +38,13 @@ export interface UserPrivateProfile {
   dateOfBirth?: string;
   state?: string;
   city?: string;
+  termsAccepted?: boolean;
+  bankHolderName?: string;
+  bankCifNumber?: string;
+  bankAccountNumber?: string;
+  bankIfscCode?: string;
+  bankName?: string;
+  bankBranch?: string;
   emailVerified: boolean;
   twoFactorEnabled: boolean;
   emailVerifiedAt?: unknown;

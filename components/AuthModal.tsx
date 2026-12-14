@@ -1,5 +1,6 @@
 'use client';
 
+import Link from 'next/link';
 import { useEffect, useState } from 'react';
 import {
   AlertCircle,
@@ -9,6 +10,7 @@ import {
   Eye,
   EyeOff,
   KeyRound,
+  Landmark,
   MailCheck,
   RefreshCw,
   Send,
@@ -21,13 +23,23 @@ import { motion, AnimatePresence } from 'motion/react';
 import { usePlatform } from './PlatformProvider';
 import {
   calculateAgeFromDob,
+  ensureUserDocuments,
+  updateUserBankDetails,
   updateUserProfileDetails,
 } from '@/lib/firestore-service';
 import { compressImageFile } from '@/lib/image-compress';
 import { formatFirebaseAuthError } from '@/lib/firebase';
 import { DEFAULT_LOGO_URL } from '@/lib/default-cms';
+import { INDIAN_STATES_AND_UTS } from '@/lib/india-states';
 
-type ModalScreen = 'signin' | 'register' | 'forgot' | 'verify' | 'verified_success' | 'profile';
+type ModalScreen =
+  | 'signin'
+  | 'register'
+  | 'forgot'
+  | 'verify'
+  | 'verified_success'
+  | 'profile'
+  | 'bank';
 
 export function AuthModal() {
   const {
@@ -66,6 +78,7 @@ export function AuthModal() {
   const [showLoginPw, setShowLoginPw] = useState(false);
   const [showRegPw, setShowRegPw] = useState(false);
   const [showRegConfirmPw, setShowRegConfirmPw] = useState(false);
+  const [acceptedTerms, setAcceptedTerms] = useState(false);
 
   // 18+ Profile completion overrides
   const [profileEdits, setProfileEdits] = useState<{
@@ -76,6 +89,17 @@ export function AuthModal() {
     stateName?: string;
     city?: string;
     photoUrl?: string;
+    termsAccepted?: boolean;
+  }>({});
+
+  // Bank Details completion overrides
+  const [bankEdits, setBankEdits] = useState<{
+    bankHolderName?: string;
+    bankCifNumber?: string;
+    bankAccountNumber?: string;
+    bankIfscCode?: string;
+    bankName?: string;
+    bankBranch?: string;
   }>({});
 
   const derivedScreen: ModalScreen = !user
@@ -86,7 +110,11 @@ export function AuthModal() {
         : 'signin'
     : !isEmailVerified
       ? 'verify'
-      : 'profile';
+      : !publicUser?.isAdultConfirmed
+        ? 'profile'
+        : !privateProfile?.bankAccountNumber
+          ? 'bank'
+          : 'profile';
 
   const screen = screenOverride ?? derivedScreen;
 
@@ -97,6 +125,17 @@ export function AuthModal() {
   const stateName = profileEdits.stateName ?? privateProfile?.state ?? '';
   const city = profileEdits.city ?? privateProfile?.city ?? '';
   const photoUrl = profileEdits.photoUrl ?? publicUser?.photoUrl ?? user?.photoURL ?? '';
+  const profileTermsAccepted =
+    profileEdits.termsAccepted ?? (Boolean(privateProfile?.termsAccepted) || acceptedTerms);
+
+  const bankHolderName =
+    bankEdits.bankHolderName ?? privateProfile?.bankHolderName ?? fullName ?? '';
+  const bankCifNumber = bankEdits.bankCifNumber ?? privateProfile?.bankCifNumber ?? '';
+  const bankAccountNumber =
+    bankEdits.bankAccountNumber ?? privateProfile?.bankAccountNumber ?? '';
+  const bankIfscCode = bankEdits.bankIfscCode ?? privateProfile?.bankIfscCode ?? '';
+  const bankName = bankEdits.bankName ?? privateProfile?.bankName ?? '';
+  const bankBranch = bankEdits.bankBranch ?? privateProfile?.bankBranch ?? '';
 
   useEffect(() => {
     if (cooldownLeft <= 0) return;
@@ -128,7 +167,20 @@ export function AuthModal() {
     try {
       const signedIn = await handleGoogleSignIn();
       if (signedIn?.emailVerified) {
-        setScreenOverride('profile');
+        const docs = await ensureUserDocuments(
+          signedIn.uid,
+          signedIn.email || '',
+          signedIn.displayName || 'Participant',
+          true,
+          signedIn.photoURL ?? undefined,
+        );
+        if (!docs.publicUser.isAdultConfirmed || !docs.privateProfile.termsAccepted) {
+          setScreenOverride('profile');
+        } else if (!docs.privateProfile.bankAccountNumber) {
+          setScreenOverride('bank');
+        } else {
+          handleClose();
+        }
       } else if (signedIn) {
         setScreenOverride('verify');
       }
@@ -152,7 +204,20 @@ export function AuthModal() {
         );
         setScreenOverride('verify');
       } else {
-        setScreenOverride('profile');
+        const docs = await ensureUserDocuments(
+          signedIn.uid,
+          signedIn.email || '',
+          signedIn.displayName || 'Participant',
+          true,
+          signedIn.photoURL ?? undefined,
+        );
+        if (!docs.publicUser.isAdultConfirmed || !docs.privateProfile.termsAccepted) {
+          setScreenOverride('profile');
+        } else if (!docs.privateProfile.bankAccountNumber) {
+          setScreenOverride('bank');
+        } else {
+          handleClose();
+        }
       }
     } catch (err) {
       setError(formatFirebaseAuthError(err));
@@ -165,6 +230,10 @@ export function AuthModal() {
     e.preventDefault();
     setError('');
     setInfo('');
+    if (!acceptedTerms) {
+      setError('You must agree to the Terms & Conditions before creating an account.');
+      return;
+    }
     if (regFullName.trim().length < 2) {
       setError('Please enter your full name.');
       return;
@@ -279,6 +348,14 @@ export function AuthModal() {
     if (!user) return;
     setError('');
     setInfo('');
+    if (!profileTermsAccepted) {
+      setError('Please accept the Terms & Conditions checkbox before continuing account setup.');
+      return;
+    }
+    if (!stateName.trim()) {
+      setError('Please select your State or Union Territory of India.');
+      return;
+    }
     if (!dateOfBirth) {
       setError('Date of Birth is required to confirm 18+ adult eligibility.');
       return;
@@ -297,12 +374,38 @@ export function AuthModal() {
         dateOfBirth,
         state: stateName,
         city,
+        termsAccepted: true,
         ...(profileEdits.photoUrl !== undefined ? { photoUrl: profileEdits.photoUrl } : {}),
+      });
+      await refreshUserData();
+      setInfo('18+ profile saved! Next, enter your Bank Account Details to finish setup.');
+      setScreenOverride('bank');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to save profile.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const onSaveBankDetails = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    setError('');
+    setInfo('');
+    setBusy(true);
+    try {
+      await updateUserBankDetails(user.uid, {
+        bankHolderName,
+        bankCifNumber,
+        bankAccountNumber,
+        bankIfscCode,
+        bankName,
+        bankBranch,
       });
       await refreshUserData();
       handleClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to save profile.');
+      setError(err instanceof Error ? err.message : 'Unable to save bank details.');
     } finally {
       setBusy(false);
     }
@@ -313,7 +416,9 @@ export function AuthModal() {
       ? 1
       : screen === 'verify' || screen === 'verified_success'
         ? 2
-        : 3;
+        : screen === 'profile'
+          ? 3
+          : 4;
 
   return (
     <AnimatePresence>
@@ -350,31 +455,39 @@ export function AuthModal() {
             </div>
           </div>
 
-          {/* 3-Step Indicator */}
-          <div className="mt-5 grid grid-cols-3 gap-2 border-y border-white/10 py-3 text-xs">
+          {/* 4-Step Indicator */}
+          <div className="mt-5 grid grid-cols-4 gap-1.5 border-y border-white/10 py-3 text-[11px]">
             <div
-              className={`flex items-center gap-1.5 ${
+              className={`flex items-center gap-1 ${
                 activeStepIndex === 1 ? 'font-semibold text-[#e6c25a]' : 'text-[#a8a49c]'
               }`}
             >
               <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-              <span>1. Account</span>
+              <span className="truncate">1. Account</span>
             </div>
             <div
-              className={`flex items-center gap-1.5 ${
+              className={`flex items-center gap-1 ${
                 activeStepIndex === 2 ? 'font-semibold text-[#e6c25a]' : 'text-[#a8a49c]'
               }`}
             >
               <MailCheck className="h-3.5 w-3.5 shrink-0" />
-              <span>2. Email Verify</span>
+              <span className="truncate">2. Verify</span>
             </div>
             <div
-              className={`flex items-center gap-1.5 ${
+              className={`flex items-center gap-1 ${
                 activeStepIndex === 3 ? 'font-semibold text-[#e6c25a]' : 'text-[#a8a49c]'
               }`}
             >
               <UserCheck className="h-3.5 w-3.5 shrink-0" />
-              <span>3. 18+ Profile</span>
+              <span className="truncate">3. Profile</span>
+            </div>
+            <div
+              className={`flex items-center gap-1 ${
+                activeStepIndex === 4 ? 'font-semibold text-[#e6c25a]' : 'text-[#a8a49c]'
+              }`}
+            >
+              <Landmark className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">4. Bank</span>
             </div>
           </div>
 
@@ -591,10 +704,41 @@ export function AuthModal() {
                   </div>
                 </div>
 
+                <label className="flex items-start gap-2.5 rounded-lg border border-white/10 bg-black/40 p-3 text-xs text-[#d4d0c8] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={acceptedTerms}
+                    onChange={(e) => {
+                      setAcceptedTerms(e.target.checked);
+                      if (e.target.checked) setError('');
+                    }}
+                    className="mt-0.5 h-4 w-4 shrink-0 accent-[#d4af37]"
+                  />
+                  <span>
+                    I confirm I am 18+ and agree to the{' '}
+                    <Link
+                      href="/terms"
+                      target="_blank"
+                      className="font-semibold text-[#f3d27a] underline hover:text-white"
+                    >
+                      Terms &amp; Conditions
+                    </Link>{' '}
+                    and{' '}
+                    <Link
+                      href="/privacy"
+                      target="_blank"
+                      className="font-semibold text-[#f3d27a] underline hover:text-white"
+                    >
+                      Privacy Policy
+                    </Link>{' '}
+                    (mandatory before account setup).
+                  </span>
+                </label>
+
                 <button
                   type="submit"
-                  disabled={busy}
-                  className="gold-cta-btn mt-1 w-full rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-60"
+                  disabled={busy || !acceptedTerms}
+                  className="gold-cta-btn mt-1 w-full rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-50"
                 >
                   {busy ? 'Creating Account...' : 'Register & Send Verification Email'}
                 </button>
@@ -854,21 +998,30 @@ export function AuthModal() {
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
-                  <label className="block text-xs font-medium text-[#d4d0c8]">State / Region</label>
-                  <input
-                    type="text"
+                  <label className="block text-xs font-medium text-[#d4d0c8]">
+                    State / Union Territory (India)
+                  </label>
+                  <select
+                    required
                     value={stateName}
                     onChange={(e) =>
                       setProfileEdits((p) => ({ ...p, stateName: e.target.value }))
                     }
-                    placeholder="Maharashtra"
-                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
-                  />
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/70 px-3 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                  >
+                    <option value="">Select State / UT</option>
+                    {INDIAN_STATES_AND_UTS.map((st) => (
+                      <option key={st} value={st}>
+                        {st}
+                      </option>
+                    ))}
+                  </select>
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-[#d4d0c8]">City</label>
                   <input
                     type="text"
+                    required
                     value={city}
                     onChange={(e) =>
                       setProfileEdits((p) => ({ ...p, city: e.target.value }))
@@ -879,13 +1032,164 @@ export function AuthModal() {
                 </div>
               </div>
 
+              <label className="flex items-start gap-2.5 rounded-lg border border-white/10 bg-black/40 p-3 text-xs text-[#d4d0c8] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={profileTermsAccepted}
+                  onChange={(e) => {
+                    setProfileEdits((p) => ({ ...p, termsAccepted: e.target.checked }));
+                    if (e.target.checked) setError('');
+                  }}
+                  className="mt-0.5 h-4 w-4 shrink-0 accent-[#d4af37]"
+                />
+                <span>
+                  I accept the BLACK GOLD{' '}
+                  <Link
+                    href="/terms"
+                    target="_blank"
+                    className="font-semibold text-[#f3d27a] underline hover:text-white"
+                  >
+                    Terms &amp; Conditions
+                  </Link>{' '}
+                  and confirm voluntary 18+ participation before continuing account setup.
+                </span>
+              </label>
+
               <button
                 type="submit"
-                disabled={busy}
-                className="gold-cta-btn mt-2 w-full rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-60"
+                disabled={busy || !profileTermsAccepted}
+                className="gold-cta-btn mt-2 w-full rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-50"
               >
-                {busy ? 'Saving Profile...' : 'Confirm 18+ Eligibility & Continue'}
+                {busy ? 'Saving Profile...' : 'Save Profile & Continue to Bank Details'}
               </button>
+            </form>
+          )}
+
+          {/* SCREEN: BANK DETAILS SETUP */}
+          {screen === 'bank' && (
+            <form onSubmit={onSaveBankDetails} className="mt-5 space-y-3.5">
+              <div className="rounded-xl border border-[#d4af37]/35 bg-[#d4af37]/10 p-3.5">
+                <div className="flex items-center gap-2 text-xs font-semibold text-[#f3d27a]">
+                  <Landmark className="h-4 w-4" />
+                  <span>Step 4 · Complete Bank Account Details</span>
+                </div>
+                <p className="mt-1 text-[11px] text-[#d4d0c8]">
+                  Enter your bank account details accurately to finish setting up your BLACK GOLD
+                  account.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-medium text-[#d4d0c8]">
+                    Account Holder Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={bankHolderName}
+                    onChange={(e) =>
+                      setBankEdits((b) => ({ ...b, bankHolderName: e.target.value }))
+                    }
+                    placeholder="As per bank passbook"
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#d4d0c8]">CIF Number</label>
+                  <input
+                    type="text"
+                    required
+                    value={bankCifNumber}
+                    onChange={(e) =>
+                      setBankEdits((b) => ({ ...b, bankCifNumber: e.target.value }))
+                    }
+                    placeholder="e.g. 89234120941"
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-medium text-[#d4d0c8]">
+                    Account Number
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={bankAccountNumber}
+                    onChange={(e) =>
+                      setBankEdits((b) => ({ ...b, bankAccountNumber: e.target.value }))
+                    }
+                    placeholder="Bank account number"
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#d4d0c8]">IFSC Code</label>
+                  <input
+                    type="text"
+                    required
+                    value={bankIfscCode}
+                    onChange={(e) =>
+                      setBankEdits((b) => ({
+                        ...b,
+                        bankIfscCode: e.target.value.toUpperCase(),
+                      }))
+                    }
+                    placeholder="e.g. SBIN0001234"
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm uppercase text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="block text-xs font-medium text-[#d4d0c8]">Bank Name</label>
+                  <input
+                    type="text"
+                    required
+                    value={bankName}
+                    onChange={(e) =>
+                      setBankEdits((b) => ({ ...b, bankName: e.target.value }))
+                    }
+                    placeholder="e.g. State Bank of India"
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-[#d4d0c8]">Branch Name</label>
+                  <input
+                    type="text"
+                    required
+                    value={bankBranch}
+                    onChange={(e) =>
+                      setBankEdits((b) => ({ ...b, bankBranch: e.target.value }))
+                    }
+                    placeholder="e.g. Main Branch, Mumbai"
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-2 pt-1 sm:flex-row">
+                <button
+                  type="button"
+                  onClick={() => switchScreen('profile')}
+                  className="flex items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-black/40 px-4 py-3 text-xs font-semibold text-[#d4d0c8] hover:text-white"
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                  <span>Back</span>
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="gold-cta-btn flex-1 rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-60"
+                >
+                  {busy ? 'Saving Bank Details...' : 'Save Bank Details & Finish Setup'}
+                </button>
+              </div>
             </form>
           )}
         </motion.div>

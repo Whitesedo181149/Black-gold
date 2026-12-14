@@ -1082,6 +1082,58 @@ export default function SuperAdminPage() {
                               {selectedUserDetail.pub.accountStatus}
                             </p>
                           </div>
+                          <div className="rounded-lg border border-white/10 bg-black/45 p-3 sm:col-span-2">
+                            <p className="text-[#8d8980]">Terms &amp; Conditions</p>
+                            <p className="mt-0.5 font-semibold text-[#f3f1eb]">
+                              {selectedUserDetail.priv?.termsAccepted
+                                ? 'Accepted & Confirmed'
+                                : 'Pending'}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="mt-4 rounded-xl border border-[#d4af37]/30 bg-black/50 p-4">
+                          <h4 className="text-xs font-semibold uppercase tracking-wider text-[#e6c25a]">
+                            Bank Account Details
+                          </h4>
+                          <div className="mt-3 grid grid-cols-1 gap-2.5 text-xs sm:grid-cols-2">
+                            <div>
+                              <span className="text-[#8d8980]">Holder Name: </span>
+                              <span className="font-medium text-[#f3f1eb]">
+                                {selectedUserDetail.priv?.bankHolderName || 'Not provided'}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-[#8d8980]">CIF Number: </span>
+                              <span className="font-mono-tabular font-medium text-[#f3f1eb]">
+                                {selectedUserDetail.priv?.bankCifNumber || 'Not provided'}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-[#8d8980]">Account Number: </span>
+                              <span className="font-mono-tabular font-medium text-[#f3d27a]">
+                                {selectedUserDetail.priv?.bankAccountNumber || 'Not provided'}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-[#8d8980]">IFSC Code: </span>
+                              <span className="font-mono-tabular font-medium text-[#f3f1eb]">
+                                {selectedUserDetail.priv?.bankIfscCode || 'Not provided'}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-[#8d8980]">Bank Name: </span>
+                              <span className="font-medium text-[#f3f1eb]">
+                                {selectedUserDetail.priv?.bankName || 'Not provided'}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-[#8d8980]">Branch: </span>
+                              <span className="font-medium text-[#f3f1eb]">
+                                {selectedUserDetail.priv?.bankBranch || 'Not provided'}
+                              </span>
+                            </div>
+                          </div>
                         </div>
 
                         <div className="mt-5">

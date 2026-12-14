@@ -60,7 +60,12 @@ service cloud.firestore {
 
     function isValidUserPrivate(data) {
       return data.keys().hasAll(['uid', 'fullName', 'email', 'emailVerified', 'twoFactorEnabled', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'fullName', 'email', 'mobileNumber', 'dateOfBirth', 'state', 'city', 'emailVerified', 'twoFactorEnabled', 'emailVerifiedAt', 'otpVerifiedAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'fullName', 'email', 'mobileNumber', 'dateOfBirth', 'state', 'city',
+          'termsAccepted', 'bankHolderName', 'bankCifNumber', 'bankAccountNumber',
+          'bankIfscCode', 'bankName', 'bankBranch',
+          'emailVerified', 'twoFactorEnabled', 'emailVerifiedAt', 'otpVerifiedAt', 'updatedAt'
+        ])
         && isValidId(data.uid)
         && data.fullName is string && data.fullName.size() >= 1 && data.fullName.size() <= 120
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
@@ -68,6 +73,13 @@ service cloud.firestore {
         && (!('dateOfBirth' in data) || (data.dateOfBirth is string && data.dateOfBirth.size() <= 20))
         && (!('state' in data) || (data.state is string && data.state.size() <= 80))
         && (!('city' in data) || (data.city is string && data.city.size() <= 80))
+        && (!('termsAccepted' in data) || data.termsAccepted is bool)
+        && (!('bankHolderName' in data) || (data.bankHolderName is string && data.bankHolderName.size() <= 120))
+        && (!('bankCifNumber' in data) || (data.bankCifNumber is string && data.bankCifNumber.size() <= 40))
+        && (!('bankAccountNumber' in data) || (data.bankAccountNumber is string && data.bankAccountNumber.size() <= 40))
+        && (!('bankIfscCode' in data) || (data.bankIfscCode is string && data.bankIfscCode.size() <= 20))
+        && (!('bankName' in data) || (data.bankName is string && data.bankName.size() <= 120))
+        && (!('bankBranch' in data) || (data.bankBranch is string && data.bankBranch.size() <= 120))
         && data.emailVerified is bool
         && data.twoFactorEnabled is bool
         && (!('emailVerifiedAt' in data) || data.emailVerifiedAt is timestamp)
@@ -271,7 +283,7 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoUrl', 'verifiedStatus', 'isAdultConfirmed', 'updatedAt'])
           )
         );
-      allow delete: if isAdmin() && isValidId(userId);
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
 
       // Strictly Isolated PII Subcollection (passwords are never stored)
       match /private/{docId} {
@@ -301,6 +313,8 @@ service cloud.firestore {
               && incoming().email == existing().email
               && incoming().diff(existing()).affectedKeys().hasOnly([
                 'fullName', 'mobileNumber', 'dateOfBirth', 'state', 'city',
+                'termsAccepted', 'bankHolderName', 'bankCifNumber', 'bankAccountNumber',
+                'bankIfscCode', 'bankName', 'bankBranch',
                 'emailVerified', 'twoFactorEnabled', 'emailVerifiedAt', 'otpVerifiedAt', 'updatedAt'
               ])
             )
@@ -444,7 +458,7 @@ service cloud.firestore {
           isAdmin() ||
           (isVerifiedUser() && existing().userId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['read']))
         );
-      allow delete: if isValidId(notificationId) && isAdmin();
+      allow delete: if isValidId(notificationId) && (isAdmin() || (isSignedIn() && existing().userId == request.auth.uid));
     }
 
     // Dynamic Website CMS & Settings
@@ -489,7 +503,7 @@ service cloud.firestore {
         && incoming().userId == existing().userId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time;
-      allow delete: if isValidId(requestId) && isAdmin();
+      allow delete: if isValidId(requestId) && (isAdmin() || (isSignedIn() && existing().userId == request.auth.uid));
     }
 
     // Atomic Sequential Ticket Counter

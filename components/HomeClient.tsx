@@ -11,7 +11,6 @@ import {
   ChevronUp,
   Clock,
   Lock,
-  QrCode,
   ShieldCheck,
   Ticket,
   Trophy,
@@ -296,11 +295,14 @@ export function HomeClient() {
                         label="Next Draw Closing"
                       />
                       <p className="mt-2 text-[11px] text-[#8d8980]">
-                        Instant QR-sealed ticket generated upon checkout
+                        Instant verified ticket generated upon checkout
                       </p>
                     </div>
-                    <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-xl border border-[#d4af37]/50 bg-[#d4af37]/10">
-                      <QrCode className="h-9 w-9 text-[#f3d27a]" />
+                    <div className="flex h-14 w-14 shrink-0 flex-col items-center justify-center rounded-xl border border-[#d4af37]/50 bg-[#d4af37]/10">
+                      <ShieldCheck className="h-6 w-6 text-[#f3d27a]" />
+                      <span className="mt-0.5 text-[8px] font-bold tracking-wider text-[#f3d27a]">
+                        OFFICIAL
+                      </span>
                     </div>
                   </div>
                 </div>

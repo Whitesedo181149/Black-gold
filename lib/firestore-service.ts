@@ -16,7 +16,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { db } from './firebase';
+import { db, deleteCurrentAuthUser } from './firebase';
 import { handleFirestoreError, OperationType } from './firestore-errors';
 import {
   ADMIN_BOOTSTRAP_EMAIL,
@@ -156,7 +156,9 @@ export async function fetchWebsiteSettings(): Promise<WebsiteSettings> {
     const merged: WebsiteSettings = { ...DEFAULT_WEBSITE_SETTINGS, ...raw };
     const hasLegacyText = (val?: string) =>
       typeof val === 'string' &&
-      /social experiment|behavioral|non-monetary research|email otp/i.test(val);
+      /social experiment|behavioral|non-monetary research|email otp|\bqr\b|qr-sealed|qr-verifiable|qr-verified/i.test(
+        val,
+      );
 
     if (hasLegacyText(merged.heroSubheadline)) {
       merged.heroSubheadline = DEFAULT_WEBSITE_SETTINGS.heroSubheadline;
@@ -184,14 +186,16 @@ export async function fetchWebsiteSettings(): Promise<WebsiteSettings> {
     }
     if (
       Array.isArray(merged.faqs) &&
-      merged.faqs.some((f) => /social experiment|gambling, betting|email otp/i.test(`${f.question} ${f.answer}`))
+      merged.faqs.some((f) =>
+        /social experiment|gambling, betting|email otp|\bqr\b/i.test(`${f.question} ${f.answer}`),
+      )
     ) {
       merged.faqs = DEFAULT_WEBSITE_SETTINGS.faqs;
     }
     if (
       Array.isArray(merged.howItWorksSteps) &&
       merged.howItWorksSteps.some((s) =>
-        /demonstration draw|demonstration pass|email otp/i.test(`${s.title} ${s.description}`),
+        /demonstration draw|demonstration pass|email otp|\bqr\b/i.test(`${s.title} ${s.description}`),
       )
     ) {
       merged.howItWorksSteps = DEFAULT_WEBSITE_SETTINGS.howItWorksSteps;
@@ -273,6 +277,7 @@ export async function updateUserProfileDetails(
     city: string;
     photoUrl?: string;
     twoFactorEnabled?: boolean;
+    termsAccepted?: boolean;
   },
 ): Promise<{ isAdult: boolean }> {
   const age = payload.dateOfBirth ? calculateAgeFromDob(payload.dateOfBirth) : 0;
@@ -297,6 +302,9 @@ export async function updateUserProfileDetails(
       dateOfBirth: payload.dateOfBirth.trim().slice(0, 20),
       state: payload.state.trim().slice(0, 80),
       city: payload.city.trim().slice(0, 80),
+      ...(typeof payload.termsAccepted === 'boolean'
+        ? { termsAccepted: payload.termsAccepted }
+        : {}),
       ...(typeof payload.twoFactorEnabled === 'boolean'
         ? { twoFactorEnabled: payload.twoFactorEnabled }
         : {}),
@@ -306,6 +314,92 @@ export async function updateUserProfileDetails(
     return { isAdult };
   } catch (error) {
     return handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
+  }
+}
+
+export interface BankDetailsInput {
+  bankHolderName: string;
+  bankCifNumber: string;
+  bankAccountNumber: string;
+  bankIfscCode: string;
+  bankName: string;
+  bankBranch: string;
+}
+
+export async function updateUserBankDetails(
+  uid: string,
+  payload: BankDetailsInput,
+): Promise<void> {
+  const bankHolderName = payload.bankHolderName.trim().slice(0, 120);
+  const bankCifNumber = payload.bankCifNumber.trim().slice(0, 40);
+  const bankAccountNumber = payload.bankAccountNumber.trim().slice(0, 40);
+  const bankIfscCode = payload.bankIfscCode.trim().toUpperCase().slice(0, 20);
+  const bankName = payload.bankName.trim().slice(0, 120);
+  const bankBranch = payload.bankBranch.trim().slice(0, 120);
+
+  if (
+    !bankHolderName ||
+    !bankCifNumber ||
+    !bankAccountNumber ||
+    !bankIfscCode ||
+    !bankName ||
+    !bankBranch
+  ) {
+    throw new Error(
+      'All bank details (Holder Name, CIF Number, Account Number, IFSC Code, Bank Name, and Branch) are required.',
+    );
+  }
+
+  try {
+    await updateDoc(doc(db, 'users', uid, 'private', 'profile'), {
+      bankHolderName,
+      bankCifNumber,
+      bankAccountNumber,
+      bankIfscCode,
+      bankName,
+      bankBranch,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    return handleFirestoreError(error, OperationType.UPDATE, `users/${uid}/private/profile`);
+  }
+}
+
+export async function deleteAllUserAccountData(
+  uid: string,
+): Promise<{ authDeleted: boolean; requiresRecentLogin: boolean }> {
+  try {
+    const batch = writeBatch(db);
+
+    try {
+      const supportSnap = await getDocs(
+        query(collection(db, 'supportRequests'), where('userId', '==', uid), limit(100)),
+      );
+      supportSnap.docs.forEach((d) => batch.delete(d.ref));
+    } catch {
+      // Unverified users cannot create supportRequests; ignore list failure
+    }
+
+    try {
+      const notifSnap = await getDocs(
+        query(collection(db, 'notifications'), where('userId', '==', uid), limit(100)),
+      );
+      notifSnap.docs.forEach((d) => batch.delete(d.ref));
+    } catch {
+      // Ignore if user has no list permission on notifications
+    }
+
+    batch.delete(doc(db, 'users', uid, 'private', 'profile'));
+    batch.delete(doc(db, 'users', uid));
+    await batch.commit();
+
+    const authOutcome = await deleteCurrentAuthUser();
+    return {
+      authDeleted: authOutcome.deleted,
+      requiresRecentLogin: authOutcome.requiresRecentLogin,
+    };
+  } catch (error) {
+    return handleFirestoreError(error, OperationType.DELETE, `users/${uid}`);
   }
 }
 

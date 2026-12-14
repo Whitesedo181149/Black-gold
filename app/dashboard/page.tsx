@@ -10,13 +10,13 @@ import {
   CheckCircle2,
   Clock,
   History,
+  Landmark,
   LayoutDashboard,
   LifeBuoy,
   Lock,
   LogOut,
   MailCheck,
   Menu,
-  QrCode,
   RefreshCw,
   Search,
   Shield,
@@ -35,16 +35,19 @@ import { TicketBuyModal } from '@/components/TicketBuyModal';
 import { CountdownClock } from '@/components/CountdownClock';
 import {
   calculateAgeFromDob,
+  deleteAllUserAccountData,
   fetchUserNotifications,
   fetchUserSupportRequests,
   fetchUserTickets,
   markNotificationRead,
   submitSupportRequest,
+  updateUserBankDetails,
   updateUserProfileDetails,
 } from '@/lib/firestore-service';
 import { compressImageFile, formatDrawTiming, formatTicketPrice } from '@/lib/image-compress';
 import { formatFirebaseAuthError } from '@/lib/firebase';
 import { OFFICIAL_CONTACT_EMAIL } from '@/lib/default-cms';
+import { INDIAN_STATES_AND_UTS } from '@/lib/india-states';
 import type {
   AppNotification,
   DemonstrationDraw,
@@ -131,6 +134,19 @@ export default function UserDashboardPage() {
   }>({});
   const [savingProfile, setSavingProfile] = useState(false);
 
+  const [bankEdits, setBankEdits] = useState<{
+    bankHolderName?: string;
+    bankCifNumber?: string;
+    bankAccountNumber?: string;
+    bankIfscCode?: string;
+    bankName?: string;
+    bankBranch?: string;
+  }>({});
+  const [savingBank, setSavingBank] = useState(false);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [deletingAccount, setDeletingAccount] = useState(false);
+  const [deletedBanner, setDeletedBanner] = useState('');
+
   const displayName = profileEdits.displayName ?? publicUser?.displayName ?? '';
   const fullName = profileEdits.fullName ?? privateProfile?.fullName ?? '';
   const mobileNumber = profileEdits.mobileNumber ?? privateProfile?.mobileNumber ?? '';
@@ -140,6 +156,15 @@ export default function UserDashboardPage() {
   const photoUrl = profileEdits.photoUrl ?? publicUser?.photoUrl ?? user?.photoURL ?? '';
   const twoFactorEnabled =
     profileEdits.twoFactorEnabled ?? Boolean(privateProfile?.twoFactorEnabled);
+
+  const bankHolderName =
+    bankEdits.bankHolderName ?? privateProfile?.bankHolderName ?? fullName ?? '';
+  const bankCifNumber = bankEdits.bankCifNumber ?? privateProfile?.bankCifNumber ?? '';
+  const bankAccountNumber =
+    bankEdits.bankAccountNumber ?? privateProfile?.bankAccountNumber ?? '';
+  const bankIfscCode = bankEdits.bankIfscCode ?? privateProfile?.bankIfscCode ?? '';
+  const bankName = bankEdits.bankName ?? privateProfile?.bankName ?? '';
+  const bankBranch = bankEdits.bankBranch ?? privateProfile?.bankBranch ?? '';
 
   // Support form state
   const [supportSubject, setSupportSubject] = useState('');
@@ -299,6 +324,57 @@ export default function UserDashboardPage() {
     }
   };
 
+  const handleSaveBankDetails = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    setFeedback(null);
+    setSavingBank(true);
+    try {
+      await updateUserBankDetails(user.uid, {
+        bankHolderName,
+        bankCifNumber,
+        bankAccountNumber,
+        bankIfscCode,
+        bankName,
+        bankBranch,
+      });
+      await refreshUserData();
+      setFeedback({ type: 'ok', text: 'Bank account details saved securely.' });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to update bank details.',
+      });
+    } finally {
+      setSavingBank(false);
+    }
+  };
+
+  const handleDeleteAllDetails = async () => {
+    if (!user) return;
+    setDeletingAccount(true);
+    setFeedback(null);
+    try {
+      const outcome = await deleteAllUserAccountData(user.uid);
+      setTickets([]);
+      setNotifications([]);
+      setSupportRequests([]);
+      setConfirmDeleteOpen(false);
+      setDeletedBanner(
+        outcome.requiresRecentLogin
+          ? 'All of your profile, bank details, and personal data have been permanently deleted from BLACK GOLD. Please sign in again if you also wish to remove your Firebase login credentials.'
+          : 'Your account and all personal & bank details have been permanently deleted from BLACK GOLD.',
+      );
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to delete your account details.',
+      });
+    } finally {
+      setDeletingAccount(false);
+    }
+  };
+
   const handleSupportSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user) return;
@@ -357,6 +433,11 @@ export default function UserDashboardPage() {
           </div>
         ) : !user ? (
           <div className="gold-border-surface mx-auto max-w-xl rounded-2xl p-8 text-center sm:p-10">
+            {deletedBanner && (
+              <div className="mb-6 rounded-xl border border-emerald-500/40 bg-emerald-950/35 px-4 py-3 text-left text-xs text-emerald-200">
+                {deletedBanner}
+              </div>
+            )}
             <Lock className="mx-auto h-10 w-10 text-[#d4af37]" />
             <h1 className="font-display mt-4 text-2xl font-bold text-[#f3f1eb]">
               Participant Sign-In Required
@@ -603,6 +684,28 @@ export default function UserDashboardPage() {
                 </div>
               )}
 
+              {/* Bank Account Setup Banner */}
+              {publicUser?.isAdultConfirmed && !privateProfile?.bankAccountNumber && (
+                <div className="flex flex-col items-start justify-between gap-4 rounded-2xl border border-[#d4af37]/50 bg-[#d4af37]/10 p-5 sm:flex-row sm:items-center">
+                  <div>
+                    <p className="text-sm font-semibold text-[#f8e59d]">
+                      Add Bank Account Details
+                    </p>
+                    <p className="mt-1 text-xs text-[#d4d0c8]">
+                      Complete your Account Holder Name, CIF Number, Account Number, IFSC Code,
+                      Bank Name, and Branch to finalize your profile.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('profile')}
+                    className="gold-cta-btn rounded-xl px-4 py-2 text-xs font-semibold whitespace-nowrap shrink-0"
+                  >
+                    Add Bank Details
+                  </button>
+                </div>
+              )}
+
               {feedback && (
                 <div
                   className={`rounded-xl border px-4 py-3 text-xs ${
@@ -706,7 +809,7 @@ export default function UserDashboardPage() {
                                     onClick={() => setSelectedTicket(t)}
                                     className="text-xs font-semibold text-[#f3d27a] hover:underline"
                                   >
-                                    Inspect QR
+                                    View Ticket
                                   </button>
                                 </td>
                               </tr>
@@ -787,8 +890,8 @@ export default function UserDashboardPage() {
                               onClick={() => setSelectedTicket(t)}
                               className="inline-flex items-center gap-1.5 rounded-lg border border-[#d4af37]/40 bg-[#d4af37]/10 px-3 py-1.5 text-xs font-semibold text-[#f3d27a] hover:bg-[#d4af37]/20"
                             >
-                              <QrCode className="h-3.5 w-3.5" />
-                              <span>QR / Download</span>
+                              <Ticket className="h-3.5 w-3.5" />
+                              <span>View / Download</span>
                             </button>
                           </div>
                           <div className="mt-4 space-y-1 text-xs text-[#c9c5bc]">
@@ -1179,15 +1282,23 @@ export default function UserDashboardPage() {
                       />
                     </div>
                     <div>
-                      <label className="block text-xs text-[#a8a49c]">State</label>
-                      <input
-                        type="text"
+                      <label className="block text-xs text-[#a8a49c]">
+                        State / Union Territory (India)
+                      </label>
+                      <select
                         value={stateName}
                         onChange={(e) =>
                           setProfileEdits((p) => ({ ...p, stateName: e.target.value }))
                         }
-                        className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-sm text-[#f3f1eb]"
-                      />
+                        className="mt-1 w-full rounded-lg border border-white/15 bg-black/70 px-3.5 py-2.5 text-sm text-[#f3f1eb]"
+                      >
+                        <option value="">Select State / UT</option>
+                        {INDIAN_STATES_AND_UTS.map((st) => (
+                          <option key={st} value={st}>
+                            {st}
+                          </option>
+                        ))}
+                      </select>
                     </div>
                     <div>
                       <label className="block text-xs text-[#a8a49c]">City</label>
@@ -1210,6 +1321,118 @@ export default function UserDashboardPage() {
                       </button>
                     </div>
                   </form>
+
+                  {/* Bank Account Details Form */}
+                  <div className="mt-8 border-t border-white/10 pt-6">
+                    <div className="flex items-center gap-2">
+                      <Landmark className="h-5 w-5 text-[#f3d27a]" />
+                      <h3 className="font-display text-lg font-bold text-[#f3f1eb]">
+                        Bank Account Details
+                      </h3>
+                    </div>
+                    <p className="mt-1 text-xs text-[#a8a49c]">
+                      Keep your bank account holder name, CIF number, account number, IFSC code,
+                      bank name, and branch up to date.
+                    </p>
+
+                    <form
+                      onSubmit={handleSaveBankDetails}
+                      className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2"
+                    >
+                      <div>
+                        <label className="block text-xs text-[#a8a49c]">
+                          Account Holder Name
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={bankHolderName}
+                          onChange={(e) =>
+                            setBankEdits((b) => ({ ...b, bankHolderName: e.target.value }))
+                          }
+                          placeholder="As per bank passbook"
+                          className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-sm text-[#f3f1eb]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#a8a49c]">CIF Number</label>
+                        <input
+                          type="text"
+                          required
+                          value={bankCifNumber}
+                          onChange={(e) =>
+                            setBankEdits((b) => ({ ...b, bankCifNumber: e.target.value }))
+                          }
+                          placeholder="e.g. 89234120941"
+                          className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-sm text-[#f3f1eb]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#a8a49c]">Account Number</label>
+                        <input
+                          type="text"
+                          required
+                          value={bankAccountNumber}
+                          onChange={(e) =>
+                            setBankEdits((b) => ({ ...b, bankAccountNumber: e.target.value }))
+                          }
+                          placeholder="Bank account number"
+                          className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-sm text-[#f3f1eb]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#a8a49c]">IFSC Code</label>
+                        <input
+                          type="text"
+                          required
+                          value={bankIfscCode}
+                          onChange={(e) =>
+                            setBankEdits((b) => ({
+                              ...b,
+                              bankIfscCode: e.target.value.toUpperCase(),
+                            }))
+                          }
+                          placeholder="e.g. SBIN0001234"
+                          className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-sm uppercase text-[#f3f1eb]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#a8a49c]">Bank Name</label>
+                        <input
+                          type="text"
+                          required
+                          value={bankName}
+                          onChange={(e) =>
+                            setBankEdits((b) => ({ ...b, bankName: e.target.value }))
+                          }
+                          placeholder="e.g. State Bank of India"
+                          className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-sm text-[#f3f1eb]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-[#a8a49c]">Branch Name</label>
+                        <input
+                          type="text"
+                          required
+                          value={bankBranch}
+                          onChange={(e) =>
+                            setBankEdits((b) => ({ ...b, bankBranch: e.target.value }))
+                          }
+                          placeholder="e.g. Main Branch"
+                          className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-sm text-[#f3f1eb]"
+                        />
+                      </div>
+                      <div className="sm:col-span-2">
+                        <button
+                          type="submit"
+                          disabled={savingBank}
+                          className="gold-cta-btn rounded-xl px-6 py-2.5 text-sm font-semibold disabled:opacity-60"
+                        >
+                          {savingBank ? 'Saving Bank Details...' : 'Save Bank Details'}
+                        </button>
+                      </div>
+                    </form>
+                  </div>
                 </section>
               )}
 
@@ -1277,6 +1500,61 @@ export default function UserDashboardPage() {
                         </button>
                       </div>
                     </div>
+                  </div>
+
+                  {/* Permanent Self-Service Data Deletion */}
+                  <div className="rounded-xl border border-red-500/35 bg-red-950/20 p-5">
+                    <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+                      <div>
+                        <h3 className="text-sm font-semibold text-red-200">
+                          Delete All My Account &amp; Personal Details
+                        </h3>
+                        <p className="mt-1 text-xs text-[#c9c5bc]">
+                          Permanently remove your profile, bank account details, support requests,
+                          and personal notifications from BLACK GOLD.
+                        </p>
+                      </div>
+                      {!confirmDeleteOpen && (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteOpen(true)}
+                          className="inline-flex shrink-0 items-center gap-2 rounded-xl border border-red-500/50 bg-red-950/50 px-4 py-2.5 text-xs font-semibold text-red-200 transition-colors hover:bg-red-900/60"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                          <span>Delete My Details</span>
+                        </button>
+                      )}
+                    </div>
+
+                    {confirmDeleteOpen && (
+                      <div className="mt-4 flex flex-col gap-3 rounded-lg border border-red-500/40 bg-black/50 p-4 sm:flex-row sm:items-center sm:justify-between">
+                        <p className="text-xs text-red-200">
+                          This permanently deletes all of your personal and bank details from the
+                          website. Confirm deletion?
+                        </p>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            disabled={deletingAccount}
+                            onClick={() => setConfirmDeleteOpen(false)}
+                            className="rounded-lg border border-white/15 px-3.5 py-2 text-xs font-semibold text-[#d4d0c8] hover:text-white"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            disabled={deletingAccount}
+                            onClick={handleDeleteAllDetails}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-500 disabled:opacity-60"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            <span>
+                              {deletingAccount ? 'Deleting...' : 'Confirm Permanent Deletion'}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </section>
               )}

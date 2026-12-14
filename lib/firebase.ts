@@ -3,6 +3,7 @@
 import { initializeApp, getApps, getApp } from 'firebase/app';
 import {
   createUserWithEmailAndPassword,
+  deleteUser,
   getAuth,
   GoogleAuthProvider,
   reload,
@@ -79,6 +80,29 @@ export async function reloadAuthUser(targetUser?: User | null): Promise<User | n
 
 export async function logOut() {
   return signOut(auth);
+}
+
+export async function deleteCurrentAuthUser(): Promise<{
+  deleted: boolean;
+  requiresRecentLogin: boolean;
+}> {
+  const current = auth.currentUser;
+  if (!current) return { deleted: true, requiresRecentLogin: false };
+  try {
+    await deleteUser(current);
+    return { deleted: true, requiresRecentLogin: false };
+  } catch (err) {
+    if (
+      err &&
+      typeof err === 'object' &&
+      'code' in err &&
+      (err as { code?: unknown }).code === 'auth/requires-recent-login'
+    ) {
+      await signOut(auth);
+      return { deleted: false, requiresRecentLogin: true };
+    }
+    throw err;
+  }
 }
 
 export function formatFirebaseAuthError(error: unknown): string {
