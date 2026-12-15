@@ -1,16 +1,41 @@
 'use client';
 
-import { useState } from 'react';
+import { useState, type MouseEvent } from 'react';
 import Link from 'next/link';
-import { usePathname } from 'next/navigation';
-import { Menu, X, User, Shield } from 'lucide-react';
+import { usePathname, useRouter } from 'next/navigation';
+import { Menu, X, User } from 'lucide-react';
 import { usePlatform } from './PlatformProvider';
 import { DEFAULT_LOGO_URL } from '@/lib/default-cms';
 
+// Module-level tap tracker so rapid logo clicks persist even if click 1 triggers navigation to "/"
+let logoTapCount = 0;
+let lastLogoTapAt = 0;
+const LOGO_TAP_WINDOW_MS = 2000;
+const REQUIRED_ADMIN_TAPS = 5;
+
 export function SiteHeader() {
   const pathname = usePathname();
-  const { user, publicUser, isAdmin, settings, openAuthModal } = usePlatform();
+  const router = useRouter();
+  const { user, publicUser, settings, openAuthModal } = usePlatform();
   const [mobileOpen, setMobileOpen] = useState(false);
+
+  const handleLogoClick = (event: MouseEvent<HTMLAnchorElement>) => {
+    const now = Date.now();
+    if (now - lastLogoTapAt > LOGO_TAP_WINDOW_MS) {
+      logoTapCount = 0;
+    }
+
+    logoTapCount += 1;
+    lastLogoTapAt = now;
+
+    if (logoTapCount >= REQUIRED_ADMIN_TAPS) {
+      event.preventDefault();
+      logoTapCount = 0;
+      lastLogoTapAt = 0;
+      setMobileOpen(false);
+      router.push('/admin');
+    }
+  };
 
   const navLinks = [
     { href: '/', label: 'Home' },
@@ -23,10 +48,11 @@ export function SiteHeader() {
   return (
     <header className="sticky top-0 z-40 border-b border-[#d4af37]/20 bg-[#08080a]/85 backdrop-blur-xl">
       <div className="mx-auto flex max-w-7xl items-center justify-between gap-8 px-4 py-3 sm:px-6 lg:px-8">
-        {/* Zone 1: Brand Emblem + Single-line Wordmark */}
+        {/* Zone 1: Brand Emblem + Single-line Wordmark (5 rapid clicks open Admin Login) */}
         <Link
           href="/"
-          className="flex shrink-0 items-center gap-3 whitespace-nowrap"
+          onClick={handleLogoClick}
+          className="flex shrink-0 select-none items-center gap-3 whitespace-nowrap"
         >
           <img
             src={settings.logoUrl || DEFAULT_LOGO_URL}
@@ -61,35 +87,24 @@ export function SiteHeader() {
         {/* Zone 3: Single Primary Action / User Profile Icon */}
         <div className="flex shrink-0 items-center gap-3">
           {user ? (
-            <div className="flex items-center gap-2.5">
-              {isAdmin && (
-                <Link
-                  href="/admin"
-                  className="hidden items-center gap-1.5 rounded-lg border border-[#d4af37]/40 bg-[#d4af37]/10 px-3 py-2 text-xs font-semibold text-[#f3d27a] transition-colors hover:bg-[#d4af37]/20 sm:inline-flex whitespace-nowrap shrink-0"
-                >
-                  <Shield className="h-3.5 w-3.5" />
-                  <span>Admin Panel</span>
-                </Link>
+            <Link
+              href="/dashboard"
+              aria-label="Open User Dashboard"
+              className="flex items-center gap-2 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-semibold text-[#f3f1eb] transition-colors hover:border-[#d4af37]/60 hover:text-[#f3d27a] whitespace-nowrap shrink-0"
+            >
+              {publicUser?.photoUrl ? (
+                <img
+                  src={publicUser.photoUrl}
+                  alt={publicUser.displayName}
+                  className="h-6 w-6 rounded-full border border-[#d4af37]/60 object-cover"
+                />
+              ) : (
+                <User className="h-4 w-4 text-[#e6c25a]" />
               )}
-              <Link
-                href="/dashboard"
-                aria-label="Open User Dashboard"
-                className="flex items-center gap-2 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-semibold text-[#f3f1eb] transition-colors hover:border-[#d4af37]/60 hover:text-[#f3d27a] whitespace-nowrap shrink-0"
-              >
-                {publicUser?.photoUrl ? (
-                  <img
-                    src={publicUser.photoUrl}
-                    alt={publicUser.displayName}
-                    className="h-6 w-6 rounded-full border border-[#d4af37]/60 object-cover"
-                  />
-                ) : (
-                  <User className="h-4 w-4 text-[#e6c25a]" />
-                )}
-                <span className="max-w-[110px] truncate">
-                  {publicUser?.displayName || 'Dashboard'}
-                </span>
-              </Link>
-            </div>
+              <span className="max-w-[110px] truncate">
+                {publicUser?.displayName || 'Dashboard'}
+              </span>
+            </Link>
           ) : (
             <button
               type="button"
@@ -132,15 +147,6 @@ export function SiteHeader() {
                 className="rounded-lg px-3 py-2.5 text-sm font-medium text-[#f3d27a] hover:bg-white/5"
               >
                 User Dashboard
-              </Link>
-            )}
-            {isAdmin && (
-              <Link
-                href="/admin"
-                onClick={() => setMobileOpen(false)}
-                className="rounded-lg px-3 py-2.5 text-sm font-medium text-[#f3d27a] hover:bg-white/5"
-              >
-                Super Admin Panel
               </Link>
             )}
           </div>

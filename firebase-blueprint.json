@@ -162,8 +162,8 @@
       "properties": {
         "siteName": { "type": "string", "minLength": 1, "maxLength": 80 },
         "tagline": { "type": "string", "minLength": 1, "maxLength": 160 },
-        "logoUrl": { "type": "string", "maxLength": 500 },
-        "backgroundImageUrl": { "type": "string", "maxLength": 500 },
+        "logoUrl": { "type": "string", "maxLength": 200000 },
+        "backgroundImageUrl": { "type": "string", "maxLength": 200000 },
         "heroHeadline": { "type": "string", "minLength": 1, "maxLength": 200 },
         "heroSubheadline": { "type": "string", "maxLength": 600 },
         "aboutTitle": { "type": "string", "maxLength": 160 },
@@ -216,6 +216,18 @@
         "count": { "type": "number" }
       },
       "required": ["count"]
+    },
+    "AdminSecurity": {
+      "title": "AdminSecurity",
+      "description": "Cloud-persisted salted scrypt passcode hash for Super Admin panel lock.",
+      "type": "object",
+      "properties": {
+        "hash": { "type": "string", "minLength": 32, "maxLength": 256 },
+        "salt": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "updatedBy": { "type": "string", "maxLength": 200 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["hash", "salt", "updatedBy", "updatedAt"]
     }
   },
   "firestore": {
@@ -230,6 +242,10 @@
     "/admins/{adminUid}": {
       "schema": { "$ref": "#/entities/AdminUser" },
       "description": "Admin role and permission assignments."
+    },
+    "/adminSecurity/{docId}": {
+      "schema": { "$ref": "#/entities/AdminSecurity" },
+      "description": "Admin panel security configuration persisted in Cloud Firestore."
     },
     "/demonstrationDraws/{drawId}": {
       "schema": { "$ref": "#/entities/DemonstrationDraw" },

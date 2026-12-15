@@ -12,7 +12,9 @@ import {
   signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
+  updatePassword,
   updateProfile,
+  verifyBeforeUpdateEmail,
   type User,
 } from 'firebase/auth';
 import { getFirestore, doc, getDocFromServer } from 'firebase/firestore';
@@ -103,6 +105,22 @@ export async function deleteCurrentAuthUser(): Promise<{
     }
     throw err;
   }
+}
+
+export async function updateCurrentUserPassword(newPassword: string): Promise<void> {
+  const current = auth.currentUser;
+  if (!current) {
+    throw new Error('Please sign in first to update your password.');
+  }
+  await updatePassword(current, newPassword);
+}
+
+export async function requestEmailChange(newEmail: string): Promise<void> {
+  const current = auth.currentUser;
+  if (!current) {
+    throw new Error('Please sign in first to change your login email.');
+  }
+  await verifyBeforeUpdateEmail(current, newEmail.trim());
 }
 
 export function formatFirebaseAuthError(error: unknown): string {

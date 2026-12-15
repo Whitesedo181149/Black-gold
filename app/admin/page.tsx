@@ -17,6 +17,7 @@ import {
   KeyRound,
   LayoutDashboard,
   Lock,
+  LogOut,
   MailCheck,
   Plus,
   RefreshCw,
@@ -53,7 +54,12 @@ import {
   seedInitialPlatformData,
 } from '@/lib/firestore-service';
 import { compressImageFile, formatDrawTiming, formatTicketPrice } from '@/lib/image-compress';
-import { formatFirebaseAuthError } from '@/lib/firebase';
+import {
+  formatFirebaseAuthError,
+  requestEmailChange,
+  updateCurrentUserPassword,
+} from '@/lib/firebase';
+import { ADMIN_BOOTSTRAP_EMAIL } from '@/lib/default-cms';
 import type {
   AdminLog,
   AdminUserRecord,
@@ -110,6 +116,7 @@ export default function SuperAdminPage() {
     handleEmailSignIn,
     handleGoogleSignIn,
     handleForgotPassword,
+    handleSignOut,
     refreshPlatformData,
   } = usePlatform();
 
@@ -196,23 +203,56 @@ export default function SuperAdminPage() {
   const [notifTitle, setNotifTitle] = useState('');
   const [notifMessage, setNotifMessage] = useState('');
 
-  // Admin role draft
+  // Admin role & credential reset drafts
   const [newAdminUid, setNewAdminUid] = useState('');
   const [newAdminEmail, setNewAdminEmail] = useState('');
   const [newAdminRole, setNewAdminRole] = useState<AdminUserRecord['role']>('MODERATOR');
+  const [currentPasscodeInput, setCurrentPasscodeInput] = useState('');
+  const [newPasscodeInput, setNewPasscodeInput] = useState('');
+  const [passcodeUpdateBusy, setPasscodeUpdateBusy] = useState(false);
+  const [resetPasscodeMode, setResetPasscodeMode] = useState(false);
+  const [adminNewEmail, setAdminNewEmail] = useState('');
+  const [adminNewPassword, setAdminNewPassword] = useState('');
+  const [showNewAdminPw, setShowNewAdminPw] = useState(false);
+  const [credBusy, setCredBusy] = useState(false);
 
   useEffect(() => {
-    fetch('/api/admin/passcode')
-      .then((r) => r.json())
-      .then((d) =>
+    if (!authReady || !user || !isAdmin) return;
+    let cancelled = false;
+    user
+      .getIdToken()
+      .then((token) =>
+        fetch('/api/admin/passcode', {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+      )
+      .then(async (r) => {
+        const d = await r.json();
+        if (!r.ok) {
+          throw new Error(d.error || 'Unable to verify cloud passcode status.');
+        }
+        return d;
+      })
+      .then((d) => {
+        if (cancelled) return;
         setPasscodeStatus({
           loaded: true,
           configured: Boolean(d.configured),
           mode: d.mode || 'unclaimed',
-        }),
-      )
-      .catch(() => setPasscodeStatus({ loaded: true, configured: false, mode: 'unclaimed' }));
-  }, []);
+        });
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setPasscodeStatus({ loaded: true, configured: false, mode: 'unclaimed' });
+          if (err instanceof Error && err.message) {
+            setPasscodeError(err.message);
+          }
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [authReady, user, isAdmin]);
 
   const loadAdminDatasets = useCallback(async () => {
     if (!user || !isAdmin) return;
@@ -273,6 +313,11 @@ export default function SuperAdminPage() {
     setPasscodeError('');
     try {
       const token = await user.getIdToken();
+      const action = resetPasscodeMode
+        ? 'reset'
+        : passcodeStatus.configured
+          ? 'verify'
+          : 'claim';
       const res = await fetch('/api/admin/passcode', {
         method: 'POST',
         headers: {
@@ -280,7 +325,7 @@ export default function SuperAdminPage() {
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({
-          action: passcodeStatus.configured ? 'verify' : 'claim',
+          action,
           passcode: passcodeInput,
         }),
       });
@@ -290,6 +335,7 @@ export default function SuperAdminPage() {
       }
       setPasscodeStatus((prev) => ({ ...prev, configured: true, mode: data.mode || prev.mode }));
       setPasscodeUnlocked(true);
+      setResetPasscodeMode(false);
       setPasscodeInput('');
     } catch (err) {
       setPasscodeError(err instanceof Error ? err.message : 'Passcode rejected.');
@@ -608,8 +654,9 @@ export default function SuperAdminPage() {
                 Super Admin Login
               </h1>
               <p className="mt-2 text-xs text-[#a8a49c]">
-                Enter your authorized Administrator Gmail and Password to access the BLACK GOLD
-                Admin Panel.
+                Sign in with your authorized Admin Gmail (
+                <span className="text-[#f3d27a]">{ADMIN_BOOTSTRAP_EMAIL}</span>) and password to
+                access the BLACK GOLD Admin Panel.
               </p>
             </div>
 
@@ -634,7 +681,7 @@ export default function SuperAdminPage() {
                   required
                   value={adminLoginEmail}
                   onChange={(e) => setAdminLoginEmail(e.target.value)}
-                  placeholder="admin@gmail.com"
+                  placeholder={ADMIN_BOOTSTRAP_EMAIL}
                   className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
                 />
               </div>
@@ -646,21 +693,21 @@ export default function SuperAdminPage() {
                   <button
                     type="button"
                     onClick={async () => {
-                      if (!adminLoginEmail.trim()) {
-                        setAdminLoginErr('Enter your admin email first to send a password reset link.');
-                        return;
-                      }
+                      const targetEmail = adminLoginEmail.trim() || ADMIN_BOOTSTRAP_EMAIL;
+                      setAdminLoginEmail(targetEmail);
                       try {
-                        await handleForgotPassword(adminLoginEmail);
+                        await handleForgotPassword(targetEmail);
                         setAdminLoginErr('');
-                        setAdminLoginInfo(`Password reset link sent to ${adminLoginEmail.trim()}.`);
+                        setAdminLoginInfo(
+                          `Password reset / setup email sent to ${targetEmail}. Check your inbox and spam folder.`,
+                        );
                       } catch (err) {
                         setAdminLoginErr(formatFirebaseAuthError(err));
                       }
                     }}
                     className="text-xs font-medium text-[#f3d27a] hover:underline"
                   >
-                    Forgot Password?
+                    Reset Admin Password
                   </button>
                 </div>
                 <div className="relative mt-1">
@@ -717,11 +764,23 @@ export default function SuperAdminPage() {
           <div className="gold-border-surface mx-auto max-w-lg rounded-2xl p-8 text-center">
             <ShieldAlert className="mx-auto h-10 w-10 text-red-400" />
             <h1 className="font-display mt-4 text-2xl font-bold text-[#f3f1eb]">
-              Restricted Access
+              Restricted Admin Access
             </h1>
             <p className="mt-2 text-xs text-[#a8a49c]">
-              Your account ({user.email}) does not hold Super Admin or Moderator privileges.
+              Your currently signed-in account ({user.email}) is a standard participant account and
+              does not hold Super Admin privileges.
             </p>
+            <button
+              type="button"
+              onClick={async () => {
+                await handleSignOut();
+                setPasscodeUnlocked(false);
+              }}
+              className="gold-cta-btn mt-5 inline-flex items-center gap-2 rounded-xl px-5 py-2.5 text-xs font-semibold"
+            >
+              <LogOut className="h-4 w-4" />
+              <span>Sign Out &amp; Login with Admin Account</span>
+            </button>
           </div>
         ) : !passcodeUnlocked ? (
           <div className="gold-border-surface mx-auto max-w-md rounded-2xl p-8">
@@ -729,14 +788,18 @@ export default function SuperAdminPage() {
               <KeyRound className="h-6 w-6 text-[#d4af37]" />
               <div>
                 <h1 className="font-display text-xl font-bold text-[#f3f1eb]">
-                  {passcodeStatus.configured
-                    ? 'Admin Two-Factor Passcode'
-                    : 'First-Run Admin Setup'}
+                  {resetPasscodeMode
+                    ? 'Reset Cloud Admin Passcode'
+                    : passcodeStatus.configured
+                      ? 'Admin Two-Factor Passcode'
+                      : 'First-Run Admin Setup'}
                 </h1>
                 <p className="text-xs text-[#a8a49c]">
-                  {passcodeStatus.configured
-                    ? 'Enter your Super Admin passcode to unlock administrative controls.'
-                    : 'Set your initial Super Admin passcode (hashed on the server) to lock this panel.'}
+                  {resetPasscodeMode
+                    ? 'Enter a new Super Admin passcode to replace your previous cloud passcode.'
+                    : passcodeStatus.configured
+                      ? 'Enter your Super Admin passcode to unlock administrative controls.'
+                      : 'Set your initial Super Admin passcode (saved in Cloud Firestore across restarts).'}
                 </p>
               </div>
             </div>
@@ -756,9 +819,11 @@ export default function SuperAdminPage() {
                   value={passcodeInput}
                   onChange={(e) => setPasscodeInput(e.target.value)}
                   placeholder={
-                    passcodeStatus.configured
-                      ? 'Enter admin passcode'
-                      : 'Create admin passcode (min 4 chars)'
+                    resetPasscodeMode
+                      ? 'Enter new admin passcode (min 4 chars)'
+                      : passcodeStatus.configured
+                        ? 'Enter admin passcode'
+                        : 'Create admin passcode (min 4 chars)'
                   }
                   className="w-full rounded-lg border border-white/15 bg-black/50 py-2.5 pl-4 pr-10 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
                 />
@@ -775,7 +840,35 @@ export default function SuperAdminPage() {
                 type="submit"
                 className="gold-cta-btn w-full rounded-xl px-5 py-2.5 text-sm font-semibold"
               >
-                {passcodeStatus.configured ? 'Unlock Super Admin Panel' : 'Claim & Unlock'}
+                {resetPasscodeMode
+                  ? 'Reset Passcode & Unlock'
+                  : passcodeStatus.configured
+                    ? 'Unlock Super Admin Panel'
+                    : 'Save to Cloud & Unlock'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPasscodeError('');
+                  setPasscodeInput('');
+                  setResetPasscodeMode((p) => !p);
+                }}
+                className="w-full rounded-xl border border-[#d4af37]/35 bg-[#d4af37]/10 px-4 py-2 text-center text-xs font-semibold text-[#f3d27a] transition-colors hover:bg-[#d4af37]/20"
+              >
+                {resetPasscodeMode
+                  ? 'Back to Enter Existing Passcode'
+                  : 'Forgot Passcode? Reset Cloud Passcode'}
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  await handleSignOut();
+                  setPasscodeUnlocked(false);
+                }}
+                className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-white/15 px-4 py-2 text-xs font-semibold text-[#c9c5bc] hover:text-white"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                <span>Sign Out Admin ({user.email})</span>
               </button>
             </form>
           </div>
@@ -786,6 +879,9 @@ export default function SuperAdminPage() {
               <div className="border-b border-white/10 pb-3">
                 <p className="font-display text-sm font-bold text-[#f3d27a]">SUPER ADMIN PANEL</p>
                 <p className="truncate text-xs text-[#a8a49c]">{user.email}</p>
+                <p className="mt-1 text-[10px] text-emerald-400">
+                  Cloud Synced · Separate from User Dashboard
+                </p>
               </div>
 
               <nav className="mt-3 grid grid-cols-2 gap-1 sm:grid-cols-3 lg:grid-cols-1">
@@ -808,6 +904,17 @@ export default function SuperAdminPage() {
                     </button>
                   );
                 })}
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await handleSignOut();
+                    setPasscodeUnlocked(false);
+                  }}
+                  className="col-span-2 mt-2 flex items-center gap-2.5 rounded-xl border-t border-white/10 px-3 pt-3 pb-2 text-left text-xs font-medium text-red-300 hover:text-red-200 sm:col-span-3 lg:col-span-1"
+                >
+                  <LogOut className="h-4 w-4 shrink-0" />
+                  <span>Sign Out Admin</span>
+                </button>
               </nav>
             </aside>
 
@@ -1770,7 +1877,7 @@ export default function SuperAdminPage() {
                                 type="button"
                                 onClick={async () => {
                                   await adminToggleWinnerHomepage(
-                                    w.winnerId,
+                                    w,
                                     !shown,
                                     user.uid,
                                     user.email || '',
@@ -1879,17 +1986,39 @@ export default function SuperAdminPage() {
                     </div>
                     <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                       <div>
-                        <label className="block text-xs text-[#a8a49c]">Website Logo URL</label>
+                        <label className="block text-xs text-[#a8a49c]">Website Logo URL or Upload</label>
                         <input
                           type="text"
                           value={cmsDraft.logoUrl}
                           onChange={(e) => setCmsDraft({ ...cmsDraft, logoUrl: e.target.value })}
                           className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2 text-xs"
                         />
+                        <label className="mt-2 inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#d4af37]/40 bg-[#d4af37]/10 px-3 py-1 text-[11px] font-semibold text-[#f3d27a] hover:bg-[#d4af37]/20">
+                          <Camera className="h-3.5 w-3.5" />
+                          <span>Upload Logo Image</span>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            onChange={async (e) => {
+                              const file = e.target.files?.[0];
+                              if (!file) return;
+                              try {
+                                const compressed = await compressImageFile(file, 320, 0.8, 120000);
+                                setCmsDraft({ ...cmsDraft, logoUrl: compressed });
+                              } catch (err) {
+                                setStatusMsg({
+                                  type: 'err',
+                                  text: err instanceof Error ? err.message : 'Unable to upload logo.',
+                                });
+                              }
+                            }}
+                            className="sr-only"
+                          />
+                        </label>
                       </div>
                       <div>
                         <label className="block text-xs text-[#a8a49c]">
-                          Coal Background Image URL
+                          Coal Background Image URL or Upload
                         </label>
                         <input
                           type="text"
@@ -1899,6 +2028,28 @@ export default function SuperAdminPage() {
                           }
                           className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2 text-xs"
                         />
+                        <label className="mt-2 inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#d4af37]/40 bg-[#d4af37]/10 px-3 py-1 text-[11px] font-semibold text-[#f3d27a] hover:bg-[#d4af37]/20">
+                          <Camera className="h-3.5 w-3.5" />
+                          <span>Upload Background Image</span>
+                          <input
+                            type="file"
+                            accept="image/*"
+                            onChange={async (e) => {
+                              const file = e.target.files?.[0];
+                              if (!file) return;
+                              try {
+                                const compressed = await compressImageFile(file, 960, 0.75, 175000);
+                                setCmsDraft({ ...cmsDraft, backgroundImageUrl: compressed });
+                              } catch (err) {
+                                setStatusMsg({
+                                  type: 'err',
+                                  text: err instanceof Error ? err.message : 'Unable to upload background.',
+                                });
+                              }
+                            }}
+                            className="sr-only"
+                          />
+                        </label>
                       </div>
                     </div>
                     <div>
@@ -2038,8 +2189,286 @@ export default function SuperAdminPage() {
               {/* J. SECURITY MANAGEMENT */}
               {activeModule === 'security' && (
                 <section className="space-y-6">
+                  {/* Admin Gmail & Password Reset */}
+                  <div className="gold-border-surface rounded-2xl p-6 space-y-5">
+                    <div>
+                      <h2 className="font-display text-xl font-bold">
+                        Admin Gmail &amp; Password Reset
+                      </h2>
+                      <p className="mt-1 text-xs text-[#a8a49c]">
+                        Current Admin Gmail:{' '}
+                        <span className="font-semibold text-[#f3d27a]">{user.email}</span>. Update
+                        your login password, send a password reset email, or request an Admin Gmail
+                        change.
+                      </p>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
+                      {/* Update / Reset Password */}
+                      <form
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          setCredBusy(true);
+                          setStatusMsg(null);
+                          try {
+                            await updateCurrentUserPassword(adminNewPassword);
+                            setAdminNewPassword('');
+                            setStatusMsg({
+                              type: 'ok',
+                              text: 'Admin password updated successfully in Firebase Authentication.',
+                            });
+                          } catch (err) {
+                            setStatusMsg({
+                              type: 'err',
+                              text: formatFirebaseAuthError(err),
+                            });
+                          } finally {
+                            setCredBusy(false);
+                          }
+                        }}
+                        className="rounded-xl border border-white/10 bg-black/45 p-4 space-y-3"
+                      >
+                        <p className="text-xs font-semibold text-[#f3f1eb]">
+                          Set New Admin Password
+                        </p>
+                        <div className="relative">
+                          <input
+                            type={showNewAdminPw ? 'text' : 'password'}
+                            required
+                            minLength={6}
+                            value={adminNewPassword}
+                            onChange={(e) => setAdminNewPassword(e.target.value)}
+                            placeholder="New password (min 6 chars)"
+                            className="w-full rounded-lg border border-white/15 bg-black/50 py-2 pl-3 pr-9 text-xs text-[#f3f1eb]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowNewAdminPw((p) => !p)}
+                            aria-label={showNewAdminPw ? 'Hide password' : 'Show password'}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-[#a8a49c] hover:text-[#f3d27a]"
+                          >
+                            {showNewAdminPw ? (
+                              <EyeOff className="h-3.5 w-3.5" />
+                            ) : (
+                              <Eye className="h-3.5 w-3.5" />
+                            )}
+                          </button>
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="submit"
+                            disabled={credBusy}
+                            className="gold-cta-btn rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-60"
+                          >
+                            {credBusy ? 'Updating...' : 'Update Password'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={credBusy}
+                            onClick={async () => {
+                              if (!user.email) return;
+                              setCredBusy(true);
+                              setStatusMsg(null);
+                              try {
+                                await handleForgotPassword(user.email);
+                                setStatusMsg({
+                                  type: 'ok',
+                                  text: `Password reset email sent to ${user.email}.`,
+                                });
+                              } catch (err) {
+                                setStatusMsg({
+                                  type: 'err',
+                                  text: formatFirebaseAuthError(err),
+                                });
+                              } finally {
+                                setCredBusy(false);
+                              }
+                            }}
+                            className="rounded-lg border border-[#d4af37]/40 px-3 py-2 text-xs font-semibold text-[#f3d27a] hover:bg-[#d4af37]/10"
+                          >
+                            Send Reset Email
+                          </button>
+                        </div>
+                      </form>
+
+                      {/* Change Admin Gmail */}
+                      <form
+                        onSubmit={async (e) => {
+                          e.preventDefault();
+                          setCredBusy(true);
+                          setStatusMsg(null);
+                          try {
+                            await requestEmailChange(adminNewEmail);
+                            setStatusMsg({
+                              type: 'ok',
+                              text: `Verification link sent to ${adminNewEmail.trim()}. Remember to also grant its UID SUPER_ADMIN below so you retain admin access.`,
+                            });
+                            setAdminNewEmail('');
+                          } catch (err) {
+                            setStatusMsg({
+                              type: 'err',
+                              text: formatFirebaseAuthError(err),
+                            });
+                          } finally {
+                            setCredBusy(false);
+                          }
+                        }}
+                        className="rounded-xl border border-white/10 bg-black/45 p-4 space-y-3"
+                      >
+                        <p className="text-xs font-semibold text-[#f3f1eb]">
+                          Change Current Admin Gmail
+                        </p>
+                        <input
+                          type="email"
+                          required
+                          value={adminNewEmail}
+                          onChange={(e) => setAdminNewEmail(e.target.value)}
+                          placeholder="new-admin@gmail.com"
+                          className="w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-xs text-[#f3f1eb]"
+                        />
+                        <button
+                          type="submit"
+                          disabled={credBusy}
+                          className="gold-cta-btn rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-60"
+                        >
+                          {credBusy ? 'Sending...' : 'Verify & Update Admin Gmail'}
+                        </button>
+                      </form>
+                    </div>
+                  </div>
+
                   <div className="gold-border-surface rounded-2xl p-6">
-                    <h2 className="font-display text-xl font-bold">Admin Roles & Permissions</h2>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h2 className="font-display text-xl font-bold">
+                          Cloud Admin Passcode (Persisted in Firestore)
+                        </h2>
+                        <p className="mt-1 text-xs text-[#a8a49c]">
+                          Your admin panel passcode is hashed and stored securely in Cloud
+                          Firestore, so it remains saved even if the server restarts.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setResetPasscodeMode((p) => !p);
+                          setCurrentPasscodeInput('');
+                        }}
+                        className="rounded-lg border border-[#d4af37]/40 bg-[#d4af37]/10 px-3 py-1.5 text-xs font-semibold text-[#f3d27a] hover:bg-[#d4af37]/20"
+                      >
+                        {resetPasscodeMode
+                          ? 'Use Current Passcode Instead'
+                          : 'Forgot Current Passcode? Reset'}
+                      </button>
+                    </div>
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        setPasscodeUpdateBusy(true);
+                        setStatusMsg(null);
+                        try {
+                          const token = await user.getIdToken();
+                          const res = await fetch('/api/admin/passcode', {
+                            method: 'POST',
+                            headers: {
+                              'Content-Type': 'application/json',
+                              Authorization: `Bearer ${token}`,
+                            },
+                            body: JSON.stringify({
+                              action: resetPasscodeMode ? 'reset' : 'update',
+                              currentPasscode: currentPasscodeInput,
+                              passcode: newPasscodeInput,
+                            }),
+                          });
+                          const data = await res.json();
+                          if (!res.ok) {
+                            throw new Error(data.error || 'Failed to update cloud passcode.');
+                          }
+                          setCurrentPasscodeInput('');
+                          setNewPasscodeInput('');
+                          setResetPasscodeMode(false);
+                          setPasscodeStatus({ loaded: true, configured: true, mode: 'cloud' });
+                          setStatusMsg({
+                            type: 'ok',
+                            text: 'Admin passcode saved in Cloud Firestore.',
+                          });
+                        } catch (err) {
+                          setStatusMsg({
+                            type: 'err',
+                            text:
+                              err instanceof Error
+                                ? err.message
+                                : 'Unable to update cloud passcode.',
+                          });
+                        } finally {
+                          setPasscodeUpdateBusy(false);
+                        }
+                      }}
+                      className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3"
+                    >
+                      {!resetPasscodeMode && (
+                        <input
+                          type="password"
+                          required
+                          value={currentPasscodeInput}
+                          onChange={(e) => setCurrentPasscodeInput(e.target.value)}
+                          placeholder="Current Admin Passcode"
+                          className="rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-xs"
+                        />
+                      )}
+                      <input
+                        type="password"
+                        required
+                        minLength={4}
+                        value={newPasscodeInput}
+                        onChange={(e) => setNewPasscodeInput(e.target.value)}
+                        placeholder="New Passcode (min 4 chars)"
+                        className="rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-xs"
+                      />
+                      <button
+                        type="submit"
+                        disabled={passcodeUpdateBusy}
+                        className="gold-cta-btn rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-60"
+                      >
+                        {passcodeUpdateBusy
+                          ? 'Saving...'
+                          : resetPasscodeMode
+                            ? 'Reset Cloud Passcode'
+                            : 'Update Cloud Passcode'}
+                      </button>
+                    </form>
+                  </div>
+
+                  <div className="gold-border-surface rounded-2xl p-6">
+                    <h2 className="font-display text-xl font-bold">
+                      Grant Admin Access by Email / UID
+                    </h2>
+                    <p className="mt-1 text-xs text-[#a8a49c]">
+                      Select any registered user email to auto-fill their UID and assign Admin
+                      privileges.
+                    </p>
+                    {usersList.length > 0 && (
+                      <div className="mt-3">
+                        <select
+                          value=""
+                          onChange={(e) => {
+                            const matched = usersList.find((u) => u.pub.uid === e.target.value);
+                            if (matched) {
+                              setNewAdminUid(matched.pub.uid);
+                              setNewAdminEmail(matched.priv?.email || '');
+                            }
+                          }}
+                          className="w-full rounded-lg border border-white/15 bg-black/60 px-3 py-2 text-xs text-[#f3f1eb]"
+                        >
+                          <option value="">Quick-fill from registered users...</option>
+                          {usersList.map(({ pub, priv }) => (
+                            <option key={pub.uid} value={pub.uid}>
+                              {priv?.email || pub.displayName} ({pub.uid.slice(0, 10)}...)
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
                     <form
                       onSubmit={async (e) => {
                         e.preventDefault();

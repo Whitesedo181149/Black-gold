@@ -194,8 +194,8 @@ service cloud.firestore {
         ])
         && data.siteName is string && data.siteName.size() >= 1 && data.siteName.size() <= 80
         && data.tagline is string && data.tagline.size() >= 1 && data.tagline.size() <= 160
-        && (!('logoUrl' in data) || (data.logoUrl is string && data.logoUrl.size() <= 500))
-        && (!('backgroundImageUrl' in data) || (data.backgroundImageUrl is string && data.backgroundImageUrl.size() <= 500))
+        && (!('logoUrl' in data) || (data.logoUrl is string && data.logoUrl.size() <= 200000))
+        && (!('backgroundImageUrl' in data) || (data.backgroundImageUrl is string && data.backgroundImageUrl.size() <= 200000))
         && data.heroHeadline is string && data.heroHeadline.size() >= 1 && data.heroHeadline.size() <= 200
         && data.heroSubheadline is string && data.heroSubheadline.size() >= 1 && data.heroSubheadline.size() <= 600
         && (!('heroTicketPreviewCode' in data) || (data.heroTicketPreviewCode is string && data.heroTicketPreviewCode.size() <= 60))
@@ -240,6 +240,15 @@ service cloud.firestore {
         && data.status in ['OPEN', 'IN_REVIEW', 'RESOLVED']
         && (!('adminReply' in data) || (data.adminReply is string && data.adminReply.size() <= 2000))
         && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAdminSecurity(data) {
+      return data.keys().hasAll(['hash', 'salt', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['hash', 'salt', 'updatedBy', 'updatedAt'])
+        && data.hash is string && data.hash.size() >= 32 && data.hash.size() <= 256
+        && data.salt is string && data.salt.size() >= 16 && data.salt.size() <= 128
+        && data.updatedBy is string && data.updatedBy.size() <= 200
         && data.updatedAt is timestamp;
     }
 
@@ -333,6 +342,17 @@ service cloud.firestore {
         && incoming().uid == adminUid
         && incoming().createdAt == request.time;
       allow delete: if isValidId(adminUid) && isAdmin();
+    }
+
+    // Cloud-Persisted Admin Panel Passcode Security
+    match /adminSecurity/{docId} {
+      allow get: if isValidId(docId) && isAdmin();
+      allow list: if false;
+      allow create, update: if isValidId(docId)
+        && isAdmin()
+        && isValidAdminSecurity(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
     }
 
     // Retired Legacy OTP Collection (strictly locked down)

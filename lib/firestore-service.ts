@@ -698,6 +698,7 @@ export async function saveDemonstrationDraw(
 ): Promise<void> {
   try {
     const ref = doc(db, 'demonstrationDraws', draw.drawId);
+    const existingSnap = await getDoc(ref);
     const parsedCloseMs = draw.closingTime ? Date.parse(draw.closingTime) : NaN;
     const computedCountdown =
       draw.countdownEndsAtMs ?? (!Number.isNaN(parsedCloseMs) ? parsedCloseMs : undefined);
@@ -722,7 +723,7 @@ export async function saveDemonstrationDraw(
       updatedAt: serverTimestamp(),
     };
 
-    if (isNew) {
+    if (!existingSnap.exists()) {
       await setDoc(ref, {
         ...payload,
         createdAt: serverTimestamp(),
@@ -733,7 +734,7 @@ export async function saveDemonstrationDraw(
     await logAdminAction(
       actorUid,
       actorEmail,
-      isNew ? 'CREATE_DRAW' : 'UPDATE_DRAW',
+      isNew || !existingSnap.exists() ? 'CREATE_DRAW' : 'UPDATE_DRAW',
       'demonstrationDraws',
       draw.drawId,
       `${isNew ? 'Created' : 'Updated'} draw "${draw.name}" (Price: ${payload.currency} ${payload.ticketPrice}, ${draw.status}, ${draw.currentEntries}/${draw.maxEntries}).`,
@@ -749,7 +750,22 @@ export async function deleteDemonstrationDraw(
   actorEmail: string,
 ): Promise<void> {
   try {
-    await deleteDoc(doc(db, 'demonstrationDraws', drawId));
+    const existingAll = await getDocs(query(collection(db, 'demonstrationDraws'), limit(30)));
+    if (existingAll.empty) {
+      const batch = writeBatch(db);
+      for (const p of PREVIEW_DRAWS) {
+        if (p.drawId !== drawId) {
+          batch.set(doc(db, 'demonstrationDraws', p.drawId), {
+            ...p,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+      }
+      await batch.commit();
+    } else {
+      await deleteDoc(doc(db, 'demonstrationDraws', drawId));
+    }
     await logAdminAction(
       actorUid,
       actorEmail,
@@ -865,11 +881,26 @@ export async function adminPublishSimulatedWinners(
       }
     }
 
-    batch.update(doc(db, 'demonstrationDraws', drawId), {
-      status: 'COMPLETED',
-      auditHash,
-      updatedAt: serverTimestamp(),
-    });
+    const drawRef = doc(db, 'demonstrationDraws', drawId);
+    const drawSnap = await getDoc(drawRef);
+    if (drawSnap.exists()) {
+      batch.update(drawRef, {
+        status: 'COMPLETED',
+        auditHash,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      const previewMatch = PREVIEW_DRAWS.find((p) => p.drawId === drawId);
+      if (previewMatch) {
+        batch.set(drawRef, {
+          ...previewMatch,
+          status: 'COMPLETED',
+          auditHash,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    }
 
     const notifId = `ntf-res-${drawId}-${Date.now()}`;
     batch.set(doc(db, 'notifications', notifId), {
@@ -934,15 +965,24 @@ export async function adminSaveCustomWinner(
 }
 
 export async function adminToggleWinnerHomepage(
-  winnerId: string,
+  winnerOrId: DemonstrationWinner | string,
   showOnHomepage: boolean,
   actorUid: string,
   actorEmail: string,
 ): Promise<void> {
+  const winnerId = typeof winnerOrId === 'string' ? winnerOrId : winnerOrId.winnerId;
   try {
-    await updateDoc(doc(db, 'demonstrationWinners', winnerId), {
-      showOnHomepage,
-    });
+    const ref = doc(db, 'demonstrationWinners', winnerId);
+    const snap = await getDoc(ref);
+    if (snap.exists()) {
+      await updateDoc(ref, { showOnHomepage });
+    } else if (typeof winnerOrId !== 'string') {
+      await setDoc(ref, {
+        ...winnerOrId,
+        showOnHomepage,
+        resultDate: serverTimestamp(),
+      });
+    }
     await logAdminAction(
       actorUid,
       actorEmail,
@@ -962,7 +1002,21 @@ export async function adminDeleteWinner(
   actorEmail: string,
 ): Promise<void> {
   try {
-    await deleteDoc(doc(db, 'demonstrationWinners', winnerId));
+    const existingAll = await getDocs(query(collection(db, 'demonstrationWinners'), limit(30)));
+    if (existingAll.empty) {
+      const batch = writeBatch(db);
+      for (const p of PREVIEW_WINNERS) {
+        if (p.winnerId !== winnerId) {
+          batch.set(doc(db, 'demonstrationWinners', p.winnerId), {
+            ...p,
+            resultDate: serverTimestamp(),
+          });
+        }
+      }
+      await batch.commit();
+    } else {
+      await deleteDoc(doc(db, 'demonstrationWinners', winnerId));
+    }
     await logAdminAction(
       actorUid,
       actorEmail,
