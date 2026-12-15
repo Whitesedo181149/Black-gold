@@ -287,8 +287,10 @@ export async function updateUserProfileDetails(
   const isAdult = age >= 18;
   try {
     const batch = writeBatch(db);
+    const safeDisplayName = payload.displayName.trim().slice(0, 80) || 'Participant';
+    const safeFullName = payload.fullName.trim().slice(0, 120) || safeDisplayName;
     const publicPatch: Record<string, unknown> = {
-      displayName: payload.displayName.trim().slice(0, 80),
+      displayName: safeDisplayName,
       isAdultConfirmed: isAdult,
       updatedAt: serverTimestamp(),
     };
@@ -297,7 +299,7 @@ export async function updateUserProfileDetails(
     }
     batch.update(doc(db, 'users', uid), publicPatch);
     batch.update(doc(db, 'users', uid, 'private', 'profile'), {
-      fullName: payload.fullName.trim().slice(0, 120),
+      fullName: safeFullName,
       mobileNumber: payload.mobileNumber.trim().slice(0, 30),
       dateOfBirth: payload.dateOfBirth.trim().slice(0, 20),
       state: payload.state.trim().slice(0, 80),
@@ -638,13 +640,24 @@ export async function seedInitialPlatformData(actorUid: string, actorEmail: stri
       batch.set(counterRef, { count: 14900 });
     }
 
-    for (const draw of PREVIEW_DRAWS) {
-      batch.set(doc(db, 'demonstrationDraws', draw.drawId), {
-        ...draw,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
+    const drawSnaps = await Promise.all(
+      PREVIEW_DRAWS.map((draw) => getDoc(doc(db, 'demonstrationDraws', draw.drawId))),
+    );
+    PREVIEW_DRAWS.forEach((draw, idx) => {
+      const drawRef = doc(db, 'demonstrationDraws', draw.drawId);
+      if (drawSnaps[idx].exists()) {
+        batch.update(drawRef, {
+          ...draw,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(drawRef, {
+          ...draw,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+    });
 
     for (const win of PREVIEW_WINNERS) {
       batch.set(doc(db, 'demonstrationWinners', win.winnerId), {
@@ -673,17 +686,36 @@ export async function saveWebsiteSettings(
   actorEmail: string,
 ): Promise<void> {
   try {
-    await setDoc(doc(db, 'websiteSettings', 'main'), {
-      ...settings,
+    const cleanSettings = {
+      siteName: (settings.siteName || DEFAULT_WEBSITE_SETTINGS.siteName).slice(0, 80),
+      tagline: (settings.tagline || DEFAULT_WEBSITE_SETTINGS.tagline).slice(0, 160),
+      logoUrl: (settings.logoUrl ?? '').slice(0, 200000),
+      backgroundImageUrl: (settings.backgroundImageUrl ?? '').slice(0, 200000),
+      heroHeadline: (settings.heroHeadline || DEFAULT_WEBSITE_SETTINGS.heroHeadline).slice(0, 200),
+      heroSubheadline: (settings.heroSubheadline || DEFAULT_WEBSITE_SETTINGS.heroSubheadline).slice(0, 600),
+      heroTicketPreviewCode: (settings.heroTicketPreviewCode || 'BG-DEMO-000001').slice(0, 60),
+      aboutTitle: (settings.aboutTitle || DEFAULT_WEBSITE_SETTINGS.aboutTitle).slice(0, 160),
+      aboutBody: (settings.aboutBody || DEFAULT_WEBSITE_SETTINGS.aboutBody).slice(0, 4000),
+      howItWorksSteps: Array.isArray(settings.howItWorksSteps) ? settings.howItWorksSteps.slice(0, 8) : [],
+      faqs: Array.isArray(settings.faqs) ? settings.faqs.slice(0, 20) : [],
+      contactEmail: (settings.contactEmail || DEFAULT_WEBSITE_SETTINGS.contactEmail).slice(0, 160),
+      contactPhone: (settings.contactPhone || DEFAULT_WEBSITE_SETTINGS.contactPhone).slice(0, 60),
+      contactAddress: (settings.contactAddress || DEFAULT_WEBSITE_SETTINGS.contactAddress).slice(0, 200),
+      footerNote: (settings.footerNote || DEFAULT_WEBSITE_SETTINGS.footerNote).slice(0, 400),
+      seoTitle: (settings.seoTitle || DEFAULT_WEBSITE_SETTINGS.seoTitle).slice(0, 120),
+      seoDescription: (settings.seoDescription || DEFAULT_WEBSITE_SETTINGS.seoDescription).slice(0, 300),
+      themeAccent: (settings.themeAccent || '#d4af37').slice(0, 40),
+      socialLinks: Array.isArray(settings.socialLinks) ? settings.socialLinks.slice(0, 10) : [],
       updatedAt: serverTimestamp(),
-    });
+    };
+    await setDoc(doc(db, 'websiteSettings', 'main'), cleanSettings);
     await logAdminAction(
       actorUid,
       actorEmail,
       'UPDATE_CMS_SETTINGS',
       'websiteSettings',
       'main',
-      `Updated CMS configuration (${settings.siteName}).`,
+      `Updated CMS configuration (${cleanSettings.siteName}).`,
     );
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, 'websiteSettings/main');
@@ -932,13 +964,34 @@ export async function adminSaveCustomWinner(
   actorUid: string,
   actorEmail: string,
 ): Promise<void> {
+  const safeWinnerId = winner.winnerId.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 128);
+  const safeDrawId = winner.drawId.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 128);
+  const safeTicketId = winner.ticketId.trim().replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 128);
+  const safeUserId =
+    winner.userId.trim().replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 128) ||
+    `admin-announced-${winner.position}`;
+  const safeDisplayName = winner.displayName.trim().slice(0, 80) || 'Winner';
+  const safeDrawName = winner.drawName.trim().slice(0, 140) || safeDrawId;
+
+  if (!safeTicketId) {
+    throw new Error('A valid Ticket Number (letters, numbers, hyphens) is required.');
+  }
+
   try {
-    await setDoc(doc(db, 'demonstrationWinners', winner.winnerId), {
+    await setDoc(doc(db, 'demonstrationWinners', safeWinnerId), {
       ...winner,
+      winnerId: safeWinnerId,
+      drawId: safeDrawId,
+      drawName: safeDrawName,
+      userId: safeUserId,
+      displayName: safeDisplayName,
+      ticketId: safeTicketId,
+      ...(winner.prizeTitle ? { prizeTitle: winner.prizeTitle.trim().slice(0, 140) } : {}),
       showOnHomepage: typeof winner.showOnHomepage === 'boolean' ? winner.showOnHomepage : true,
+      auditSeed: winner.auditSeed.slice(0, 128),
       resultDate: serverTimestamp(),
     });
-    const ticketSnap = await getDoc(doc(db, 'tickets', winner.ticketId));
+    const ticketSnap = await getDoc(doc(db, 'tickets', safeTicketId));
     if (ticketSnap.exists()) {
       const resultStatus =
         winner.position === 1
@@ -946,7 +999,7 @@ export async function adminSaveCustomWinner(
           : winner.position === 2
             ? 'WINNER_2ND'
             : 'WINNER_3RD';
-      await updateDoc(doc(db, 'tickets', winner.ticketId), {
+      await updateDoc(doc(db, 'tickets', safeTicketId), {
         ticketStatus: 'FINALIZED',
         resultStatus,
       });
@@ -956,11 +1009,11 @@ export async function adminSaveCustomWinner(
       actorEmail,
       'ANNOUNCE_CUSTOM_WINNER',
       'demonstrationWinners',
-      winner.winnerId,
-      `Announced Position #${winner.position} (${winner.displayName} / ${winner.ticketId}) for ${winner.drawId}.`,
+      safeWinnerId,
+      `Announced Position #${winner.position} (${safeDisplayName} / ${safeTicketId}) for ${safeDrawId}.`,
     );
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `demonstrationWinners/${winner.winnerId}`);
+    handleFirestoreError(error, OperationType.WRITE, `demonstrationWinners/${safeWinnerId}`);
   }
 }
 
@@ -1110,9 +1163,17 @@ export async function adminSaveAdminRole(
   actorUid: string,
   actorEmail: string,
 ): Promise<void> {
+  const safeUid = record.uid.trim().replace(/[^a-zA-Z0-9_-]/g, '');
+  const safeEmail = record.email.trim().slice(0, 200);
+  if (!safeUid || safeEmail.length < 3) {
+    throw new Error('A valid Firebase UID and email address are required.');
+  }
   try {
-    await setDoc(doc(db, 'admins', record.uid), {
+    await setDoc(doc(db, 'admins', safeUid), {
       ...record,
+      uid: safeUid,
+      email: safeEmail,
+      permissions: Array.isArray(record.permissions) ? record.permissions.slice(0, 20) : [],
       createdAt: serverTimestamp(),
     });
     await logAdminAction(
@@ -1120,10 +1181,10 @@ export async function adminSaveAdminRole(
       actorEmail,
       'ASSIGN_ADMIN_ROLE',
       'admins',
-      record.uid,
-      `Assigned role ${record.role} to ${record.email}.`,
+      safeUid,
+      `Assigned role ${record.role} to ${safeEmail}.`,
     );
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `admins/${record.uid}`);
+    handleFirestoreError(error, OperationType.WRITE, `admins/${safeUid}`);
   }
 }

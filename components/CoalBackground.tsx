@@ -33,19 +33,23 @@ export function CoalBackground() {
 
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { alpha: true });
     if (!ctx) return;
+
+    const isTouchOrSmall =
+      window.matchMedia('(pointer: coarse)').matches || window.innerWidth < 768;
 
     let width = window.innerWidth;
     let height = window.innerHeight;
-    let dpr = Math.min(window.devicePixelRatio || 1, 2);
+    let dpr = Math.min(window.devicePixelRatio || 1, isTouchOrSmall ? 1.25 : 1.5);
 
     const resize = () => {
       width = window.innerWidth;
       height = window.innerHeight;
-      dpr = Math.min(window.devicePixelRatio || 1, 2);
-      canvas.width = width * dpr;
-      canvas.height = height * dpr;
+      const smallNow = window.matchMedia('(pointer: coarse)').matches || width < 768;
+      dpr = Math.min(window.devicePixelRatio || 1, smallNow ? 1.25 : 1.5);
+      canvas.width = Math.floor(width * dpr);
+      canvas.height = Math.floor(height * dpr);
       canvas.style.width = `${width}px`;
       canvas.style.height = `${height}px`;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -53,7 +57,9 @@ export function CoalBackground() {
     resize();
 
     const particles: EmberParticle[] = [];
-    const count = Math.min(85, Math.max(38, Math.floor((width * height) / 22000)));
+    const count = isTouchOrSmall
+      ? 22
+      : Math.min(64, Math.max(32, Math.floor((width * height) / 28000)));
     for (let i = 0; i < count; i++) {
       const x = Math.random() * width;
       const y = Math.random() * height;
@@ -63,16 +69,17 @@ export function CoalBackground() {
         y,
         baseX: x,
         baseY: y,
-        vx: (Math.random() - 0.5) * 0.25,
-        vy: isEmber ? -(0.12 + Math.random() * 0.28) : (Math.random() - 0.5) * 0.14,
-        size: isEmber ? 1.2 + Math.random() * 2.4 : 4 + Math.random() * 8,
-        alpha: isEmber ? 0.25 + Math.random() * 0.45 : 0.12 + Math.random() * 0.2,
+        vx: (Math.random() - 0.5) * 0.22,
+        vy: isEmber ? -(0.1 + Math.random() * 0.24) : (Math.random() - 0.5) * 0.12,
+        size: isEmber ? 1.2 + Math.random() * 2.2 : 4 + Math.random() * 7,
+        alpha: isEmber ? 0.25 + Math.random() * 0.45 : 0.12 + Math.random() * 0.18,
         phase: Math.random() * Math.PI * 2,
         kind: isEmber ? 'ember' : 'shard',
       });
     }
 
     const onPointerMove = (e: PointerEvent) => {
+      if (e.pointerType === 'touch') return;
       pointerRef.current.targetX = e.clientX / Math.max(1, width);
       pointerRef.current.targetY = e.clientY / Math.max(1, height);
       pointerRef.current.active = true;
@@ -84,28 +91,36 @@ export function CoalBackground() {
       pointerRef.current.targetY = 0.5;
     };
 
-    window.addEventListener('resize', resize);
-    window.addEventListener('pointermove', onPointerMove, { passive: true });
-    window.addEventListener('pointerleave', onPointerLeave);
-
     let frameId = 0;
     let tick = 0;
+    let lastTime = 0;
+    const minFrameInterval = isTouchOrSmall ? 33 : 16; // ~30fps smooth ambient on mobile, 60fps desktop
 
-    const render = () => {
+    const render = (now: number) => {
+      if (document.hidden) {
+        frameId = requestAnimationFrame(render);
+        return;
+      }
+      if (now - lastTime < minFrameInterval) {
+        frameId = requestAnimationFrame(render);
+        return;
+      }
+      lastTime = now;
       tick += 0.016;
+
       const ptr = pointerRef.current;
       ptr.x += (ptr.targetX - ptr.x) * 0.06;
       ptr.y += (ptr.targetY - ptr.y) * 0.06;
 
-      // Smooth GPU-composited parallax movement of the cracked coal stone backdrop
-      if (textureRef.current) {
-        const offsetX = (ptr.x - 0.5) * -28;
-        const offsetY = (ptr.y - 0.5) * -22;
-        const tiltX = (ptr.y - 0.5) * 2.2;
-        const tiltY = (ptr.x - 0.5) * -2.2;
+      // Smooth GPU-composited parallax movement only on non-touch desktop screens
+      if (textureRef.current && !isTouchOrSmall) {
+        const offsetX = (ptr.x - 0.5) * -24;
+        const offsetY = (ptr.y - 0.5) * -18;
+        const tiltX = (ptr.y - 0.5) * 1.8;
+        const tiltY = (ptr.x - 0.5) * -1.8;
         textureRef.current.style.transform = `translate3d(${offsetX.toFixed(2)}px, ${offsetY.toFixed(
           2,
-        )}px, 0) scale(1.08) perspective(1100px) rotateX(${tiltX.toFixed(2)}deg) rotateY(${tiltY.toFixed(2)}deg)`;
+        )}px, 0) scale(1.06) perspective(1100px) rotateX(${tiltX.toFixed(2)}deg) rotateY(${tiltY.toFixed(2)}deg)`;
       }
 
       ctx.clearRect(0, 0, width, height);
@@ -113,27 +128,30 @@ export function CoalBackground() {
       const px = ptr.x * width;
       const py = ptr.y * height;
 
-      // Warm golden coal-fissure glow following cursor movement
-      const glowRadius = ptr.active ? 260 : 180;
-      const radial = ctx.createRadialGradient(px, py, 0, px, py, glowRadius);
-      radial.addColorStop(0, ptr.active ? 'rgba(243, 198, 79, 0.15)' : 'rgba(212, 175, 55, 0.06)');
-      radial.addColorStop(0.45, 'rgba(196, 128, 22, 0.05)');
-      radial.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.fillStyle = radial;
-      ctx.fillRect(0, 0, width, height);
+      if (!isTouchOrSmall) {
+        const glowRadius = ptr.active ? 240 : 170;
+        const radial = ctx.createRadialGradient(px, py, 0, px, py, glowRadius);
+        radial.addColorStop(0, ptr.active ? 'rgba(243, 198, 79, 0.14)' : 'rgba(212, 175, 55, 0.06)');
+        radial.addColorStop(0.45, 'rgba(196, 128, 22, 0.04)');
+        radial.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        ctx.fillStyle = radial;
+        ctx.fillRect(0, 0, width, height);
+      }
 
       for (const p of particles) {
         p.x += p.vx;
         p.y += p.vy;
 
-        // Coal shards and embers react organically when cursor roams nearby
-        const dx = p.x - px;
-        const dy = p.y - py;
-        const dist = Math.hypot(dx, dy);
-        if (dist < 170 && dist > 1) {
-          const force = ((170 - dist) / 170) * (p.kind === 'shard' ? 0.65 : 0.95);
-          p.x += (dx / dist) * force;
-          p.y += (dy / dist) * force;
+        let dist = 9999;
+        if (!isTouchOrSmall) {
+          const dx = p.x - px;
+          const dy = p.y - py;
+          dist = Math.hypot(dx, dy);
+          if (dist < 160 && dist > 1) {
+            const force = ((160 - dist) / 160) * (p.kind === 'shard' ? 0.6 : 0.9);
+            p.x += (dx / dist) * force;
+            p.y += (dy / dist) * force;
+          }
         }
 
         if (p.y < -20) p.y = height + 20;
@@ -141,12 +159,12 @@ export function CoalBackground() {
         if (p.x < -20) p.x = width + 20;
         if (p.x > width + 20) p.x = -20;
 
-        const proximityBoost = dist < 210 ? ((210 - dist) / 210) * 0.55 : 0;
+        const proximityBoost = !isTouchOrSmall && dist < 200 ? ((200 - dist) / 200) * 0.5 : 0;
         const pulse = 0.7 + 0.3 * Math.sin(tick * 2 + p.phase);
 
         if (p.kind === 'ember') {
           ctx.beginPath();
-          ctx.arc(p.x, p.y, p.size * (1 + proximityBoost * 0.5), 0, Math.PI * 2);
+          ctx.arc(p.x, p.y, p.size * (1 + proximityBoost * 0.45), 0, Math.PI * 2);
           ctx.fillStyle = `rgba(245, 198, 69, ${Math.min(0.9, p.alpha * pulse + proximityBoost)})`;
           ctx.fill();
         } else {
@@ -154,7 +172,7 @@ export function CoalBackground() {
           ctx.translate(p.x, p.y);
           ctx.rotate(p.phase + tick * 0.15);
           ctx.fillStyle = `rgba(24, 24, 28, ${Math.min(0.85, 0.55 + proximityBoost)})`;
-          ctx.strokeStyle = `rgba(212, 175, 55, ${0.12 + proximityBoost * 0.45})`;
+          ctx.strokeStyle = `rgba(212, 175, 55, ${0.12 + proximityBoost * 0.4})`;
           ctx.lineWidth = 0.8;
           ctx.beginPath();
           ctx.moveTo(-p.size, -p.size * 0.4);
@@ -170,6 +188,10 @@ export function CoalBackground() {
 
       frameId = requestAnimationFrame(render);
     };
+
+    window.addEventListener('resize', resize, { passive: true });
+    window.addEventListener('pointermove', onPointerMove, { passive: true });
+    window.addEventListener('pointerleave', onPointerLeave, { passive: true });
 
     frameId = requestAnimationFrame(render);
 

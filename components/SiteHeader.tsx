@@ -46,20 +46,20 @@ export function SiteHeader() {
   ];
 
   return (
-    <header className="sticky top-0 z-40 border-b border-[#d4af37]/20 bg-[#08080a]/85 backdrop-blur-xl">
-      <div className="mx-auto flex max-w-7xl items-center justify-between gap-8 px-4 py-3 sm:px-6 lg:px-8">
+    <header className="sticky top-0 z-40 border-b border-[#d4af37]/20 bg-[#08080a]/90 backdrop-blur-md">
+      <div className="mx-auto flex max-w-7xl items-center justify-between gap-3 px-3.5 py-2.5 sm:gap-6 sm:px-6 sm:py-3 lg:gap-8 lg:px-8">
         {/* Zone 1: Brand Emblem + Single-line Wordmark (5 rapid clicks open Admin Login) */}
         <Link
           href="/"
           onClick={handleLogoClick}
-          className="flex shrink-0 select-none items-center gap-3 whitespace-nowrap"
+          className="flex min-h-[44px] min-w-0 shrink-0 select-none items-center gap-2.5 whitespace-nowrap sm:gap-3"
         >
           <img
             src={settings.logoUrl || DEFAULT_LOGO_URL}
             alt="BLACK GOLD Logo"
-            className="h-10 w-10 rounded-full border border-[#d4af37]/60 object-cover shadow-[0_0_16px_rgba(212,175,55,0.28)]"
+            className="h-9 w-9 shrink-0 rounded-full border border-[#d4af37]/60 object-cover shadow-[0_0_16px_rgba(212,175,55,0.28)] sm:h-10 sm:w-10"
           />
-          <span className="font-display gold-metallic-text text-lg font-bold tracking-wider whitespace-nowrap shrink-0">
+          <span className="font-display gold-metallic-text text-base font-bold tracking-wider whitespace-nowrap shrink-0 sm:text-lg">
             {settings.siteName || 'BLACK GOLD'}
           </span>
         </Link>
@@ -85,12 +85,12 @@ export function SiteHeader() {
         </nav>
 
         {/* Zone 3: Single Primary Action / User Profile Icon */}
-        <div className="flex shrink-0 items-center gap-3">
+        <div className="flex shrink-0 items-center gap-2 sm:gap-3">
           {user ? (
             <Link
               href="/dashboard"
               aria-label="Open User Dashboard"
-              className="flex items-center gap-2 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-semibold text-[#f3f1eb] transition-colors hover:border-[#d4af37]/60 hover:text-[#f3d27a] whitespace-nowrap shrink-0"
+              className="flex min-h-[40px] items-center gap-2 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 text-xs font-semibold text-[#f3f1eb] transition-colors hover:border-[#d4af37]/60 hover:text-[#f3d27a] whitespace-nowrap shrink-0 sm:px-3"
             >
               {publicUser?.photoUrl ? (
                 <img
@@ -101,7 +101,7 @@ export function SiteHeader() {
               ) : (
                 <User className="h-4 w-4 text-[#e6c25a]" />
               )}
-              <span className="max-w-[110px] truncate">
+              <span className="max-w-[84px] truncate sm:max-w-[110px]">
                 {publicUser?.displayName || 'Dashboard'}
               </span>
             </Link>
@@ -109,7 +109,7 @@ export function SiteHeader() {
             <button
               type="button"
               onClick={() => openAuthModal('signin')}
-              className="gold-cta-btn rounded-lg px-4 py-2 text-xs font-semibold whitespace-nowrap shrink-0"
+              className="gold-cta-btn min-h-[40px] rounded-lg px-3.5 py-2 text-xs font-semibold whitespace-nowrap shrink-0 sm:px-4"
             >
               Sign In
             </button>
@@ -118,8 +118,9 @@ export function SiteHeader() {
           <button
             type="button"
             aria-label="Toggle navigation menu"
+            aria-expanded={mobileOpen}
             onClick={() => setMobileOpen((prev) => !prev)}
-            className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-white/10 text-[#d4d0c8] hover:border-[#d4af37]/50 hover:text-white md:hidden"
+            className="inline-flex h-11 w-11 items-center justify-center rounded-lg border border-white/10 text-[#d4d0c8] hover:border-[#d4af37]/50 hover:text-white md:hidden"
           >
             {mobileOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
           </button>
@@ -128,23 +129,30 @@ export function SiteHeader() {
 
       {/* Responsive Mobile Navigation Drawer */}
       {mobileOpen && (
-        <div className="border-t border-white/10 bg-[#0b0b0e]/95 px-4 py-4 md:hidden">
-          <div className="flex flex-col gap-3">
-            {navLinks.map((item) => (
-              <Link
-                key={item.href}
-                href={item.href}
-                onClick={() => setMobileOpen(false)}
-                className="rounded-lg px-3 py-2.5 text-sm font-medium text-[#e7e4dc] hover:bg-white/5 hover:text-[#f3d27a]"
-              >
-                {item.label}
-              </Link>
-            ))}
+        <div className="border-t border-white/10 bg-[#0b0b0e]/95 px-4 py-3 md:hidden">
+          <div className="flex flex-col gap-1.5">
+            {navLinks.map((item) => {
+              const active = pathname === item.href;
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  onClick={() => setMobileOpen(false)}
+                  className={`flex min-h-[44px] items-center rounded-lg px-3.5 py-2.5 text-sm font-medium transition-colors ${
+                    active
+                      ? 'bg-[#d4af37]/15 text-[#f3d27a]'
+                      : 'text-[#e7e4dc] hover:bg-white/5 hover:text-[#f3d27a]'
+                  }`}
+                >
+                  {item.label}
+                </Link>
+              );
+            })}
             {user && (
               <Link
                 href="/dashboard"
                 onClick={() => setMobileOpen(false)}
-                className="rounded-lg px-3 py-2.5 text-sm font-medium text-[#f3d27a] hover:bg-white/5"
+                className="flex min-h-[44px] items-center rounded-lg px-3.5 py-2.5 text-sm font-medium text-[#f3d27a] hover:bg-white/5"
               >
                 User Dashboard
               </Link>

@@ -422,41 +422,41 @@ export function AuthModal() {
 
   return (
     <AnimatePresence>
-      <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/80 p-4 backdrop-blur-md">
+      <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/80 p-2.5 backdrop-blur-md sm:items-center sm:p-4">
         <motion.div
           initial={{ opacity: 0, scale: 0.96, y: 12 }}
           animate={{ opacity: 1, scale: 1, y: 0 }}
           exit={{ opacity: 0, scale: 0.96, y: 12 }}
           transition={{ duration: 0.18 }}
-          className="gold-border-surface relative my-auto w-full max-w-lg rounded-2xl p-6 shadow-2xl sm:p-8"
+          className="gold-border-surface relative my-auto max-h-[92dvh] w-full max-w-lg overflow-y-auto overscroll-contain rounded-2xl p-5 shadow-2xl sm:p-8"
         >
           <button
             type="button"
             onClick={handleClose}
             aria-label="Close authentication modal"
-            className="absolute right-4 top-4 rounded-lg p-2 text-[#a8a49c] transition-colors hover:bg-white/5 hover:text-white"
+            className="absolute right-3.5 top-3.5 flex h-10 w-10 items-center justify-center rounded-lg text-[#a8a49c] transition-colors hover:bg-white/5 hover:text-white"
           >
             <X className="h-5 w-5" />
           </button>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 pr-9">
             <img
               src={settings.logoUrl || DEFAULT_LOGO_URL}
               alt="BLACK GOLD Emblem"
-              className="h-11 w-11 rounded-full border border-[#d4af37]/50 object-cover"
+              className="h-10 w-10 shrink-0 rounded-full border border-[#d4af37]/50 object-cover sm:h-11 sm:w-11"
             />
-            <div>
-              <h2 className="font-display text-xl font-semibold tracking-wide text-[#f3f1eb]">
+            <div className="min-w-0">
+              <h2 className="font-display text-lg font-semibold tracking-wide text-[#f3f1eb] sm:text-xl">
                 BLACK GOLD Access
               </h2>
-              <p className="text-xs text-[#a8a49c]">
+              <p className="text-[11px] text-[#a8a49c] sm:text-xs">
                 18+ Adults Only · Voluntary Participation
               </p>
             </div>
           </div>
 
           {/* 4-Step Indicator */}
-          <div className="mt-5 grid grid-cols-4 gap-1.5 border-y border-white/10 py-3 text-[11px]">
+          <div className="mt-4 grid grid-cols-4 gap-1 border-y border-white/10 py-2.5 text-[10px] sm:mt-5 sm:gap-1.5 sm:py-3 sm:text-[11px]">
             <div
               className={`flex items-center gap-1 ${
                 activeStepIndex === 1 ? 'font-semibold text-[#e6c25a]' : 'text-[#a8a49c]'
@@ -535,7 +535,7 @@ export function AuthModal() {
                     value={loginEmail}
                     onChange={(e) => setLoginEmail(e.target.value)}
                     placeholder="you@example.com"
-                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-base text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none sm:text-sm"
                   />
                 </div>
                 <div>
@@ -549,7 +549,7 @@ export function AuthModal() {
                         setResetEmail(loginEmail);
                         switchScreen('forgot');
                       }}
-                      className="text-xs font-medium text-[#f3d27a] hover:underline"
+                      className="py-1 text-xs font-medium text-[#f3d27a] hover:underline"
                     >
                       Forgot Password?
                     </button>
@@ -561,13 +561,13 @@ export function AuthModal() {
                       value={loginPassword}
                       onChange={(e) => setLoginPassword(e.target.value)}
                       placeholder="••••••••"
-                      className="w-full rounded-lg border border-white/15 bg-black/50 py-2.5 pl-3.5 pr-10 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                      className="w-full rounded-lg border border-white/15 bg-black/50 py-2.5 pl-3.5 pr-11 text-base text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none sm:text-sm"
                     />
                     <button
                       type="button"
                       onClick={() => setShowLoginPw((prev) => !prev)}
                       aria-label={showLoginPw ? 'Hide password' : 'Show password'}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-1 text-[#a8a49c] hover:text-[#f3d27a]"
+                      className="absolute right-2 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded text-[#a8a49c] hover:text-[#f3d27a]"
                     >
                       {showLoginPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                     </button>
@@ -577,7 +577,7 @@ export function AuthModal() {
                 <button
                   type="submit"
                   disabled={busy}
-                  className="gold-cta-btn flex w-full items-center justify-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-60"
+                  className="gold-cta-btn flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-60"
                 >
                   <KeyRound className="h-4 w-4" />
                   <span>{busy ? 'Signing In...' : 'Sign In with Email'}</span>
@@ -594,7 +594,7 @@ export function AuthModal() {
                 type="button"
                 disabled={busy}
                 onClick={onGoogleClick}
-                className="flex w-full items-center justify-center gap-2.5 rounded-xl border border-[#d4af37]/40 bg-black/40 px-5 py-2.5 text-sm font-semibold text-[#f3f1eb] transition-colors hover:border-[#d4af37] hover:text-[#f3d27a] disabled:opacity-60"
+                className="flex min-h-[44px] w-full items-center justify-center gap-2.5 rounded-xl border border-[#d4af37]/40 bg-black/40 px-5 py-2.5 text-sm font-semibold text-[#f3f1eb] transition-colors hover:border-[#d4af37] hover:text-[#f3d27a] disabled:opacity-60"
               >
                 <span>Continue with Google</span>
               </button>
@@ -635,7 +635,7 @@ export function AuthModal() {
                     value={regFullName}
                     onChange={(e) => setRegFullName(e.target.value)}
                     placeholder="Your full legal name"
-                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2 text-base text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none sm:text-sm"
                   />
                 </div>
                 <div>
@@ -648,7 +648,7 @@ export function AuthModal() {
                     value={regEmail}
                     onChange={(e) => setRegEmail(e.target.value)}
                     placeholder="you@example.com"
-                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2 text-base text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none sm:text-sm"
                   />
                 </div>
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -662,13 +662,13 @@ export function AuthModal() {
                         value={regPassword}
                         onChange={(e) => setRegPassword(e.target.value)}
                         placeholder="Min 6 characters"
-                        className="w-full rounded-lg border border-white/15 bg-black/50 py-2 pl-3.5 pr-9 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                        className="w-full rounded-lg border border-white/15 bg-black/50 py-2 pl-3.5 pr-10 text-base text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none sm:text-sm"
                       />
                       <button
                         type="button"
                         onClick={() => setShowRegPw((prev) => !prev)}
                         aria-label={showRegPw ? 'Hide password' : 'Show password'}
-                        className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-[#a8a49c] hover:text-[#f3d27a]"
+                        className="absolute right-1.5 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded text-[#a8a49c] hover:text-[#f3d27a]"
                       >
                         {showRegPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                       </button>
@@ -686,13 +686,13 @@ export function AuthModal() {
                         value={regConfirmPassword}
                         onChange={(e) => setRegConfirmPassword(e.target.value)}
                         placeholder="Repeat password"
-                        className="w-full rounded-lg border border-white/15 bg-black/50 py-2 pl-3.5 pr-9 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                        className="w-full rounded-lg border border-white/15 bg-black/50 py-2 pl-3.5 pr-10 text-base text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none sm:text-sm"
                       />
                       <button
                         type="button"
                         onClick={() => setShowRegConfirmPw((prev) => !prev)}
                         aria-label={showRegConfirmPw ? 'Hide password' : 'Show password'}
-                        className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-[#a8a49c] hover:text-[#f3d27a]"
+                        className="absolute right-1.5 top-1/2 flex h-8 w-8 -translate-y-1/2 items-center justify-center rounded text-[#a8a49c] hover:text-[#f3d27a]"
                       >
                         {showRegConfirmPw ? (
                           <EyeOff className="h-4 w-4" />
@@ -725,7 +725,7 @@ export function AuthModal() {
                     </Link>{' '}
                     and{' '}
                     <Link
-                      href="/privacy"
+                      href="/privacy-policy"
                       target="_blank"
                       className="font-semibold text-[#f3d27a] underline hover:text-white"
                     >
@@ -738,7 +738,7 @@ export function AuthModal() {
                 <button
                   type="submit"
                   disabled={busy || !acceptedTerms}
-                  className="gold-cta-btn mt-1 w-full rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-50"
+                  className="gold-cta-btn mt-1 min-h-[44px] w-full rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-50"
                 >
                   {busy ? 'Creating Account...' : 'Register & Send Verification Email'}
                 </button>
@@ -773,14 +773,14 @@ export function AuthModal() {
                   value={resetEmail}
                   onChange={(e) => setResetEmail(e.target.value)}
                   placeholder="you@example.com"
-                  className="mt-1.5 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                  className="mt-1.5 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-base text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none sm:text-sm"
                 />
               </div>
 
               <button
                 type="submit"
                 disabled={busy}
-                className="gold-cta-btn flex w-full items-center justify-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-60"
+                className="gold-cta-btn flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-60"
               >
                 <Send className="h-4 w-4" />
                 <span>{busy ? 'Sending Reset Link...' : 'Send Password Reset Email'}</span>
@@ -789,7 +789,7 @@ export function AuthModal() {
               <button
                 type="button"
                 onClick={() => switchScreen('signin')}
-                className="flex w-full items-center justify-center gap-2 rounded-xl border border-white/15 px-4 py-2.5 text-xs font-semibold text-[#d4d0c8] hover:border-[#d4af37]/50 hover:text-white"
+                className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-white/15 px-4 py-2.5 text-xs font-semibold text-[#d4d0c8] hover:border-[#d4af37]/50 hover:text-white"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
                 <span>Back to Login</span>
@@ -946,7 +946,7 @@ export function AuthModal() {
                     onChange={(e) =>
                       setProfileEdits((p) => ({ ...p, fullName: e.target.value }))
                     }
-                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-base text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none sm:text-sm"
                   />
                 </div>
                 <div>
@@ -960,7 +960,7 @@ export function AuthModal() {
                     onChange={(e) =>
                       setProfileEdits((p) => ({ ...p, displayName: e.target.value }))
                     }
-                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-base text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none sm:text-sm"
                   />
                 </div>
               </div>
@@ -977,7 +977,7 @@ export function AuthModal() {
                     onChange={(e) =>
                       setProfileEdits((p) => ({ ...p, dateOfBirth: e.target.value }))
                     }
-                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-base text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none sm:text-sm"
                   />
                 </div>
                 <div>
@@ -991,7 +991,7 @@ export function AuthModal() {
                       setProfileEdits((p) => ({ ...p, mobileNumber: e.target.value }))
                     }
                     placeholder="+91 9876543210"
-                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-base text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none sm:text-sm"
                   />
                 </div>
               </div>
@@ -1007,7 +1007,7 @@ export function AuthModal() {
                     onChange={(e) =>
                       setProfileEdits((p) => ({ ...p, stateName: e.target.value }))
                     }
-                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/70 px-3 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/70 px-3 py-2 text-base text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none sm:text-sm"
                   >
                     <option value="">Select State / UT</option>
                     {INDIAN_STATES_AND_UTS.map((st) => (
@@ -1027,7 +1027,7 @@ export function AuthModal() {
                       setProfileEdits((p) => ({ ...p, city: e.target.value }))
                     }
                     placeholder="Mumbai"
-                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-base text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none sm:text-sm"
                   />
                 </div>
               </div>
@@ -1058,7 +1058,7 @@ export function AuthModal() {
               <button
                 type="submit"
                 disabled={busy || !profileTermsAccepted}
-                className="gold-cta-btn mt-2 w-full rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-50"
+                className="gold-cta-btn mt-2 min-h-[44px] w-full rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-50"
               >
                 {busy ? 'Saving Profile...' : 'Save Profile & Continue to Bank Details'}
               </button>
@@ -1092,7 +1092,7 @@ export function AuthModal() {
                       setBankEdits((b) => ({ ...b, bankHolderName: e.target.value }))
                     }
                     placeholder="As per bank passbook"
-                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-base text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none sm:text-sm"
                   />
                 </div>
                 <div>
@@ -1105,7 +1105,7 @@ export function AuthModal() {
                       setBankEdits((b) => ({ ...b, bankCifNumber: e.target.value }))
                     }
                     placeholder="e.g. 89234120941"
-                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-base text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none sm:text-sm"
                   />
                 </div>
               </div>
@@ -1123,7 +1123,7 @@ export function AuthModal() {
                       setBankEdits((b) => ({ ...b, bankAccountNumber: e.target.value }))
                     }
                     placeholder="Bank account number"
-                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-base text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none sm:text-sm"
                   />
                 </div>
                 <div>
@@ -1139,7 +1139,7 @@ export function AuthModal() {
                       }))
                     }
                     placeholder="e.g. SBIN0001234"
-                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm uppercase text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-base uppercase text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none sm:text-sm"
                   />
                 </div>
               </div>
@@ -1155,7 +1155,7 @@ export function AuthModal() {
                       setBankEdits((b) => ({ ...b, bankName: e.target.value }))
                     }
                     placeholder="e.g. State Bank of India"
-                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-base text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none sm:text-sm"
                   />
                 </div>
                 <div>
@@ -1168,7 +1168,7 @@ export function AuthModal() {
                       setBankEdits((b) => ({ ...b, bankBranch: e.target.value }))
                     }
                     placeholder="e.g. Main Branch, Mumbai"
-                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                    className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-base text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none sm:text-sm"
                   />
                 </div>
               </div>
@@ -1177,7 +1177,7 @@ export function AuthModal() {
                 <button
                   type="button"
                   onClick={() => switchScreen('profile')}
-                  className="flex items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-black/40 px-4 py-3 text-xs font-semibold text-[#d4d0c8] hover:text-white"
+                  className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-white/15 bg-black/40 px-4 py-3 text-xs font-semibold text-[#d4d0c8] hover:text-white"
                 >
                   <ArrowLeft className="h-3.5 w-3.5" />
                   <span>Back</span>
@@ -1185,7 +1185,7 @@ export function AuthModal() {
                 <button
                   type="submit"
                   disabled={busy}
-                  className="gold-cta-btn flex-1 rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-60"
+                  className="gold-cta-btn min-h-[44px] flex-1 rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-60"
                 >
                   {busy ? 'Saving Bank Details...' : 'Save Bank Details & Finish Setup'}
                 </button>

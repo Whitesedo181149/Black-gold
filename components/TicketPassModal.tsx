@@ -73,13 +73,13 @@ export function TicketPassModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/85 p-4 backdrop-blur-md">
-      <div className="relative my-auto w-full max-w-md overflow-hidden rounded-2xl border border-[#d4af37]/70 bg-gradient-to-br from-[#1b160c] via-[#101014] to-[#08080a] shadow-[0_28px_70px_-15px_rgba(212,175,55,0.45)]">
+    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/85 p-2.5 backdrop-blur-md sm:items-center sm:p-4">
+      <div className="relative my-auto max-h-[92dvh] w-full max-w-md overflow-y-auto overscroll-contain rounded-2xl border border-[#d4af37]/70 bg-gradient-to-br from-[#1b160c] via-[#101014] to-[#08080a] shadow-[0_28px_70px_-15px_rgba(212,175,55,0.45)]">
         {/* Metallic Gold Top Ribbon */}
-        <div className="flex items-center justify-between bg-gradient-to-r from-[#9e7514] via-[#f3d27a] to-[#b5861a] px-5 py-3 text-[#09090b]">
-          <div className="flex items-center gap-2">
-            <Ticket className="h-4 w-4" />
-            <span className="font-display text-xs font-extrabold tracking-widest">
+        <div className="flex items-center justify-between gap-2 bg-gradient-to-r from-[#9e7514] via-[#f3d27a] to-[#b5861a] px-4 py-3 text-[#09090b] sm:px-5">
+          <div className="flex min-w-0 items-center gap-2">
+            <Ticket className="h-4 w-4 shrink-0" />
+            <span className="font-display truncate text-[11px] font-extrabold tracking-widest sm:text-xs">
               BLACK GOLD · OFFICIAL TICKET
             </span>
           </div>
@@ -87,14 +87,14 @@ export function TicketPassModal({
             type="button"
             onClick={onClose}
             aria-label="Close ticket modal"
-            className="rounded-md p-1 text-[#09090b]/80 hover:bg-black/15 hover:text-[#09090b]"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-[#09090b]/80 hover:bg-black/15 hover:text-[#09090b]"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
         {/* Main Ticket Section */}
-        <div className="px-6 pt-5 pb-5">
+        <div className="px-4 pt-5 pb-5 sm:px-6">
           <div className="flex items-center justify-between gap-2">
             <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-950/50 px-2.5 py-0.5 text-[10px] font-bold tracking-wider text-emerald-300">
               <BadgeCheck className="h-3.5 w-3.5" />
@@ -108,26 +108,26 @@ export function TicketPassModal({
           <p className="mt-4 text-[11px] uppercase tracking-wider text-[#a8a49c]">
             Serial Ticket Number
           </p>
-          <h3 className="font-mono-tabular gold-metallic-text mt-0.5 text-2xl font-extrabold tracking-widest sm:text-3xl">
+          <h3 className="font-mono-tabular gold-metallic-text mt-0.5 break-all text-xl font-extrabold tracking-wider sm:break-normal sm:text-3xl sm:tracking-widest">
             {ticket.ticketId}
           </h3>
 
-          <div className="mt-4 grid grid-cols-2 gap-3.5 text-xs">
-            <div>
+          <div className="mt-4 grid grid-cols-2 gap-3 text-xs sm:gap-3.5">
+            <div className="min-w-0">
               <p className="text-[11px] text-[#8d8980]">Draw Name</p>
-              <p className="mt-0.5 font-semibold text-[#f3f1eb]">{ticket.drawName}</p>
+              <p className="mt-0.5 truncate font-semibold text-[#f3f1eb]">{ticket.drawName}</p>
             </div>
-            <div>
+            <div className="min-w-0">
               <p className="text-[11px] text-[#8d8980]">Draw ID</p>
-              <p className="font-mono-tabular mt-0.5 text-[#f3d27a]">{ticket.drawId}</p>
+              <p className="font-mono-tabular mt-0.5 truncate text-[#f3d27a]">{ticket.drawId}</p>
             </div>
-            <div>
+            <div className="min-w-0">
               <p className="text-[11px] text-[#8d8980]">Ticket Holder</p>
-              <p className="mt-0.5 font-medium text-[#f3f1eb]">{ticket.displayName}</p>
+              <p className="mt-0.5 truncate font-medium text-[#f3f1eb]">{ticket.displayName}</p>
             </div>
-            <div>
+            <div className="min-w-0">
               <p className="text-[11px] text-[#8d8980]">Entry Payment</p>
-              <p className="font-mono-tabular mt-0.5 font-semibold text-emerald-300">
+              <p className="font-mono-tabular mt-0.5 truncate font-semibold text-emerald-300">
                 {priceDisplay} · {ticket.paymentStatus || 'PAID'}
               </p>
             </div>
@@ -142,19 +142,19 @@ export function TicketPassModal({
         </div>
 
         {/* Stub & Digital Verification Seal */}
-        <div className="bg-black/45 px-6 pt-4 pb-6">
+        <div className="bg-black/45 px-4 pt-4 pb-5 sm:px-6 sm:pb-6">
           <div className="flex flex-col gap-3">
-            <div className="flex items-center justify-between rounded-xl border border-[#d4af37]/30 bg-black/50 px-4 py-3">
-              <div>
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-[#d4af37]/30 bg-black/50 px-3.5 py-3 sm:px-4">
+              <div className="min-w-0">
                 <div className="flex items-center gap-1.5 text-xs font-semibold text-[#f3d27a]">
-                  <ShieldCheck className="h-4 w-4" />
+                  <ShieldCheck className="h-4 w-4 shrink-0" />
                   <span>Official Verified Ticket Seal</span>
                 </div>
                 <p className="mt-1 text-[11px] text-[#a8a49c]">
                   Status: {ticket.ticketStatus} · Result: {ticket.resultStatus}
                 </p>
                 {ticket.paymentRef && (
-                  <p className="font-mono-tabular mt-0.5 text-[10px] text-[#8d8980]">
+                  <p className="font-mono-tabular mt-0.5 truncate text-[10px] text-[#8d8980]">
                     Ref: {ticket.paymentRef}
                   </p>
                 )}
@@ -165,7 +165,7 @@ export function TicketPassModal({
             <button
               type="button"
               onClick={handleDownloadTicket}
-              className="gold-cta-btn inline-flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold"
+              className="gold-cta-btn inline-flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold"
             >
               <Download className="h-4 w-4" />
               <span>Download Official Ticket</span>

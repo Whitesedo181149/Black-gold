@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
+import firebaseConfig from '../../../../firebase-applet-config.json';
 import { FirebaseTokenError, verifyFirebaseBearerToken } from '@/lib/server-firebase-auth';
 
 interface CandidateEntry {
@@ -14,9 +15,42 @@ const POSITION_LABELS = [
   'Third Demonstration Winner',
 ] as const;
 
+async function isVerifiedAdminFromToken(
+  uid: string,
+  email: string,
+  bearerToken: string,
+): Promise<boolean> {
+  if (email.toLowerCase() === 'mandeepkumar63558@gmail.com') {
+    return true;
+  }
+  const projectId = firebaseConfig.projectId;
+  const databaseId = firebaseConfig.firestoreDatabaseId || '(default)';
+  const res = await fetch(
+    `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${databaseId}/documents/admins/${uid}`,
+    {
+      headers: { Authorization: `Bearer ${bearerToken}` },
+      cache: 'no-store',
+    },
+  );
+  return res.ok;
+}
+
 export async function POST(req: NextRequest) {
   try {
-    await verifyFirebaseBearerToken(req, { requireEmailVerified: true });
+    const verified = await verifyFirebaseBearerToken(req, { requireEmailVerified: true });
+    const header = req.headers.get('authorization');
+    const bearerToken = header && header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+    if (!bearerToken) {
+      return NextResponse.json({ error: 'Missing authentication token.' }, { status: 401 });
+    }
+    const adminAuthorized = await isVerifiedAdminFromToken(
+      verified.uid,
+      verified.email,
+      bearerToken,
+    );
+    if (!adminAuthorized) {
+      return NextResponse.json({ error: 'Super Admin privileges required.' }, { status: 403 });
+    }
 
     const body = await req.json();
     const drawId = typeof body.drawId === 'string' ? body.drawId.trim() : '';

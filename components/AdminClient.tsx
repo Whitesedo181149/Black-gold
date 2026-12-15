@@ -646,7 +646,7 @@ export default function SuperAdminPage() {
             Checking administrative clearance...
           </div>
         ) : !user ? (
-          <div className="gold-border-surface mx-auto max-w-md rounded-2xl p-8">
+          <div className="gold-border-surface mx-auto max-w-md rounded-2xl p-5 sm:p-8">
             <div className="text-center">
               <Lock className="mx-auto h-10 w-10 text-[#d4af37]" />
               <h1 className="font-display mt-4 text-2xl font-bold text-[#f3f1eb]">
@@ -680,7 +680,7 @@ export default function SuperAdminPage() {
                   value={adminLoginEmail}
                   onChange={(e) => setAdminLoginEmail(e.target.value)}
                   placeholder="Enter authorized admin email"
-                  className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                  className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-base text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none sm:text-sm"
                 />
               </div>
               <div>
@@ -707,7 +707,7 @@ export default function SuperAdminPage() {
                         setAdminLoginErr(formatFirebaseAuthError(err));
                       }
                     }}
-                    className="text-xs font-medium text-[#f3d27a] hover:underline"
+                    className="py-1 text-xs font-medium text-[#f3d27a] hover:underline"
                   >
                     Reset Admin Password
                   </button>
@@ -719,13 +719,13 @@ export default function SuperAdminPage() {
                     value={adminLoginPassword}
                     onChange={(e) => setAdminLoginPassword(e.target.value)}
                     placeholder="••••••••"
-                    className="w-full rounded-lg border border-white/15 bg-black/50 py-2.5 pl-3.5 pr-10 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                    className="w-full rounded-lg border border-white/15 bg-black/50 py-2.5 pl-3.5 pr-11 text-base text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none sm:text-sm"
                   />
                   <button
                     type="button"
                     onClick={() => setShowAdminPw((p) => !p)}
                     aria-label={showAdminPw ? 'Hide password' : 'Show password'}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-1 text-[#a8a49c] hover:text-[#f3d27a]"
+                    className="absolute right-2 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded text-[#a8a49c] hover:text-[#f3d27a]"
                   >
                     {showAdminPw ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                   </button>
@@ -734,7 +734,7 @@ export default function SuperAdminPage() {
               <button
                 type="submit"
                 disabled={adminLoginBusy}
-                className="gold-cta-btn w-full rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-60"
+                className="gold-cta-btn min-h-[44px] w-full rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-60"
               >
                 {adminLoginBusy ? 'Signing In...' : 'Sign In to Admin Panel'}
               </button>
@@ -757,7 +757,7 @@ export default function SuperAdminPage() {
                   setAdminLoginErr(formatFirebaseAuthError(err));
                 }
               }}
-              className="w-full rounded-xl border border-[#d4af37]/40 bg-black/40 px-5 py-2.5 text-xs font-semibold text-[#f3f1eb] hover:border-[#d4af37] hover:text-[#f3d27a]"
+              className="min-h-[44px] w-full rounded-xl border border-[#d4af37]/40 bg-black/40 px-5 py-2.5 text-xs font-semibold text-[#f3f1eb] hover:border-[#d4af37] hover:text-[#f3d27a]"
             >
               Sign In with Authorized Google Account
             </button>
@@ -785,9 +785,9 @@ export default function SuperAdminPage() {
             </button>
           </div>
         ) : !passcodeUnlocked ? (
-          <div className="gold-border-surface mx-auto max-w-md rounded-2xl p-8">
+          <div className="gold-border-surface mx-auto max-w-md rounded-2xl p-5 sm:p-8">
             <div className="flex items-center gap-3">
-              <KeyRound className="h-6 w-6 text-[#d4af37]" />
+              <KeyRound className="h-6 w-6 shrink-0 text-[#d4af37]" />
               <div>
                 <h1 className="font-display text-xl font-bold text-[#f3f1eb]">
                   {resetPasscodeMode
@@ -827,20 +827,20 @@ export default function SuperAdminPage() {
                         ? 'Enter admin passcode'
                         : 'Create admin passcode (min 4 chars)'
                   }
-                  className="w-full rounded-lg border border-white/15 bg-black/50 py-2.5 pl-4 pr-10 text-sm text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none"
+                  className="w-full rounded-lg border border-white/15 bg-black/50 py-2.5 pl-4 pr-11 text-base text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none sm:text-sm"
                 />
                 <button
                   type="button"
                   onClick={() => setShowPasscode((p) => !p)}
                   aria-label={showPasscode ? 'Hide passcode' : 'Show passcode'}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 rounded p-1 text-[#a8a49c] hover:text-[#f3d27a]"
+                  className="absolute right-2 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded text-[#a8a49c] hover:text-[#f3d27a]"
                 >
                   {showPasscode ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                 </button>
               </div>
               <button
                 type="submit"
-                className="gold-cta-btn w-full rounded-xl px-5 py-2.5 text-sm font-semibold"
+                className="gold-cta-btn min-h-[44px] w-full rounded-xl px-5 py-2.5 text-sm font-semibold"
               >
                 {resetPasscodeMode
                   ? 'Reset Passcode & Unlock'
@@ -854,26 +854,40 @@ export default function SuperAdminPage() {
                   await handleSignOut();
                   setPasscodeUnlocked(false);
                 }}
-                className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-white/15 px-4 py-2 text-xs font-semibold text-[#c9c5bc] hover:text-white"
+                className="flex min-h-[44px] w-full items-center justify-center gap-1.5 rounded-xl border border-white/15 px-4 py-2 text-xs font-semibold text-[#c9c5bc] hover:text-white"
               >
                 <LogOut className="h-3.5 w-3.5" />
-                <span>Sign Out Admin ({user.email})</span>
+                <span>Sign Out Admin</span>
               </button>
             </form>
           </div>
         ) : (
-          <div className="flex flex-col gap-6 lg:flex-row">
-            {/* Admin Sidebar */}
-            <aside className="gold-border-surface w-full shrink-0 rounded-2xl p-4 lg:w-64 lg:self-start">
-              <div className="border-b border-white/10 pb-3">
-                <p className="font-display text-sm font-bold text-[#f3d27a]">SUPER ADMIN PANEL</p>
-                <p className="truncate text-xs text-[#a8a49c]">{user.email}</p>
-                <p className="mt-1 text-[10px] text-emerald-400">
-                  Cloud Synced · Separate from User Dashboard
-                </p>
+          <div className="flex flex-col gap-5 lg:flex-row lg:gap-6">
+            {/* Mobile Compact Admin Module Bar */}
+            <div className="space-y-3 lg:hidden">
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-white/10 bg-black/50 px-3.5 py-2.5">
+                <div className="min-w-0">
+                  <p className="font-display truncate text-xs font-bold text-[#f3d27a]">
+                    SUPER ADMIN PANEL
+                  </p>
+                  <p className="text-[11px] text-emerald-400">
+                    {ADMIN_NAV.find((i) => i.id === activeModule)?.label}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await handleSignOut();
+                    setPasscodeUnlocked(false);
+                  }}
+                  className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-lg border border-red-500/35 bg-red-950/30 px-3 py-1.5 text-xs font-medium text-red-300"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  <span>Sign Out</span>
+                </button>
               </div>
 
-              <nav className="mt-3 grid grid-cols-2 gap-1 sm:grid-cols-3 lg:grid-cols-1">
+              <div className="flex gap-2 overflow-x-auto pb-1">
                 {ADMIN_NAV.map((item) => {
                   const Icon = item.icon;
                   const active = activeModule === item.id;
@@ -882,7 +896,40 @@ export default function SuperAdminPage() {
                       key={item.id}
                       type="button"
                       onClick={() => setActiveModule(item.id)}
-                      className={`flex items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium transition-colors ${
+                      className={`inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-medium whitespace-nowrap transition-colors ${
+                        active
+                          ? 'border-[#d4af37]/50 bg-[#d4af37]/15 text-[#f3d27a]'
+                          : 'border-white/10 bg-black/45 text-[#c9c5bc] hover:text-white'
+                      }`}
+                    >
+                      <Icon className="h-3.5 w-3.5 shrink-0" />
+                      <span>{item.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Desktop Admin Sidebar */}
+            <aside className="gold-border-surface hidden w-full shrink-0 rounded-2xl p-4 lg:block lg:w-64 lg:self-start">
+              <div className="border-b border-white/10 pb-3">
+                <p className="font-display text-sm font-bold text-[#f3d27a]">SUPER ADMIN PANEL</p>
+                <p className="truncate text-xs text-[#a8a49c]">{user.email}</p>
+                <p className="mt-1 text-[10px] text-emerald-400">
+                  Cloud Synced · Separate from User Dashboard
+                </p>
+              </div>
+
+              <nav className="mt-3 space-y-1">
+                {ADMIN_NAV.map((item) => {
+                  const Icon = item.icon;
+                  const active = activeModule === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setActiveModule(item.id)}
+                      className={`flex min-h-[42px] w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-xs font-medium transition-colors ${
                         active
                           ? 'border border-[#d4af37]/40 bg-[#d4af37]/15 text-[#f3d27a]'
                           : 'text-[#c9c5bc] hover:bg-white/5 hover:text-white'
@@ -899,7 +946,7 @@ export default function SuperAdminPage() {
                     await handleSignOut();
                     setPasscodeUnlocked(false);
                   }}
-                  className="col-span-2 mt-2 flex items-center gap-2.5 rounded-xl border-t border-white/10 px-3 pt-3 pb-2 text-left text-xs font-medium text-red-300 hover:text-red-200 sm:col-span-3 lg:col-span-1"
+                  className="mt-2 flex min-h-[42px] w-full items-center gap-2.5 rounded-xl border-t border-white/10 px-3 pt-3 pb-2 text-left text-xs font-medium text-red-300 hover:text-red-200"
                 >
                   <LogOut className="h-4 w-4 shrink-0" />
                   <span>Sign Out Admin</span>
@@ -1073,14 +1120,29 @@ export default function SuperAdminPage() {
                                 onClick={async () => {
                                   const nextStatus =
                                     pub.accountStatus === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE';
-                                  await adminUpdateUserStatus(
-                                    pub.uid,
-                                    nextStatus,
-                                    pub.verifiedStatus,
-                                    user.uid,
-                                    user.email || '',
-                                  );
-                                  await loadAdminDatasets();
+                                  setStatusMsg(null);
+                                  try {
+                                    await adminUpdateUserStatus(
+                                      pub.uid,
+                                      nextStatus,
+                                      pub.verifiedStatus,
+                                      user.uid,
+                                      user.email || '',
+                                    );
+                                    await loadAdminDatasets();
+                                    setStatusMsg({
+                                      type: 'ok',
+                                      text: `Updated account status for ${pub.displayName} to ${nextStatus}.`,
+                                    });
+                                  } catch (err) {
+                                    setStatusMsg({
+                                      type: 'err',
+                                      text:
+                                        err instanceof Error
+                                          ? err.message
+                                          : 'Failed to update user status.',
+                                    });
+                                  }
                                 }}
                                 className="rounded border border-white/15 px-2.5 py-1 text-[11px] hover:border-[#d4af37]"
                               >
@@ -1095,13 +1157,13 @@ export default function SuperAdminPage() {
 
                   {/* Full User Details Modal */}
                   {selectedUserDetail && (
-                    <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/80 p-4 backdrop-blur-md">
-                      <div className="gold-border-surface relative my-auto w-full max-w-2xl rounded-2xl p-6 shadow-2xl">
+                    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/80 p-2.5 backdrop-blur-md sm:items-center sm:p-4">
+                      <div className="gold-border-surface relative my-auto max-h-[92dvh] w-full max-w-2xl overflow-y-auto overscroll-contain rounded-2xl p-5 shadow-2xl sm:p-6">
                         <button
                           type="button"
                           onClick={() => setSelectedUserDetail(null)}
                           aria-label="Close user details"
-                          className="absolute right-4 top-4 rounded-lg p-2 text-[#a8a49c] hover:bg-white/5 hover:text-white"
+                          className="absolute right-3.5 top-3.5 flex h-10 w-10 items-center justify-center rounded-lg text-[#a8a49c] hover:bg-white/5 hover:text-white"
                         >
                           <X className="h-5 w-5" />
                         </button>
@@ -1597,31 +1659,61 @@ export default function SuperAdminPage() {
                             <button
                               type="button"
                               onClick={async () => {
-                                await saveDemonstrationDraw(
-                                  {
-                                    ...d,
-                                    status: d.status === 'ACTIVE' ? 'LOCKED' : 'ACTIVE',
-                                    ...(d.status === 'ACTIVE'
-                                      ? { countdownEndsAtMs: Date.now() + 2 * 60 * 60 * 1000 }
-                                      : {}),
-                                  },
-                                  user.uid,
-                                  user.email || '',
-                                  false,
-                                );
-                                await refreshPlatformData();
+                                setStatusMsg(null);
+                                try {
+                                  await saveDemonstrationDraw(
+                                    {
+                                      ...d,
+                                      status: d.status === 'ACTIVE' ? 'LOCKED' : 'ACTIVE',
+                                      ...(d.status === 'ACTIVE'
+                                        ? { countdownEndsAtMs: Date.now() + 2 * 60 * 60 * 1000 }
+                                        : {}),
+                                    },
+                                    user.uid,
+                                    user.email || '',
+                                    false,
+                                  );
+                                  await refreshPlatformData();
+                                  setStatusMsg({
+                                    type: 'ok',
+                                    text: `Updated draw ${d.drawId} status.`,
+                                  });
+                                } catch (err) {
+                                  setStatusMsg({
+                                    type: 'err',
+                                    text:
+                                      err instanceof Error
+                                        ? err.message
+                                        : 'Failed to update draw status.',
+                                  });
+                                }
                               }}
-                              className="rounded-lg border border-[#d4af37]/40 px-3 py-1.5 text-xs text-[#f3d27a]"
+                              className="min-h-[36px] rounded-lg border border-[#d4af37]/40 px-3 py-1.5 text-xs text-[#f3d27a]"
                             >
                               {d.status === 'ACTIVE' ? 'Lock & Start 2h' : 'Activate'}
                             </button>
                             <button
                               type="button"
                               onClick={async () => {
-                                await deleteDemonstrationDraw(d.drawId, user.uid, user.email || '');
-                                await refreshPlatformData();
+                                setStatusMsg(null);
+                                try {
+                                  await deleteDemonstrationDraw(d.drawId, user.uid, user.email || '');
+                                  await refreshPlatformData();
+                                  setStatusMsg({
+                                    type: 'ok',
+                                    text: `Deleted draw ${d.drawId}.`,
+                                  });
+                                } catch (err) {
+                                  setStatusMsg({
+                                    type: 'err',
+                                    text:
+                                      err instanceof Error
+                                        ? err.message
+                                        : 'Failed to delete draw.',
+                                  });
+                                }
                               }}
-                              className="rounded-lg border border-red-500/40 p-1.5 text-red-300 hover:bg-red-950/40"
+                              className="flex h-9 w-9 items-center justify-center rounded-lg border border-red-500/40 text-red-300 hover:bg-red-950/40"
                             >
                               <Trash2 className="h-3.5 w-3.5" />
                             </button>
@@ -1865,15 +1957,26 @@ export default function SuperAdminPage() {
                               <button
                                 type="button"
                                 onClick={async () => {
-                                  await adminToggleWinnerHomepage(
-                                    w,
-                                    !shown,
-                                    user.uid,
-                                    user.email || '',
-                                  );
-                                  await refreshPlatformData();
+                                  setStatusMsg(null);
+                                  try {
+                                    await adminToggleWinnerHomepage(
+                                      w,
+                                      !shown,
+                                      user.uid,
+                                      user.email || '',
+                                    );
+                                    await refreshPlatformData();
+                                  } catch (err) {
+                                    setStatusMsg({
+                                      type: 'err',
+                                      text:
+                                        err instanceof Error
+                                          ? err.message
+                                          : 'Failed to update winner visibility.',
+                                    });
+                                  }
                                 }}
-                                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold ${
+                                className={`inline-flex min-h-[36px] items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-semibold ${
                                   shown
                                     ? 'border-[#d4af37]/50 bg-[#d4af37]/15 text-[#f3d27a]'
                                     : 'border-white/15 bg-white/5 text-[#8d8980]'
@@ -1885,15 +1988,30 @@ export default function SuperAdminPage() {
                               <button
                                 type="button"
                                 onClick={async () => {
-                                  await adminDeleteWinner(
-                                    w.winnerId,
-                                    user.uid,
-                                    user.email || '',
-                                  );
-                                  await refreshPlatformData();
+                                  setStatusMsg(null);
+                                  try {
+                                    await adminDeleteWinner(
+                                      w.winnerId,
+                                      user.uid,
+                                      user.email || '',
+                                    );
+                                    await refreshPlatformData();
+                                    setStatusMsg({
+                                      type: 'ok',
+                                      text: `Removed winner record ${w.winnerId}.`,
+                                    });
+                                  } catch (err) {
+                                    setStatusMsg({
+                                      type: 'err',
+                                      text:
+                                        err instanceof Error
+                                          ? err.message
+                                          : 'Failed to delete winner record.',
+                                    });
+                                  }
                                 }}
                                 aria-label={`Delete ${w.winnerId}`}
-                                className="rounded-lg border border-red-500/40 p-1 text-red-300 hover:bg-red-950/40"
+                                className="flex h-9 w-9 items-center justify-center rounded-lg border border-red-500/40 text-red-300 hover:bg-red-950/40"
                               >
                                 <Trash2 className="h-3.5 w-3.5" />
                               </button>
@@ -2089,17 +2207,28 @@ export default function SuperAdminPage() {
                     <form
                       onSubmit={async (e) => {
                         e.preventDefault();
-                        await adminBroadcastNotification(
-                          notifTarget,
-                          notifTitle,
-                          notifMessage,
-                          'ADMIN',
-                          user.uid,
-                          user.email || '',
-                        );
-                        setNotifTitle('');
-                        setNotifMessage('');
-                        setStatusMsg({ type: 'ok', text: 'Notification dispatched.' });
+                        setStatusMsg(null);
+                        try {
+                          await adminBroadcastNotification(
+                            notifTarget,
+                            notifTitle,
+                            notifMessage,
+                            'ADMIN',
+                            user.uid,
+                            user.email || '',
+                          );
+                          setNotifTitle('');
+                          setNotifMessage('');
+                          setStatusMsg({ type: 'ok', text: 'Notification dispatched.' });
+                        } catch (err) {
+                          setStatusMsg({
+                            type: 'err',
+                            text:
+                              err instanceof Error
+                                ? err.message
+                                : 'Failed to send notification.',
+                          });
+                        }
                       }}
                       className="mt-4 space-y-3"
                     >
@@ -2109,7 +2238,7 @@ export default function SuperAdminPage() {
                           value={notifTarget}
                           onChange={(e) => setNotifTarget(e.target.value)}
                           placeholder="Target User UID or ALL"
-                          className="rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-xs"
+                          className="rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-base sm:text-xs"
                         />
                         <input
                           type="text"
@@ -2117,7 +2246,7 @@ export default function SuperAdminPage() {
                           value={notifTitle}
                           onChange={(e) => setNotifTitle(e.target.value)}
                           placeholder="Notification Title"
-                          className="rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-xs"
+                          className="rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-base sm:text-xs"
                         />
                       </div>
                       <textarea
@@ -2126,11 +2255,11 @@ export default function SuperAdminPage() {
                         value={notifMessage}
                         onChange={(e) => setNotifMessage(e.target.value)}
                         placeholder="Announcement message..."
-                        className="w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-xs"
+                        className="w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-base sm:text-xs"
                       />
                       <button
                         type="submit"
-                        className="gold-cta-btn rounded-xl px-5 py-2.5 text-xs font-semibold"
+                        className="gold-cta-btn min-h-[44px] rounded-xl px-5 py-2.5 text-xs font-semibold"
                       >
                         Send Notification
                       </button>
@@ -2145,7 +2274,7 @@ export default function SuperAdminPage() {
                           key={s.requestId}
                           className="rounded-xl border border-white/10 bg-black/45 p-4 text-xs"
                         >
-                          <div className="flex items-center justify-between">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
                             <span className="font-semibold">
                               {s.subject} ({s.email})
                             </span>
@@ -2155,16 +2284,31 @@ export default function SuperAdminPage() {
                           <button
                             type="button"
                             onClick={async () => {
-                              await adminResolveSupportRequest(
-                                s.requestId,
-                                'RESOLVED',
-                                'Reviewed and resolved by BLACK GOLD Operations.',
-                                user.uid,
-                                user.email || '',
-                              );
-                              await loadAdminDatasets();
+                              setStatusMsg(null);
+                              try {
+                                await adminResolveSupportRequest(
+                                  s.requestId,
+                                  'RESOLVED',
+                                  'Reviewed and resolved by BLACK GOLD Operations.',
+                                  user.uid,
+                                  user.email || '',
+                                );
+                                await loadAdminDatasets();
+                                setStatusMsg({
+                                  type: 'ok',
+                                  text: 'Support request marked resolved.',
+                                });
+                              } catch (err) {
+                                setStatusMsg({
+                                  type: 'err',
+                                  text:
+                                    err instanceof Error
+                                      ? err.message
+                                      : 'Failed to resolve support request.',
+                                });
+                              }
                             }}
-                            className="mt-2 text-xs font-semibold text-[#f3d27a] hover:underline"
+                            className="mt-2 py-1 text-xs font-semibold text-[#f3d27a] hover:underline"
                           >
                             Mark Resolved
                           </button>
@@ -2461,19 +2605,34 @@ export default function SuperAdminPage() {
                     <form
                       onSubmit={async (e) => {
                         e.preventDefault();
-                        await adminSaveAdminRole(
-                          {
-                            uid: newAdminUid.trim(),
-                            email: newAdminEmail.trim(),
-                            role: newAdminRole,
-                            permissions: ['READ', 'WRITE', 'AUDIT'],
-                          },
-                          user.uid,
-                          user.email || '',
-                        );
-                        setNewAdminUid('');
-                        setNewAdminEmail('');
-                        await loadAdminDatasets();
+                        setStatusMsg(null);
+                        try {
+                          await adminSaveAdminRole(
+                            {
+                              uid: newAdminUid.trim(),
+                              email: newAdminEmail.trim(),
+                              role: newAdminRole,
+                              permissions: ['READ', 'WRITE', 'AUDIT'],
+                            },
+                            user.uid,
+                            user.email || '',
+                          );
+                          setNewAdminUid('');
+                          setNewAdminEmail('');
+                          await loadAdminDatasets();
+                          setStatusMsg({
+                            type: 'ok',
+                            text: 'Assigned admin role successfully.',
+                          });
+                        } catch (err) {
+                          setStatusMsg({
+                            type: 'err',
+                            text:
+                              err instanceof Error
+                                ? err.message
+                                : 'Failed to assign admin role.',
+                          });
+                        }
                       }}
                       className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-4"
                     >

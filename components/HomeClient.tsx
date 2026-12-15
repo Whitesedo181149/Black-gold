@@ -151,34 +151,34 @@ export function HomeClient() {
 
       <main className="flex-1">
         {/* HERO SECTION */}
-        <section className="mx-auto max-w-7xl px-4 pt-12 pb-14 sm:px-6 lg:px-8 lg:pt-20">
-          <div className="grid grid-cols-1 items-stretch gap-10 lg:grid-cols-12">
+        <section className="mx-auto max-w-7xl px-4 pt-8 pb-10 sm:px-6 sm:pt-12 sm:pb-14 lg:px-8 lg:pt-20">
+          <div className="grid grid-cols-1 items-stretch gap-8 lg:grid-cols-12 lg:gap-10">
             {/* Hero Left */}
             <div className="flex flex-col justify-center lg:col-span-7">
               <p className="text-xs font-medium tracking-wide text-[#e6c25a]">
                 18+ Lottery-Style Draw Platform · Verified Access
               </p>
 
-              <h1 className="font-display mt-4 text-[clamp(2.25rem,4vw,3.75rem)] font-bold leading-[1.1] tracking-tight text-balance text-[#f3f1eb]">
+              <h1 className="font-display mt-3 text-[clamp(2rem,4vw,3.75rem)] font-bold leading-[1.1] tracking-tight text-balance text-[#f3f1eb] sm:mt-4">
                 {settings.heroHeadline}
               </h1>
 
-              <p className="font-display mt-3 text-lg font-medium text-[#e6c25a]">
+              <p className="font-display mt-3 text-base font-medium text-[#e6c25a] sm:text-lg">
                 {settings.tagline}
               </p>
 
-              <p className="mt-5 max-w-2xl text-base leading-relaxed text-[#c9c5bc]">
+              <p className="mt-4 max-w-2xl text-sm leading-relaxed text-[#c9c5bc] sm:mt-5 sm:text-base">
                 {settings.heroSubheadline}
               </p>
 
-              <div className="mt-8 flex flex-wrap items-center gap-4">
+              <div className="mt-7 flex flex-col gap-3 sm:mt-8 sm:flex-row sm:flex-wrap sm:items-center sm:gap-4">
                 {user &&
                 isEmailVerified &&
                 publicUser?.verifiedStatus === 'VERIFIED' &&
                 publicUser?.isAdultConfirmed ? (
                   <Link
                     href="/dashboard"
-                    className="gold-cta-btn inline-flex items-center gap-2 rounded-xl px-6 py-3.5 text-sm font-semibold whitespace-nowrap shrink-0"
+                    className="gold-cta-btn inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl px-6 py-3.5 text-sm font-semibold whitespace-nowrap sm:w-auto sm:shrink-0"
                   >
                     <span>Open Member Dashboard</span>
                     <ArrowRight className="h-4 w-4" />
@@ -187,7 +187,7 @@ export function HomeClient() {
                   <button
                     type="button"
                     onClick={() => openAuthModal(user ? 'verify' : 'signin')}
-                    className="gold-cta-btn inline-flex items-center gap-2 rounded-xl px-6 py-3.5 text-sm font-semibold whitespace-nowrap shrink-0"
+                    className="gold-cta-btn inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl px-6 py-3.5 text-sm font-semibold whitespace-nowrap sm:w-auto sm:shrink-0"
                   >
                     <Ticket className="h-4 w-4" />
                     <span>
@@ -202,7 +202,7 @@ export function HomeClient() {
 
                 <Link
                   href="/results"
-                  className="inline-flex items-center gap-2 rounded-xl border border-[#d4af37]/35 bg-black/40 px-6 py-3.5 text-sm font-semibold text-[#f3f1eb] transition-colors hover:border-[#d4af37] hover:text-[#f3d27a] whitespace-nowrap shrink-0"
+                  className="inline-flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl border border-[#d4af37]/35 bg-black/40 px-6 py-3.5 text-sm font-semibold text-[#f3f1eb] transition-colors hover:border-[#d4af37] hover:text-[#f3d27a] whitespace-nowrap sm:w-auto sm:shrink-0"
                 >
                   <span>View Draw Results</span>
                 </Link>
@@ -218,38 +218,38 @@ export function HomeClient() {
                 className="relative w-full overflow-hidden rounded-2xl border border-[#d4af37]/70 bg-gradient-to-br from-[#1d180e] via-[#101014] to-[#08080a] shadow-[0_24px_65px_-18px_rgba(212,175,55,0.4)]"
               >
                 {/* Top Metallic Ticket Header Ribbon */}
-                <div className="flex items-center justify-between bg-gradient-to-r from-[#9e7514] via-[#f3d27a] to-[#b5861a] px-5 py-2.5 text-[#09090b]">
-                  <div className="flex items-center gap-2">
-                    <Ticket className="h-4 w-4" />
-                    <span className="font-display text-xs font-extrabold tracking-widest">
+                <div className="flex items-center justify-between gap-2 bg-gradient-to-r from-[#9e7514] via-[#f3d27a] to-[#b5861a] px-4 py-2.5 text-[#09090b] sm:px-5">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Ticket className="h-4 w-4 shrink-0" />
+                    <span className="font-display truncate text-[10px] font-extrabold tracking-widest sm:text-xs">
                       {settings.siteName || 'BLACK GOLD'} · OFFICIAL TICKET
                     </span>
                   </div>
-                  <span className="rounded bg-[#09090b]/15 px-2 py-0.5 text-[10px] font-extrabold tracking-wider">
+                  <span className="shrink-0 rounded bg-[#09090b]/15 px-2 py-0.5 text-[10px] font-extrabold tracking-wider">
                     18+ ONLY
                   </span>
                 </div>
 
                 {/* Main Ticket Body */}
-                <div className="px-6 pt-5 pb-5">
-                  <div className="flex items-start justify-between gap-4">
-                    <div className="flex items-center gap-3">
+                <div className="px-4 pt-4 pb-4 sm:px-6 sm:pt-5 sm:pb-5">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="flex min-w-0 items-center gap-3">
                       <img
                         src={settings.logoUrl || DEFAULT_LOGO_URL}
                         alt="BLACK GOLD Seal"
-                        className="h-11 w-11 rounded-full border border-[#d4af37]/70 object-cover shadow-[0_0_16px_rgba(212,175,55,0.3)]"
+                        className="h-10 w-10 shrink-0 rounded-full border border-[#d4af37]/70 object-cover shadow-[0_0_16px_rgba(212,175,55,0.3)] sm:h-11 sm:w-11"
                       />
-                      <div>
+                      <div className="min-w-0">
                         <p className="text-[11px] uppercase tracking-wider text-[#a8a49c]">
                           Serial Ticket Format
                         </p>
-                        <p className="font-mono-tabular gold-metallic-text mt-0.5 text-2xl font-extrabold tracking-widest">
+                        <p className="font-mono-tabular gold-metallic-text mt-0.5 break-all text-lg font-extrabold tracking-wider sm:break-normal sm:text-2xl sm:tracking-widest">
                           {settings.heroTicketPreviewCode || 'BG-DEMO-000001'}
                         </p>
                       </div>
                     </div>
 
-                    <div className="flex flex-col items-end">
+                    <div className="flex shrink-0 flex-col items-end">
                       <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-950/50 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
                         <BadgeCheck className="h-3 w-3" />
                         VERIFIED
@@ -263,14 +263,14 @@ export function HomeClient() {
                     </div>
                   </div>
 
-                  <div className="mt-5 grid grid-cols-2 gap-4 text-xs">
-                    <div>
+                  <div className="mt-4 grid grid-cols-2 gap-3 text-xs sm:mt-5 sm:gap-4">
+                    <div className="min-w-0">
                       <p className="text-[11px] text-[#8d8980]">Active Draw</p>
                       <p className="mt-0.5 truncate font-semibold text-[#f3f1eb]">
                         {featuredActiveDraw?.name || 'Obsidian Chronometer'}
                       </p>
                     </div>
-                    <div>
+                    <div className="min-w-0">
                       <p className="text-[11px] text-[#8d8980]">Winning Reward</p>
                       <p className="mt-0.5 truncate font-semibold text-[#e6c25a]">
                         {featuredActiveDraw?.prizeTitle || 'Gold Reserve Trophy'}
@@ -287,8 +287,8 @@ export function HomeClient() {
                 </div>
 
                 {/* Perforated Ticket Stub */}
-                <div className="bg-black/45 px-6 pt-4 pb-5">
-                  <div className="flex items-center justify-between gap-4">
+                <div className="bg-black/45 px-4 pt-3.5 pb-4 sm:px-6 sm:pt-4 sm:pb-5">
+                  <div className="flex items-center justify-between gap-3 sm:gap-4">
                     <div className="min-w-0 flex-1">
                       <CountdownClock
                         targetMs={featuredActiveDraw?.countdownEndsAtMs}
@@ -298,8 +298,8 @@ export function HomeClient() {
                         Instant verified ticket generated upon checkout
                       </p>
                     </div>
-                    <div className="flex h-14 w-14 shrink-0 flex-col items-center justify-center rounded-xl border border-[#d4af37]/50 bg-[#d4af37]/10">
-                      <ShieldCheck className="h-6 w-6 text-[#f3d27a]" />
+                    <div className="flex h-12 w-12 shrink-0 flex-col items-center justify-center rounded-xl border border-[#d4af37]/50 bg-[#d4af37]/10 sm:h-14 sm:w-14">
+                      <ShieldCheck className="h-5 w-5 text-[#f3d27a] sm:h-6 sm:w-6" />
                       <span className="mt-0.5 text-[8px] font-bold tracking-wider text-[#f3d27a]">
                         OFFICIAL
                       </span>
@@ -311,28 +311,28 @@ export function HomeClient() {
           </div>
 
           {/* 4-Column Participation Statistics Bar */}
-          <div className="mt-12 grid grid-cols-2 gap-4 lg:grid-cols-4">
-            <div className="gold-border-surface rounded-xl p-5">
-              <p className="text-xs text-[#a8a49c]">Total Ticket Entries</p>
-              <p className="font-mono-tabular mt-1.5 text-2xl font-bold text-[#f3f1eb]">
+          <div className="mt-8 grid grid-cols-2 gap-3 sm:mt-12 sm:gap-4 lg:grid-cols-4">
+            <div className="gold-border-surface rounded-xl p-3.5 sm:p-5">
+              <p className="text-[11px] text-[#a8a49c] sm:text-xs">Total Ticket Entries</p>
+              <p className="font-mono-tabular mt-1 text-xl font-bold text-[#f3f1eb] sm:mt-1.5 sm:text-2xl">
                 {stats.totalEntries.toLocaleString('en-US')}
               </p>
             </div>
-            <div className="gold-border-surface rounded-xl p-5">
-              <p className="text-xs text-[#a8a49c]">Active Draws</p>
-              <p className="font-mono-tabular mt-1.5 text-2xl font-bold text-[#f3d27a]">
+            <div className="gold-border-surface rounded-xl p-3.5 sm:p-5">
+              <p className="text-[11px] text-[#a8a49c] sm:text-xs">Active Draws</p>
+              <p className="font-mono-tabular mt-1 text-xl font-bold text-[#f3d27a] sm:mt-1.5 sm:text-2xl">
                 {stats.activeCount}
               </p>
             </div>
-            <div className="gold-border-surface rounded-xl p-5">
-              <p className="text-xs text-[#a8a49c]">2h Countdowns Active</p>
-              <p className="font-mono-tabular mt-1.5 text-2xl font-bold text-[#f3f1eb]">
+            <div className="gold-border-surface rounded-xl p-3.5 sm:p-5">
+              <p className="text-[11px] text-[#a8a49c] sm:text-xs">2h Countdowns Active</p>
+              <p className="font-mono-tabular mt-1 text-xl font-bold text-[#f3f1eb] sm:mt-1.5 sm:text-2xl">
                 {stats.pendingCount}
               </p>
             </div>
-            <div className="gold-border-surface rounded-xl p-5">
-              <p className="text-xs text-[#a8a49c]">Completed Draws</p>
-              <p className="font-mono-tabular mt-1.5 text-2xl font-bold text-[#f3f1eb]">
+            <div className="gold-border-surface rounded-xl p-3.5 sm:p-5">
+              <p className="text-[11px] text-[#a8a49c] sm:text-xs">Completed Draws</p>
+              <p className="font-mono-tabular mt-1 text-xl font-bold text-[#f3f1eb] sm:mt-1.5 sm:text-2xl">
                 {stats.completedCount}
               </p>
             </div>
@@ -340,7 +340,7 @@ export function HomeClient() {
         </section>
 
         {/* FEATURED DRAWS */}
-        <section id="draws" className="mx-auto max-w-7xl px-4 py-14 sm:px-6 lg:px-8">
+        <section id="draws" className="mx-auto max-w-7xl px-4 py-10 sm:px-6 sm:py-14 lg:px-8">
           <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
             <div>
               <p className="text-xs font-medium text-[#e6c25a]">
@@ -351,7 +351,7 @@ export function HomeClient() {
               </h2>
             </div>
 
-            <div className="flex flex-wrap items-center gap-1 rounded-xl border border-white/10 bg-black/50 p-1">
+            <div className="flex max-w-full items-center gap-1 overflow-x-auto rounded-xl border border-white/10 bg-black/50 p-1">
               {(
                 [
                   { id: 'ALL', label: 'All Draws' },
@@ -364,7 +364,7 @@ export function HomeClient() {
                   key={tab.id}
                   type="button"
                   onClick={() => setDrawFilter(tab.id)}
-                  className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  className={`min-h-[40px] rounded-lg px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                     drawFilter === tab.id
                       ? 'bg-[#d4af37] text-[#09090b]'
                       : 'text-[#a8a49c] hover:text-white'
@@ -418,7 +418,7 @@ export function HomeClient() {
                     </div>
                   </div>
 
-                  <div className="flex flex-1 flex-col p-6">
+                  <div className="flex flex-1 flex-col p-4 sm:p-6">
                     <h3 className="font-display text-lg font-semibold text-[#f3f1eb]">
                       {draw.name}
                     </h3>
@@ -430,13 +430,13 @@ export function HomeClient() {
                     <div className="mt-4 space-y-1.5 rounded-xl border border-white/10 bg-black/40 p-3 text-[11px] text-[#c9c5bc]">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-[#8d8980]">Closing Time:</span>
-                        <span className="font-medium text-[#f3f1eb]">
+                        <span className="text-right font-medium text-[#f3f1eb]">
                           {formatDrawTiming(draw.closingTime)}
                         </span>
                       </div>
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-[#8d8980]">Final Result:</span>
-                        <span className="font-medium text-[#e6c25a]">
+                        <span className="text-right font-medium text-[#e6c25a]">
                           {formatDrawTiming(draw.finalResultTime)}
                         </span>
                       </div>
@@ -482,7 +482,7 @@ export function HomeClient() {
                         <button
                           type="button"
                           onClick={() => handleOpenBuyModal(draw)}
-                          className="gold-cta-btn flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold"
+                          className="gold-cta-btn flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold"
                         >
                           <Ticket className="h-4 w-4" />
                           <span>Buy Ticket · {priceText}</span>
@@ -490,13 +490,13 @@ export function HomeClient() {
                       ) : draw.status === 'COMPLETED' ? (
                         <Link
                           href={`/results?draw=${encodeURIComponent(draw.drawId)}`}
-                          className="flex w-full items-center justify-center gap-2 rounded-xl border border-[#d4af37]/40 bg-[#d4af37]/10 px-4 py-2.5 text-xs font-semibold text-[#f3d27a] hover:bg-[#d4af37]/20"
+                          className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-[#d4af37]/40 bg-[#d4af37]/10 px-4 py-2.5 text-xs font-semibold text-[#f3d27a] hover:bg-[#d4af37]/20"
                         >
                           <Trophy className="h-4 w-4" />
                           <span>View Draw Winners</span>
                         </Link>
                       ) : (
-                        <div className="flex w-full items-center justify-center gap-2 rounded-xl border border-white/10 bg-white/5 px-4 py-2.5 text-xs font-medium text-[#a8a49c]">
+                        <div className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl border border-white/10 bg-white/5 px-4 py-2.5 text-xs font-medium text-[#a8a49c]">
                           <Lock className="h-3.5 w-3.5" />
                           <span>Entries Locked · Verification in Progress</span>
                         </div>
@@ -510,7 +510,7 @@ export function HomeClient() {
         </section>
 
         {/* PREMIUM WINNER BOARD (SELECTED ELEMENT 1) */}
-        <section className="mx-auto max-w-7xl px-4 py-14 sm:px-6 lg:px-8">
+        <section className="mx-auto max-w-7xl px-4 py-10 sm:px-6 sm:py-14 lg:px-8">
           <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
             <div>
               <p className="text-xs font-medium text-[#e6c25a]">
@@ -544,7 +544,7 @@ export function HomeClient() {
                   <button
                     type="button"
                     onClick={() => toggleWinnerBoard(board.drawId)}
-                    className="flex w-full items-center justify-between gap-3 border-b border-[#d4af37]/30 bg-gradient-to-r from-[#d4af37]/20 via-[#d4af37]/10 to-transparent px-6 py-4 text-left transition-colors hover:from-[#d4af37]/30"
+                    className="flex min-h-[56px] w-full flex-col justify-between gap-2.5 border-b border-[#d4af37]/30 bg-gradient-to-r from-[#d4af37]/20 via-[#d4af37]/10 to-transparent px-4 py-3.5 text-left transition-colors hover:from-[#d4af37]/30 sm:flex-row sm:items-center sm:gap-3 sm:px-6 sm:py-4"
                   >
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
@@ -556,12 +556,12 @@ export function HomeClient() {
                           VERIFIED
                         </span>
                       </div>
-                      <h3 className="font-display mt-1 truncate text-lg font-bold text-[#f3f1eb]">
+                      <h3 className="font-display mt-1 truncate text-base font-bold text-[#f3f1eb] sm:text-lg">
                         {board.drawName}
                       </h3>
                     </div>
 
-                    <div className="flex shrink-0 items-center gap-1.5 rounded-lg border border-[#d4af37]/40 bg-black/50 px-3 py-1.5 text-xs font-semibold text-[#f3d27a]">
+                    <div className="inline-flex w-fit shrink-0 items-center gap-1.5 rounded-lg border border-[#d4af37]/40 bg-black/50 px-3 py-1.5 text-xs font-semibold text-[#f3d27a]">
                       <span>
                         {otherWinners.length > 0
                           ? isExpanded
@@ -578,30 +578,30 @@ export function HomeClient() {
                   </button>
 
                   {/* Main Winner Row (Left: Winner Name + Ticket No | Right: Rank & Prize) */}
-                  <div className="p-6">
-                    <div className="flex items-start justify-between gap-4">
+                  <div className="p-4 sm:p-6">
+                    <div className="flex flex-col justify-between gap-3.5 sm:flex-row sm:items-start sm:gap-4">
                       <div className="min-w-0">
                         <p className="text-[11px] font-medium uppercase tracking-wider text-[#a8a49c]">
                           {board.drawName} · Top Winner
                         </p>
-                        <p className="font-display mt-1 text-2xl font-bold text-[#f3f1eb]">
+                        <p className="font-display mt-1 break-words text-xl font-bold text-[#f3f1eb] sm:text-2xl">
                           {topWinner.displayName}
                         </p>
-                        <p className="font-mono-tabular mt-1.5 text-sm font-semibold tracking-wider text-[#f3d27a]">
+                        <p className="font-mono-tabular mt-1.5 break-all text-xs font-semibold tracking-wider text-[#f3d27a] sm:text-sm">
                           Ticket: {topWinner.ticketId}
                         </p>
                       </div>
 
                       {/* Right Side Rank & Prize Callout */}
-                      <div className="shrink-0 rounded-xl border border-[#d4af37]/50 bg-[#d4af37]/15 px-3.5 py-2.5 text-right">
-                        <div className="flex items-center justify-end gap-1.5 text-[#f3d27a]">
+                      <div className="w-full shrink-0 rounded-xl border border-[#d4af37]/50 bg-[#d4af37]/15 px-3.5 py-2.5 text-left sm:w-auto sm:text-right">
+                        <div className="flex items-center gap-1.5 text-[#f3d27a] sm:justify-end">
                           <Trophy className="h-4 w-4" />
                           <span className="text-xs font-extrabold uppercase tracking-wide">
                             {getRankBadgeLabel(topWinner.position)}
                           </span>
                         </div>
                         {topWinner.prizeTitle && (
-                          <p className="mt-1 max-w-[160px] truncate text-[11px] font-medium text-[#f8e59d]">
+                          <p className="mt-1 truncate text-[11px] font-medium text-[#f8e59d] sm:max-w-[160px]">
                             {topWinner.prizeTitle}
                           </p>
                         )}
@@ -627,10 +627,10 @@ export function HomeClient() {
                               otherWinners.map((win) => (
                                 <div
                                   key={win.winnerId}
-                                  className="flex items-center justify-between gap-4 rounded-xl border border-white/10 bg-black/45 px-4 py-3"
+                                  className="flex flex-col justify-between gap-2.5 rounded-xl border border-white/10 bg-black/45 px-3.5 py-3 sm:flex-row sm:items-center sm:gap-4 sm:px-4"
                                 >
                                   <div className="min-w-0">
-                                    <div className="flex items-center gap-2">
+                                    <div className="flex flex-wrap items-center gap-2">
                                       <p className="truncate text-sm font-bold text-[#f3f1eb]">
                                         {win.displayName}
                                       </p>
@@ -639,18 +639,18 @@ export function HomeClient() {
                                         VERIFIED
                                       </span>
                                     </div>
-                                    <p className="font-mono-tabular mt-0.5 text-xs text-[#f3d27a]">
+                                    <p className="font-mono-tabular mt-0.5 break-all text-xs text-[#f3d27a]">
                                       Ticket: {win.ticketId}
                                     </p>
                                   </div>
 
-                                  <div className="shrink-0 text-right">
+                                  <div className="shrink-0 text-left sm:text-right">
                                     <span className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-xs font-bold text-[#e6c25a]">
                                       <Award className="h-3.5 w-3.5" />
                                       {getRankBadgeLabel(win.position)}
                                     </span>
                                     {win.prizeTitle && (
-                                      <p className="mt-1 max-w-[140px] truncate text-[11px] text-[#a8a49c]">
+                                      <p className="mt-1 truncate text-[11px] text-[#a8a49c] sm:max-w-[140px]">
                                         {win.prizeTitle}
                                       </p>
                                     )}
@@ -670,15 +670,15 @@ export function HomeClient() {
         </section>
 
         {/* HOW IT WORKS */}
-        <section className="mx-auto max-w-7xl px-4 py-14 sm:px-6 lg:px-8">
+        <section className="mx-auto max-w-7xl px-4 py-10 sm:px-6 sm:py-14 lg:px-8">
           <p className="text-xs font-medium text-[#e6c25a]">Platform Process</p>
           <h2 className="font-display mt-1 text-2xl font-bold text-[#f3f1eb] sm:text-3xl">
             How It Works
           </h2>
 
-          <div className="mt-8 grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="mt-6 grid grid-cols-1 gap-4 sm:mt-8 sm:grid-cols-2 sm:gap-6 lg:grid-cols-4">
             {settings.howItWorksSteps.map((step) => (
-              <div key={step.step} className="gold-border-surface rounded-2xl p-6">
+              <div key={step.step} className="gold-border-surface rounded-2xl p-5 sm:p-6">
                 <p className="font-mono-tabular text-sm font-semibold text-[#d4af37]">
                   {step.step}.
                 </p>
@@ -692,8 +692,8 @@ export function HomeClient() {
         </section>
 
         {/* ABOUT BLACK GOLD */}
-        <section className="mx-auto max-w-7xl px-4 py-14 sm:px-6 lg:px-8">
-          <div className="gold-border-surface rounded-2xl p-7 sm:p-10">
+        <section className="mx-auto max-w-7xl px-4 py-10 sm:px-6 sm:py-14 lg:px-8">
+          <div className="gold-border-surface rounded-2xl p-5 sm:p-10">
             <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
               <div className="lg:col-span-8">
                 <p className="text-xs font-medium text-[#e6c25a]">18+ Lottery-Style Format</p>
