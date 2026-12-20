@@ -38,7 +38,7 @@ export function ContactClient() {
 
   return (
     <LegalPageShell kicker="Official Support Desk" title="Contact Us">
-      <div className="grid grid-cols-1 gap-4 rounded-xl border border-[#d4af37]/30 bg-black/45 p-5 sm:grid-cols-3 text-xs">
+      <div className="grid grid-cols-1 gap-4 rounded-xl border border-[#d4af37]/30 bg-black/45 p-5 sm:grid-cols-2 text-xs">
         <div>
           <p className="text-[#a8a49c]">Official Support Email</p>
           <a
@@ -47,10 +47,6 @@ export function ContactClient() {
           >
             {officialEmail}
           </a>
-        </div>
-        <div>
-          <p className="text-[#a8a49c]">Support Desk Line</p>
-          <p className="mt-1 font-semibold text-[#f3f1eb]">{settings.contactPhone}</p>
         </div>
         <div>
           <p className="text-[#a8a49c]">Platform Desk</p>

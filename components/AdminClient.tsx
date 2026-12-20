@@ -3214,15 +3214,6 @@ export default function SuperAdminPage() {
                       />
                     </div>
                     <div>
-                      <label className="block text-xs text-[#a8a49c]">Contact Phone</label>
-                      <input
-                        type="text"
-                        value={cmsDraft.contactPhone}
-                        onChange={(e) => setCmsDraft({ ...cmsDraft, contactPhone: e.target.value })}
-                        className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm"
-                      />
-                    </div>
-                    <div>
                       <label className="block text-xs text-[#a8a49c]">Address / Lab Location</label>
                       <input
                         type="text"

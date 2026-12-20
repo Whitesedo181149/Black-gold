@@ -18,7 +18,7 @@ export const DEFAULT_WEBSITE_SETTINGS: WebsiteSettings = {
   tagline: 'Your Luck. Your Moment. Your Reward.',
   logoUrl: DEFAULT_LOGO_URL,
   backgroundImageUrl: DEFAULT_COAL_BG_URL,
-  heroHeadline: 'Where Carbon Pressure Forges Pure Gold',
+  heroHeadline: 'A Legacy Written in Gold.',
   heroSubheadline:
     'BLACK GOLD is a luxury 18+ lottery-style draw platform featuring verified email member access, unique numbered tickets, automated capacity locks, and transparent three-winner draws. All ticket participation is strictly voluntary and at your own discretion.',
   heroTicketPreviewCode: 'BG-DEMO-000001',
@@ -84,7 +84,7 @@ export const DEFAULT_WEBSITE_SETTINGS: WebsiteSettings = {
     },
   ],
   contactEmail: OFFICIAL_CONTACT_EMAIL,
-  contactPhone: '+1 (800) 555-0194',
+  contactPhone: '',
   contactAddress: 'BLACK GOLD Platform Support · Verification & Member Desk',
   footerNote:
     'BLACK GOLD IS A LOTTERY-STYLE DRAW PLATFORM STRICTLY FOR ADULTS (18+ ONLY). TICKET PARTICIPATION IS COMPLETELY VOLUNTARY AND MUST BE DONE AT YOUR OWN THOUGHT, UNDERSTANDING, AND CHOICE WITH NO COMPULSION.',

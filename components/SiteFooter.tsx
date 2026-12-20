@@ -30,9 +30,7 @@ export function SiteFooter() {
             </p>
             <div className="mt-4 space-y-1 break-words text-xs text-[#8d8980]">
               <p>{settings.contactAddress}</p>
-              <p>
-                {settings.contactEmail} · {settings.contactPhone}
-              </p>
+              <p>{settings.contactEmail}</p>
             </div>
           </div>
 

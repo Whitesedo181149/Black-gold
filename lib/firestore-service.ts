@@ -231,6 +231,12 @@ export async function fetchWebsiteSettings(): Promise<WebsiteSettings> {
         val,
       );
 
+    if (
+      !merged.heroHeadline ||
+      merged.heroHeadline.trim() === 'Where Carbon Pressure Forges Pure Gold'
+    ) {
+      merged.heroHeadline = DEFAULT_WEBSITE_SETTINGS.heroHeadline;
+    }
     if (hasLegacyText(merged.heroSubheadline)) {
       merged.heroSubheadline = DEFAULT_WEBSITE_SETTINGS.heroSubheadline;
     }
@@ -243,6 +249,7 @@ export async function fetchWebsiteSettings(): Promise<WebsiteSettings> {
     if (hasLegacyText(merged.footerNote)) {
       merged.footerNote = DEFAULT_WEBSITE_SETTINGS.footerNote;
     }
+    merged.contactPhone = '';
     if (hasLegacyText(merged.seoDescription)) {
       merged.seoDescription = DEFAULT_WEBSITE_SETTINGS.seoDescription;
     }
@@ -782,7 +789,7 @@ export async function saveWebsiteSettings(
       howItWorksSteps: Array.isArray(settings.howItWorksSteps) ? settings.howItWorksSteps.slice(0, 8) : [],
       faqs: Array.isArray(settings.faqs) ? settings.faqs.slice(0, 20) : [],
       contactEmail: (settings.contactEmail || DEFAULT_WEBSITE_SETTINGS.contactEmail).slice(0, 160),
-      contactPhone: (settings.contactPhone || DEFAULT_WEBSITE_SETTINGS.contactPhone).slice(0, 60),
+      contactPhone: '',
       contactAddress: (settings.contactAddress || DEFAULT_WEBSITE_SETTINGS.contactAddress).slice(0, 200),
       footerNote: (settings.footerNote || DEFAULT_WEBSITE_SETTINGS.footerNote).slice(0, 400),
       seoTitle: (settings.seoTitle || DEFAULT_WEBSITE_SETTINGS.seoTitle).slice(0, 120),
