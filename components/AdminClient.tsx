@@ -128,6 +128,12 @@ export default function SuperAdminPage() {
   const [adminLoginBusy, setAdminLoginBusy] = useState(false);
   const [adminLoginErr, setAdminLoginErr] = useState('');
   const [adminLoginInfo, setAdminLoginInfo] = useState('');
+  const [adminLoginLockout, setAdminLoginLockout] = useState<{
+    locked: boolean;
+    attempts: number;
+    remainingAttempts: number;
+    lockedUntilMs: number;
+  } | null>(null);
 
   // Admin 2FA Passcode Gate
   const [passcodeStatus, setPasscodeStatus] = useState<{
@@ -139,6 +145,13 @@ export default function SuperAdminPage() {
   const [passcodeInput, setPasscodeInput] = useState('');
   const [showPasscode, setShowPasscode] = useState(false);
   const [passcodeError, setPasscodeError] = useState('');
+  const [passcodeLockout, setPasscodeLockout] = useState<{
+    locked: boolean;
+    attempts: number;
+    remainingAttempts: number;
+    lockedUntilMs: number;
+  } | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   // Admin datasets
   const [usersList, setUsersList] = useState<
@@ -158,6 +171,7 @@ export default function SuperAdminPage() {
 
   // Search/Filters
   const [userSearch, setUserSearch] = useState('');
+  const [userBankFilter, setUserBankFilter] = useState<'ALL' | 'BANK_ADDED' | 'BANK_PENDING'>('ALL');
   const [ticketSearch, setTicketSearch] = useState('');
   const [ticketDrawFilter, setTicketDrawFilter] = useState('ALL');
 
@@ -215,6 +229,74 @@ export default function SuperAdminPage() {
   const [showNewAdminPw, setShowNewAdminPw] = useState(false);
   const [credBusy, setCredBusy] = useState(false);
 
+  const adminLoginRemainingMs =
+    adminLoginLockout?.locked && adminLoginLockout.lockedUntilMs > nowMs
+      ? adminLoginLockout.lockedUntilMs - nowMs
+      : 0;
+  const isAdminLoginLocked = adminLoginRemainingMs > 0;
+
+  const passcodeRemainingMs =
+    passcodeLockout?.locked && passcodeLockout.lockedUntilMs > nowMs
+      ? passcodeLockout.lockedUntilMs - nowMs
+      : 0;
+  const isPasscodeLocked = passcodeRemainingMs > 0;
+
+  const formatCountdown = (ms: number) => {
+    const totalSec = Math.max(1, Math.ceil(ms / 1000));
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return mins > 0 ? `${mins}m ${String(secs).padStart(2, '0')}s` : `${secs}s`;
+  };
+
+  useEffect(() => {
+    if (!adminLoginLockout?.locked && !passcodeLockout?.locked) return;
+    const id = setInterval(() => {
+      const current = Date.now();
+      setNowMs(current);
+      if (adminLoginLockout?.locked && current >= adminLoginLockout.lockedUntilMs) {
+        setAdminLoginLockout(null);
+      }
+      if (passcodeLockout?.locked && current >= passcodeLockout.lockedUntilMs) {
+        setPasscodeLockout(null);
+      }
+    }, 1000);
+    return () => clearInterval(id);
+  }, [adminLoginLockout, passcodeLockout]);
+
+  useEffect(() => {
+    if (!authReady || user) return;
+    const normalized = adminLoginEmail.trim().toLowerCase();
+    const timer = setTimeout(() => {
+      const url = normalized
+        ? `/api/auth/login-attempt?scope=admin&email=${encodeURIComponent(normalized)}`
+        : '/api/auth/login-attempt?scope=admin';
+      fetch(url, { cache: 'no-store' })
+        .then((r) => r.json())
+        .then((d: { locked?: boolean; attempts?: number; remainingAttempts?: number; lockedUntilMs?: number }) => {
+          if (d.locked && typeof d.lockedUntilMs === 'number' && d.lockedUntilMs > Date.now()) {
+            setNowMs(Date.now());
+            setAdminLoginLockout({
+              locked: true,
+              attempts: d.attempts ?? 5,
+              remainingAttempts: 0,
+              lockedUntilMs: d.lockedUntilMs,
+            });
+          } else if (typeof d.attempts === 'number' && d.attempts > 0) {
+            setAdminLoginLockout({
+              locked: false,
+              attempts: d.attempts,
+              remainingAttempts: d.remainingAttempts ?? Math.max(0, 5 - d.attempts),
+              lockedUntilMs: 0,
+            });
+          } else {
+            setAdminLoginLockout(null);
+          }
+        })
+        .catch(() => {});
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [authReady, user, adminLoginEmail]);
+
   useEffect(() => {
     if (!authReady || !user || !isAdmin) return;
     let cancelled = false;
@@ -232,13 +314,38 @@ export default function SuperAdminPage() {
         }
         return d;
       })
-      .then((d) => {
+      .then((d: {
+        configured?: boolean;
+        mode?: string;
+        locked?: boolean;
+        attempts?: number;
+        remainingAttempts?: number;
+        lockedUntilMs?: number;
+      }) => {
         if (cancelled) return;
         setPasscodeStatus({
           loaded: true,
           configured: Boolean(d.configured),
           mode: d.mode || 'unclaimed',
         });
+        if (d.locked && typeof d.lockedUntilMs === 'number' && d.lockedUntilMs > Date.now()) {
+          setNowMs(Date.now());
+          setPasscodeLockout({
+            locked: true,
+            attempts: d.attempts ?? 5,
+            remainingAttempts: 0,
+            lockedUntilMs: d.lockedUntilMs,
+          });
+        } else if (typeof d.attempts === 'number' && d.attempts > 0) {
+          setPasscodeLockout({
+            locked: false,
+            attempts: d.attempts,
+            remainingAttempts: d.remainingAttempts ?? Math.max(0, 5 - d.attempts),
+            lockedUntilMs: 0,
+          });
+        } else {
+          setPasscodeLockout(null);
+        }
       })
       .catch((err) => {
         if (!cancelled) {
@@ -328,10 +435,34 @@ export default function SuperAdminPage() {
           passcode: passcodeInput,
         }),
       });
-      const data = await res.json();
+      const data = (await res.json()) as {
+        error?: string;
+        mode?: string;
+        locked?: boolean;
+        attempts?: number;
+        remainingAttempts?: number;
+        lockedUntilMs?: number;
+      };
       if (!res.ok) {
+        if (res.status === 429 || data.locked) {
+          setNowMs(Date.now());
+          setPasscodeLockout({
+            locked: true,
+            attempts: data.attempts ?? 5,
+            remainingAttempts: 0,
+            lockedUntilMs: data.lockedUntilMs || Date.now() + 60 * 60 * 1000,
+          });
+        } else if (typeof data.attempts === 'number') {
+          setPasscodeLockout({
+            locked: false,
+            attempts: data.attempts,
+            remainingAttempts: data.remainingAttempts ?? Math.max(0, 5 - data.attempts),
+            lockedUntilMs: 0,
+          });
+        }
         throw new Error(data.error || 'Passcode verification failed.');
       }
+      setPasscodeLockout(null);
       setPasscodeStatus((prev) => ({ ...prev, configured: true, mode: data.mode || prev.mode }));
       setPasscodeUnlocked(true);
       setResetPasscodeMode(false);
@@ -387,17 +518,105 @@ export default function SuperAdminPage() {
 
   const handleAdminEmailLogin = async (e: React.FormEvent) => {
     e.preventDefault();
+    const emailNormalized = adminLoginEmail.trim().toLowerCase();
     setAdminLoginBusy(true);
     setAdminLoginErr('');
     setAdminLoginInfo('');
     try {
+      const checkRes = await fetch('/api/auth/login-attempt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'check', email: emailNormalized, scope: 'admin' }),
+      });
+      const checkData = (await checkRes.json()) as {
+        locked?: boolean;
+        lockedUntilMs?: number;
+        error?: string;
+      };
+      if (checkRes.status === 429 || checkData.locked) {
+        setNowMs(Date.now());
+        setAdminLoginLockout({
+          locked: true,
+          attempts: 5,
+          remainingAttempts: 0,
+          lockedUntilMs: checkData.lockedUntilMs || Date.now() + 60 * 60 * 1000,
+        });
+        setAdminLoginErr(
+          checkData.error ||
+            'Maximum 5 wrong password attempts reached. Please try again after 1 hour.',
+        );
+        return;
+      }
+
       const signedIn = await handleEmailSignIn(adminLoginEmail, adminLoginPassword);
+      await fetch('/api/auth/login-attempt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'success', email: emailNormalized, scope: 'admin' }),
+      }).catch(() => {});
+      setAdminLoginLockout(null);
+
       if (!signedIn.emailVerified) {
         setAdminLoginErr(
           `Your admin email (${signedIn.email}) is not verified yet. Check your inbox and verify first.`,
         );
       }
     } catch (err) {
+      const code =
+        err && typeof err === 'object' && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+      const isCredentialFailure =
+        code === 'auth/invalid-credential' ||
+        code === 'auth/wrong-password' ||
+        code === 'auth/user-not-found' ||
+        code === 'auth/too-many-requests';
+
+      if (isCredentialFailure) {
+        try {
+          const failRes = await fetch('/api/auth/login-attempt', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'failure', email: emailNormalized, scope: 'admin' }),
+          });
+          const failData = (await failRes.json()) as {
+            locked?: boolean;
+            attempts?: number;
+            remainingAttempts?: number;
+            lockedUntilMs?: number;
+            error?: string;
+          };
+          if (failRes.status === 429 || failData.locked) {
+            setNowMs(Date.now());
+            setAdminLoginLockout({
+              locked: true,
+              attempts: 5,
+              remainingAttempts: 0,
+              lockedUntilMs: failData.lockedUntilMs || Date.now() + 60 * 60 * 1000,
+            });
+            setAdminLoginErr(
+              failData.error ||
+                'Wrong password entered 5 times. Login locked for 1 hour — please try again after 1 hour.',
+            );
+            return;
+          }
+          const attempts = failData.attempts ?? 1;
+          const remaining = failData.remainingAttempts ?? Math.max(0, 5 - attempts);
+          setAdminLoginLockout({
+            locked: false,
+            attempts,
+            remainingAttempts: remaining,
+            lockedUntilMs: 0,
+          });
+          setAdminLoginErr(
+            failData.error ||
+              `Invalid email or password. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining before 1-hour lock (${attempts}/5).`,
+          );
+          return;
+        } catch {
+          // Fall back to standard Firebase formatting
+        }
+      }
       setAdminLoginErr(formatFirebaseAuthError(err));
     } finally {
       setAdminLoginBusy(false);
@@ -598,14 +817,26 @@ export default function SuperAdminPage() {
 
   const filteredUsers = useMemo(() => {
     const q = userSearch.trim().toLowerCase();
-    if (!q) return usersList;
-    return usersList.filter(
-      ({ pub, priv }) =>
+    return usersList.filter(({ pub, priv }) => {
+      const hasBank = Boolean(priv?.bankAccountNumber);
+      if (userBankFilter === 'BANK_ADDED' && !hasBank) return false;
+      if (userBankFilter === 'BANK_PENDING' && hasBank) return false;
+      if (!q) return true;
+      return (
         pub.displayName.toLowerCase().includes(q) ||
         pub.uid.toLowerCase().includes(q) ||
-        (priv?.email || '').toLowerCase().includes(q),
-    );
-  }, [usersList, userSearch]);
+        (priv?.fullName || '').toLowerCase().includes(q) ||
+        (priv?.email || '').toLowerCase().includes(q) ||
+        (priv?.mobileNumber || '').toLowerCase().includes(q) ||
+        (priv?.lastLoginIp || '').toLowerCase().includes(q) ||
+        (priv?.signupIp || '').toLowerCase().includes(q) ||
+        (priv?.bankUpdatedIp || '').toLowerCase().includes(q) ||
+        (priv?.bankName || '').toLowerCase().includes(q) ||
+        (priv?.bankAccountNumber || '').toLowerCase().includes(q) ||
+        (priv?.bankIfscCode || '').toLowerCase().includes(q)
+      );
+    });
+  }, [usersList, userSearch, userBankFilter]);
 
   const filteredTickets = useMemo(() => {
     const q = ticketSearch.trim().toLowerCase();
@@ -731,12 +962,30 @@ export default function SuperAdminPage() {
                   </button>
                 </div>
               </div>
+              {adminLoginLockout && (
+                <div
+                  className={`rounded-lg border px-3 py-2 text-xs ${
+                    isAdminLoginLocked
+                      ? 'border-red-500/40 bg-red-950/40 text-red-200'
+                      : 'border-amber-500/35 bg-amber-950/30 text-amber-200'
+                  }`}
+                >
+                  {isAdminLoginLocked
+                    ? `Admin login locked after 5 wrong password attempts. Try again after 1 hour (${formatCountdown(adminLoginRemainingMs)} remaining).`
+                    : `Password attempts used: ${adminLoginLockout.attempts}/5 (${adminLoginLockout.remainingAttempts} remaining before 1-hour lock).`}
+                </div>
+              )}
+
               <button
                 type="submit"
-                disabled={adminLoginBusy}
+                disabled={adminLoginBusy || isAdminLoginLocked}
                 className="gold-cta-btn min-h-[44px] w-full rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-60"
               >
-                {adminLoginBusy ? 'Signing In...' : 'Sign In to Admin Panel'}
+                {isAdminLoginLocked
+                  ? `Locked · Try again in ${formatCountdown(adminLoginRemainingMs)}`
+                  : adminLoginBusy
+                    ? 'Signing In...'
+                    : 'Sign In to Admin Panel'}
               </button>
             </form>
 
@@ -838,15 +1087,32 @@ export default function SuperAdminPage() {
                   {showPasscode ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                 </button>
               </div>
+              {passcodeLockout && (
+                <div
+                  className={`rounded-lg border px-3 py-2 text-xs ${
+                    isPasscodeLocked
+                      ? 'border-red-500/40 bg-red-950/40 text-red-200'
+                      : 'border-amber-500/35 bg-amber-950/30 text-amber-200'
+                  }`}
+                >
+                  {isPasscodeLocked
+                    ? `Passcode locked after 5 wrong attempts. Try again after 1 hour (${formatCountdown(passcodeRemainingMs)} remaining).`
+                    : `Passcode attempts used: ${passcodeLockout.attempts}/5 (${passcodeLockout.remainingAttempts} remaining before 1-hour lock).`}
+                </div>
+              )}
+
               <button
                 type="submit"
-                className="gold-cta-btn min-h-[44px] w-full rounded-xl px-5 py-2.5 text-sm font-semibold"
+                disabled={isPasscodeLocked}
+                className="gold-cta-btn min-h-[44px] w-full rounded-xl px-5 py-2.5 text-sm font-semibold disabled:opacity-60"
               >
-                {resetPasscodeMode
-                  ? 'Reset Passcode & Unlock'
-                  : passcodeStatus.configured
-                    ? 'Unlock Super Admin Panel'
-                    : 'Save to Cloud & Unlock'}
+                {isPasscodeLocked
+                  ? `Locked · Try again in ${formatCountdown(passcodeRemainingMs)}`
+                  : resetPasscodeMode
+                    ? 'Reset Passcode & Unlock'
+                    : passcodeStatus.configured
+                      ? 'Unlock Super Admin Panel'
+                      : 'Save to Cloud & Unlock'}
               </button>
               <button
                 type="button"
@@ -1043,114 +1309,278 @@ export default function SuperAdminPage() {
                 </section>
               )}
 
-              {/* B. USER MANAGEMENT + FULL USER DETAILS MODAL */}
+              {/* B. USER MANAGEMENT + FULL USER DETAILS (IP, BANK, PERSONAL) */}
               {activeModule === 'users' && (
-                <section className="gold-border-surface rounded-2xl p-6">
+                <section className="gold-border-surface rounded-2xl p-4 sm:p-6">
                   <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
-                    <h2 className="font-display text-xl font-bold">User Management</h2>
-                    <div className="relative w-full sm:w-72">
-                      <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#a8a49c]" />
-                      <input
-                        type="text"
-                        value={userSearch}
-                        onChange={(e) => setUserSearch(e.target.value)}
-                        placeholder="Search user name, UID, or email..."
-                        className="w-full rounded-lg border border-white/15 bg-black/50 py-2 pl-8 pr-3 text-xs text-[#f3f1eb]"
-                      />
+                    <div>
+                      <h2 className="font-display text-xl font-bold">
+                        User Management · IP &amp; Bank Registry
+                      </h2>
+                      <p className="mt-0.5 text-xs text-[#a8a49c]">
+                        Inspect complete user profiles, captured IP addresses, and added bank
+                        details.
+                      </p>
+                    </div>
+                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                      <select
+                        value={userBankFilter}
+                        onChange={(e) =>
+                          setUserBankFilter(
+                            e.target.value as 'ALL' | 'BANK_ADDED' | 'BANK_PENDING',
+                          )
+                        }
+                        className="rounded-lg border border-white/15 bg-black/60 px-3 py-2 text-base text-[#f3f1eb] sm:text-xs"
+                      >
+                        <option value="ALL">All Users ({usersList.length})</option>
+                        <option value="BANK_ADDED">
+                          Bank Added (
+                          {usersList.filter((u) => Boolean(u.priv?.bankAccountNumber)).length})
+                        </option>
+                        <option value="BANK_PENDING">
+                          Bank Pending (
+                          {usersList.filter((u) => !u.priv?.bankAccountNumber).length})
+                        </option>
+                      </select>
+                      <div className="relative w-full sm:w-72">
+                        <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#a8a49c]" />
+                        <input
+                          type="text"
+                          value={userSearch}
+                          onChange={(e) => setUserSearch(e.target.value)}
+                          placeholder="Search name, email, IP, or bank A/C..."
+                          className="w-full rounded-lg border border-white/15 bg-black/50 py-2 pl-8 pr-3 text-base text-[#f3f1eb] sm:text-xs"
+                        />
+                      </div>
                     </div>
                   </div>
 
-                  <div className="mt-5 overflow-x-auto">
+                  {/* Mobile User Cards */}
+                  <div className="mt-5 space-y-3 md:hidden">
+                    {filteredUsers.map(({ pub, priv }) => {
+                      const activeIp = priv?.lastLoginIp || priv?.signupIp || priv?.bankUpdatedIp;
+                      return (
+                        <div
+                          key={pub.uid}
+                          className="rounded-xl border border-white/10 bg-black/45 p-4 text-xs"
+                        >
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              <div className="h-9 w-9 shrink-0 overflow-hidden rounded-full border border-[#d4af37]/50 bg-[#141418]">
+                                {pub.photoUrl ? (
+                                  <img
+                                    src={pub.photoUrl}
+                                    alt={pub.displayName}
+                                    className="h-full w-full object-cover"
+                                  />
+                                ) : (
+                                  <div className="flex h-full w-full items-center justify-center text-[#a8a49c]">
+                                    <UserIcon className="h-4 w-4" />
+                                  </div>
+                                )}
+                              </div>
+                              <div className="min-w-0">
+                                <p className="truncate font-semibold text-[#f3f1eb]">
+                                  {priv?.fullName || pub.displayName}
+                                </p>
+                                <p className="truncate text-[11px] text-[#a8a49c]">
+                                  {priv?.email || 'Private'}
+                                </p>
+                              </div>
+                            </div>
+                            <span className="shrink-0 rounded border border-white/10 bg-white/5 px-2 py-0.5 text-[10px] font-semibold text-[#f3d27a]">
+                              {pub.accountStatus}
+                            </span>
+                          </div>
+
+                          <div className="mt-3 grid grid-cols-2 gap-2 rounded-lg border border-white/10 bg-black/50 p-2.5 text-[11px]">
+                            <div>
+                              <span className="text-[#8d8980]">IP Address</span>
+                              <p className="font-mono-tabular mt-0.5 truncate text-[#f3f1eb]">
+                                {activeIp || 'Not recorded'}
+                              </p>
+                            </div>
+                            <div>
+                              <span className="text-[#8d8980]">Bank Details</span>
+                              <p className="mt-0.5 truncate text-[#f3d27a]">
+                                {priv?.bankAccountNumber
+                                  ? `${priv.bankName || 'Added'} · ${priv.bankAccountNumber}`
+                                  : 'Not added'}
+                              </p>
+                            </div>
+                          </div>
+
+                          <div className="mt-3 flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setSelectedUserDetail({ pub, priv })}
+                              className="min-h-[38px] flex-1 rounded-lg border border-[#d4af37]/40 bg-[#d4af37]/10 px-3 py-1.5 text-xs font-semibold text-[#f3d27a]"
+                            >
+                              View Full Details
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const nextStatus =
+                                  pub.accountStatus === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE';
+                                setStatusMsg(null);
+                                try {
+                                  await adminUpdateUserStatus(
+                                    pub.uid,
+                                    nextStatus,
+                                    pub.verifiedStatus,
+                                    user.uid,
+                                    user.email || '',
+                                  );
+                                  await loadAdminDatasets();
+                                  setStatusMsg({
+                                    type: 'ok',
+                                    text: `Updated account status for ${pub.displayName} to ${nextStatus}.`,
+                                  });
+                                } catch (err) {
+                                  setStatusMsg({
+                                    type: 'err',
+                                    text:
+                                      err instanceof Error
+                                        ? err.message
+                                        : 'Failed to update user status.',
+                                  });
+                                }
+                              }}
+                              className="min-h-[38px] rounded-lg border border-white/15 px-3 py-1.5 text-xs text-[#d4d0c8]"
+                            >
+                              {pub.accountStatus === 'ACTIVE' ? 'Suspend' : 'Restore'}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Desktop Users Table */}
+                  <div className="mt-5 hidden overflow-x-auto md:block">
                     <table className="w-full text-left text-xs">
                       <thead className="border-b border-white/10 text-[#a8a49c]">
                         <tr>
                           <th className="py-3 pr-4">Participant</th>
                           <th className="py-3 pr-4">Email / Mobile</th>
+                          <th className="py-3 pr-4">User IP</th>
+                          <th className="py-3 pr-4">Bank Account</th>
                           <th className="py-3 pr-4">Verification</th>
                           <th className="py-3 pr-4">Status</th>
                           <th className="py-3 text-right">Actions</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-white/10">
-                        {filteredUsers.map(({ pub, priv }) => (
-                          <tr key={pub.uid}>
-                            <td className="py-3 pr-4">
-                              <div className="flex items-center gap-2.5">
-                                <div className="h-8 w-8 shrink-0 overflow-hidden rounded-full border border-[#d4af37]/50 bg-[#141418]">
-                                  {pub.photoUrl ? (
-                                    <img
-                                      src={pub.photoUrl}
-                                      alt={pub.displayName}
-                                      className="h-full w-full object-cover"
-                                    />
-                                  ) : (
-                                    <div className="flex h-full w-full items-center justify-center text-[#a8a49c]">
-                                      <UserIcon className="h-4 w-4" />
-                                    </div>
-                                  )}
+                        {filteredUsers.map(({ pub, priv }) => {
+                          const activeIp =
+                            priv?.lastLoginIp || priv?.signupIp || priv?.bankUpdatedIp;
+                          return (
+                            <tr key={pub.uid}>
+                              <td className="py-3 pr-4">
+                                <div className="flex items-center gap-2.5">
+                                  <div className="h-8 w-8 shrink-0 overflow-hidden rounded-full border border-[#d4af37]/50 bg-[#141418]">
+                                    {pub.photoUrl ? (
+                                      <img
+                                        src={pub.photoUrl}
+                                        alt={pub.displayName}
+                                        className="h-full w-full object-cover"
+                                      />
+                                    ) : (
+                                      <div className="flex h-full w-full items-center justify-center text-[#a8a49c]">
+                                        <UserIcon className="h-4 w-4" />
+                                      </div>
+                                    )}
+                                  </div>
+                                  <div>
+                                    <p className="font-medium text-[#f3f1eb]">
+                                      {priv?.fullName || pub.displayName}
+                                    </p>
+                                    <p className="font-mono-tabular text-[10px] text-[#8d8980]">
+                                      {pub.uid.slice(0, 12)}...
+                                    </p>
+                                  </div>
                                 </div>
-                                <div>
-                                  <p className="font-medium text-[#f3f1eb]">{pub.displayName}</p>
+                              </td>
+                              <td className="py-3 pr-4 text-[#a8a49c]">
+                                <p>{priv?.email || 'Private'}</p>
+                                {priv?.mobileNumber && (
+                                  <p className="text-[11px] text-[#8d8980]">{priv.mobileNumber}</p>
+                                )}
+                              </td>
+                              <td className="py-3 pr-4">
+                                <p className="font-mono-tabular text-[11px] text-[#f3f1eb]">
+                                  {activeIp || 'Not recorded'}
+                                </p>
+                                {priv?.signupIp && priv.signupIp !== activeIp && (
                                   <p className="font-mono-tabular text-[10px] text-[#8d8980]">
-                                    {pub.uid.slice(0, 12)}...
+                                    Signup: {priv.signupIp}
                                   </p>
-                                </div>
-                              </div>
-                            </td>
-                            <td className="py-3 pr-4 text-[#a8a49c]">
-                              <p>{priv?.email || 'Private'}</p>
-                              {priv?.mobileNumber && (
-                                <p className="text-[11px] text-[#8d8980]">{priv.mobileNumber}</p>
-                              )}
-                            </td>
-                            <td className="py-3 pr-4 text-[#f3d27a]">
-                              {pub.verifiedStatus} · {pub.isAdultConfirmed ? '18+' : 'Age Pending'}
-                            </td>
-                            <td className="py-3 pr-4">{pub.accountStatus}</td>
-                            <td className="py-3 text-right space-x-2 whitespace-nowrap">
-                              <button
-                                type="button"
-                                onClick={() => setSelectedUserDetail({ pub, priv })}
-                                className="rounded border border-[#d4af37]/40 bg-[#d4af37]/10 px-2.5 py-1 text-[11px] font-semibold text-[#f3d27a] hover:bg-[#d4af37]/20"
-                              >
-                                View Full Details
-                              </button>
-                              <button
-                                type="button"
-                                onClick={async () => {
-                                  const nextStatus =
-                                    pub.accountStatus === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE';
-                                  setStatusMsg(null);
-                                  try {
-                                    await adminUpdateUserStatus(
-                                      pub.uid,
-                                      nextStatus,
-                                      pub.verifiedStatus,
-                                      user.uid,
-                                      user.email || '',
-                                    );
-                                    await loadAdminDatasets();
-                                    setStatusMsg({
-                                      type: 'ok',
-                                      text: `Updated account status for ${pub.displayName} to ${nextStatus}.`,
-                                    });
-                                  } catch (err) {
-                                    setStatusMsg({
-                                      type: 'err',
-                                      text:
-                                        err instanceof Error
-                                          ? err.message
-                                          : 'Failed to update user status.',
-                                    });
-                                  }
-                                }}
-                                className="rounded border border-white/15 px-2.5 py-1 text-[11px] hover:border-[#d4af37]"
-                              >
-                                {pub.accountStatus === 'ACTIVE' ? 'Suspend' : 'Restore'}
-                              </button>
-                            </td>
-                          </tr>
-                        ))}
+                                )}
+                              </td>
+                              <td className="py-3 pr-4">
+                                {priv?.bankAccountNumber ? (
+                                  <div>
+                                    <p className="font-medium text-[#f3d27a]">
+                                      {priv.bankName || 'Bank Added'}
+                                    </p>
+                                    <p className="font-mono-tabular text-[11px] text-[#c9c5bc]">
+                                      {priv.bankAccountNumber} · {priv.bankIfscCode}
+                                    </p>
+                                  </div>
+                                ) : (
+                                  <span className="text-[11px] text-[#8d8980]">Not Added</span>
+                                )}
+                              </td>
+                              <td className="py-3 pr-4 text-[#f3d27a]">
+                                {pub.verifiedStatus} · {pub.isAdultConfirmed ? '18+' : 'Age Pending'}
+                              </td>
+                              <td className="py-3 pr-4">{pub.accountStatus}</td>
+                              <td className="py-3 text-right space-x-2 whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedUserDetail({ pub, priv })}
+                                  className="rounded border border-[#d4af37]/40 bg-[#d4af37]/10 px-2.5 py-1 text-[11px] font-semibold text-[#f3d27a] hover:bg-[#d4af37]/20"
+                                >
+                                  View Full Details
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const nextStatus =
+                                      pub.accountStatus === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE';
+                                    setStatusMsg(null);
+                                    try {
+                                      await adminUpdateUserStatus(
+                                        pub.uid,
+                                        nextStatus,
+                                        pub.verifiedStatus,
+                                        user.uid,
+                                        user.email || '',
+                                      );
+                                      await loadAdminDatasets();
+                                      setStatusMsg({
+                                        type: 'ok',
+                                        text: `Updated account status for ${pub.displayName} to ${nextStatus}.`,
+                                      });
+                                    } catch (err) {
+                                      setStatusMsg({
+                                        type: 'err',
+                                        text:
+                                          err instanceof Error
+                                            ? err.message
+                                            : 'Failed to update user status.',
+                                      });
+                                    }
+                                  }}
+                                  className="rounded border border-white/15 px-2.5 py-1 text-[11px] hover:border-[#d4af37]"
+                                >
+                                  {pub.accountStatus === 'ACTIVE' ? 'Suspend' : 'Restore'}
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -1200,7 +1630,7 @@ export default function SuperAdminPage() {
                         <div className="mt-4 grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
                           <div className="rounded-lg border border-white/10 bg-black/45 p-3">
                             <p className="text-[#8d8980]">Email Address</p>
-                            <p className="mt-0.5 font-medium text-[#f3f1eb]">
+                            <p className="mt-0.5 break-all font-medium text-[#f3f1eb]">
                               {selectedUserDetail.priv?.email || 'Not stored'}
                             </p>
                           </div>
@@ -1247,6 +1677,39 @@ export default function SuperAdminPage() {
                                 ? 'Accepted & Confirmed'
                                 : 'Pending'}
                             </p>
+                          </div>
+                        </div>
+
+                        {/* Network & IP Details */}
+                        <div className="mt-4 rounded-xl border border-white/15 bg-black/50 p-4">
+                          <h4 className="text-xs font-semibold uppercase tracking-wider text-[#e6c25a]">
+                            Network &amp; IP Address Details
+                          </h4>
+                          <div className="mt-3 grid grid-cols-1 gap-2.5 text-xs sm:grid-cols-2">
+                            <div>
+                              <span className="text-[#8d8980]">Last Login / Active IP: </span>
+                              <span className="font-mono-tabular font-semibold text-[#f3d27a]">
+                                {selectedUserDetail.priv?.lastLoginIp || 'Not recorded'}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-[#8d8980]">Signup IP: </span>
+                              <span className="font-mono-tabular font-medium text-[#f3f1eb]">
+                                {selectedUserDetail.priv?.signupIp || 'Not recorded'}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-[#8d8980]">Bank Update IP: </span>
+                              <span className="font-mono-tabular font-medium text-[#f3f1eb]">
+                                {selectedUserDetail.priv?.bankUpdatedIp || 'Not updated'}
+                              </span>
+                            </div>
+                            <div>
+                              <span className="text-[#8d8980]">Two-Factor Auth: </span>
+                              <span className="font-medium text-[#f3f1eb]">
+                                {selectedUserDetail.priv?.twoFactorEnabled ? 'Enabled' : 'Standard'}
+                              </span>
+                            </div>
                           </div>
                         </div>
 

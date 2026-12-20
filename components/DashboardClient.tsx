@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import {
   Award,
   BadgeCheck,
@@ -64,6 +64,7 @@ type DashboardTab =
   | 'rewards'
   | 'notifications'
   | 'profile'
+  | 'bank'
   | 'security'
   | 'support';
 
@@ -80,6 +81,7 @@ const SIDEBAR_ITEMS: Array<{
   { id: 'rewards', label: 'Milestones', icon: Award },
   { id: 'notifications', label: 'Notifications', icon: Bell },
   { id: 'profile', label: 'My Profile', icon: UserIcon },
+  { id: 'bank', label: 'Bank Details', icon: Landmark },
   { id: 'security', label: 'Security Settings', icon: Shield },
   { id: 'support', label: 'Support Center', icon: LifeBuoy },
 ];
@@ -102,6 +104,39 @@ export default function UserDashboardPage() {
     refreshPlatformData,
     refreshUserData,
   } = usePlatform();
+
+  const bankSkipped = useSyncExternalStore(
+    (onStoreChange) => {
+      if (typeof window === 'undefined') return () => {};
+      window.addEventListener('storage', onStoreChange);
+      window.addEventListener('bg-bank-skip-change', onStoreChange);
+      return () => {
+        window.removeEventListener('storage', onStoreChange);
+        window.removeEventListener('bg-bank-skip-change', onStoreChange);
+      };
+    },
+    () => {
+      if (!user?.uid || typeof window === 'undefined') return false;
+      try {
+        return window.localStorage.getItem(`bg_bank_skipped_${user.uid}`) === '1';
+      } catch {
+        return false;
+      }
+    },
+    () => false,
+  );
+
+  const handleSkipBank = () => {
+    if (user?.uid && typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem(`bg_bank_skipped_${user.uid}`, '1');
+        window.dispatchEvent(new Event('bg-bank-skip-change'));
+      } catch {
+        // ignore storage errors
+      }
+    }
+    setActiveTab('overview');
+  };
 
   const [activeTab, setActiveTab] = useState<DashboardTab>('overview');
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -732,24 +767,32 @@ export default function UserDashboardPage() {
               )}
 
               {/* Bank Account Setup Banner */}
-              {publicUser?.isAdultConfirmed && !privateProfile?.bankAccountNumber && (
+              {publicUser?.isAdultConfirmed && !privateProfile?.bankAccountNumber && !bankSkipped && (
                 <div className="flex flex-col items-start justify-between gap-4 rounded-2xl border border-[#d4af37]/50 bg-[#d4af37]/10 p-5 sm:flex-row sm:items-center">
                   <div>
                     <p className="text-sm font-semibold text-[#f8e59d]">
-                      Add Bank Account Details
+                      Add Bank Account Details (Optional)
                     </p>
                     <p className="mt-1 text-xs text-[#d4d0c8]">
-                      Complete your Account Holder Name, CIF Number, Account Number, IFSC Code,
-                      Bank Name, and Branch to finalize your profile.
+                      Add your bank details now or skip and update anytime from your Dashboard.
                     </p>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab('profile')}
-                    className="gold-cta-btn rounded-xl px-4 py-2 text-xs font-semibold whitespace-nowrap shrink-0"
-                  >
-                    Add Bank Details
-                  </button>
+                  <div className="flex w-full shrink-0 flex-wrap items-center gap-2 sm:w-auto">
+                    <button
+                      type="button"
+                      onClick={handleSkipBank}
+                      className="min-h-[40px] flex-1 rounded-xl border border-white/20 bg-black/40 px-4 py-2 text-xs font-semibold text-[#d4d0c8] transition-colors hover:text-white sm:flex-none"
+                    >
+                      Skip
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('bank')}
+                      className="gold-cta-btn min-h-[40px] flex-1 rounded-xl px-4 py-2 text-xs font-semibold whitespace-nowrap sm:flex-none"
+                    >
+                      Add Bank Details
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -1438,117 +1481,161 @@ export default function UserDashboardPage() {
                     </div>
                   </form>
 
-                  {/* Bank Account Details Form */}
-                  <div className="mt-8 border-t border-white/10 pt-6">
-                    <div className="flex items-center gap-2">
-                      <Landmark className="h-5 w-5 text-[#f3d27a]" />
-                      <h3 className="font-display text-lg font-bold text-[#f3f1eb]">
-                        Bank Account Details
-                      </h3>
+                  {/* Quick Bank Summary Card in Profile */}
+                  <div className="mt-6 flex flex-col justify-between gap-3 rounded-xl border border-[#d4af37]/30 bg-black/45 p-4 sm:flex-row sm:items-center">
+                    <div className="flex items-center gap-3">
+                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg border border-[#d4af37]/40 bg-[#d4af37]/10 text-[#f3d27a]">
+                        <Landmark className="h-5 w-5" />
+                      </div>
+                      <div>
+                        <p className="text-xs font-semibold text-[#f3f1eb]">
+                          Bank Account Details
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-[#a8a49c]">
+                          {privateProfile?.bankAccountNumber
+                            ? `${privateProfile.bankName || 'Bank'} · A/C ${privateProfile.bankAccountNumber} · IFSC ${privateProfile.bankIfscCode || ''}`
+                            : 'No bank account added yet.'}
+                        </p>
+                      </div>
                     </div>
-                    <p className="mt-1 text-xs text-[#a8a49c]">
-                      Keep your bank account holder name, CIF number, account number, IFSC code,
-                      bank name, and branch up to date.
-                    </p>
-
-                    <form
-                      onSubmit={handleSaveBankDetails}
-                      className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2"
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('bank')}
+                      className="min-h-[40px] shrink-0 rounded-lg border border-[#d4af37]/45 bg-[#d4af37]/10 px-4 py-2 text-xs font-semibold text-[#f3d27a] hover:bg-[#d4af37]/20"
                     >
-                      <div>
-                        <label className="block text-xs text-[#a8a49c]">
-                          Account Holder Name
-                        </label>
-                        <input
-                          type="text"
-                          required
-                          value={bankHolderName}
-                          onChange={(e) =>
-                            setBankEdits((b) => ({ ...b, bankHolderName: e.target.value }))
-                          }
-                          placeholder="As per bank passbook"
-                          className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-base text-[#f3f1eb] sm:text-sm"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-[#a8a49c]">CIF Number</label>
-                        <input
-                          type="text"
-                          required
-                          value={bankCifNumber}
-                          onChange={(e) =>
-                            setBankEdits((b) => ({ ...b, bankCifNumber: e.target.value }))
-                          }
-                          placeholder="e.g. 89234120941"
-                          className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-base text-[#f3f1eb] sm:text-sm"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-[#a8a49c]">Account Number</label>
-                        <input
-                          type="text"
-                          required
-                          value={bankAccountNumber}
-                          onChange={(e) =>
-                            setBankEdits((b) => ({ ...b, bankAccountNumber: e.target.value }))
-                          }
-                          placeholder="Bank account number"
-                          className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-base text-[#f3f1eb] sm:text-sm"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-[#a8a49c]">IFSC Code</label>
-                        <input
-                          type="text"
-                          required
-                          value={bankIfscCode}
-                          onChange={(e) =>
-                            setBankEdits((b) => ({
-                              ...b,
-                              bankIfscCode: e.target.value.toUpperCase(),
-                            }))
-                          }
-                          placeholder="e.g. SBIN0001234"
-                          className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-base uppercase text-[#f3f1eb] sm:text-sm"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-[#a8a49c]">Bank Name</label>
-                        <input
-                          type="text"
-                          required
-                          value={bankName}
-                          onChange={(e) =>
-                            setBankEdits((b) => ({ ...b, bankName: e.target.value }))
-                          }
-                          placeholder="e.g. State Bank of India"
-                          className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-base text-[#f3f1eb] sm:text-sm"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs text-[#a8a49c]">Branch Name</label>
-                        <input
-                          type="text"
-                          required
-                          value={bankBranch}
-                          onChange={(e) =>
-                            setBankEdits((b) => ({ ...b, bankBranch: e.target.value }))
-                          }
-                          placeholder="e.g. Main Branch"
-                          className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-base text-[#f3f1eb] sm:text-sm"
-                        />
-                      </div>
-                      <div className="sm:col-span-2">
-                        <button
-                          type="submit"
-                          disabled={savingBank}
-                          className="gold-cta-btn min-h-[44px] w-full rounded-xl px-6 py-2.5 text-sm font-semibold disabled:opacity-60 sm:w-auto"
-                        >
-                          {savingBank ? 'Saving Bank Details...' : 'Save Bank Details'}
-                        </button>
-                      </div>
-                    </form>
+                      {privateProfile?.bankAccountNumber ? 'Edit Bank Details' : 'Add Bank Details'}
+                    </button>
                   </div>
+                </section>
+              )}
+
+              {/* 8B. BANK DETAILS */}
+              {activeTab === 'bank' && (
+                <section className="gold-border-surface rounded-2xl p-4 sm:p-6">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-center gap-2.5">
+                      <Landmark className="h-5 w-5 text-[#f3d27a]" />
+                      <div>
+                        <h2 className="font-display text-xl font-bold text-[#f3f1eb]">
+                          Bank Account Details (Optional)
+                        </h2>
+                        <p className="mt-0.5 text-xs text-[#a8a49c]">
+                          Add or update your bank details, or click Skip for Now if you prefer not
+                          to add them right now.
+                        </p>
+                      </div>
+                    </div>
+                    {privateProfile?.bankAccountNumber && (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-950/40 px-2.5 py-1 text-[11px] font-semibold text-emerald-300">
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        <span>Bank Details Saved</span>
+                      </span>
+                    )}
+                  </div>
+
+                  <form
+                    onSubmit={handleSaveBankDetails}
+                    className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2"
+                  >
+                    <div>
+                      <label className="block text-xs text-[#a8a49c]">Account Holder Name</label>
+                      <input
+                        type="text"
+                        required
+                        value={bankHolderName}
+                        onChange={(e) =>
+                          setBankEdits((b) => ({ ...b, bankHolderName: e.target.value }))
+                        }
+                        placeholder="As per bank passbook"
+                        className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-base text-[#f3f1eb] sm:text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-[#a8a49c]">CIF Number</label>
+                      <input
+                        type="text"
+                        required
+                        value={bankCifNumber}
+                        onChange={(e) =>
+                          setBankEdits((b) => ({ ...b, bankCifNumber: e.target.value }))
+                        }
+                        placeholder="e.g. 89234120941"
+                        className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-base text-[#f3f1eb] sm:text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-[#a8a49c]">Account Number</label>
+                      <input
+                        type="text"
+                        required
+                        value={bankAccountNumber}
+                        onChange={(e) =>
+                          setBankEdits((b) => ({ ...b, bankAccountNumber: e.target.value }))
+                        }
+                        placeholder="Bank account number"
+                        className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-base text-[#f3f1eb] sm:text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-[#a8a49c]">IFSC Code</label>
+                      <input
+                        type="text"
+                        required
+                        value={bankIfscCode}
+                        onChange={(e) =>
+                          setBankEdits((b) => ({
+                            ...b,
+                            bankIfscCode: e.target.value.toUpperCase(),
+                          }))
+                        }
+                        placeholder="e.g. SBIN0001234"
+                        className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-base uppercase text-[#f3f1eb] sm:text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-[#a8a49c]">Bank Name</label>
+                      <input
+                        type="text"
+                        required
+                        value={bankName}
+                        onChange={(e) =>
+                          setBankEdits((b) => ({ ...b, bankName: e.target.value }))
+                        }
+                        placeholder="e.g. State Bank of India"
+                        className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-base text-[#f3f1eb] sm:text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-[#a8a49c]">Branch Name</label>
+                      <input
+                        type="text"
+                        required
+                        value={bankBranch}
+                        onChange={(e) =>
+                          setBankEdits((b) => ({ ...b, bankBranch: e.target.value }))
+                        }
+                        placeholder="e.g. Main Branch"
+                        className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-base text-[#f3f1eb] sm:text-sm"
+                      />
+                    </div>
+                    <div className="flex flex-col gap-2.5 sm:col-span-2 sm:flex-row sm:items-center">
+                      <button
+                        type="submit"
+                        disabled={savingBank}
+                        className="gold-cta-btn min-h-[44px] w-full rounded-xl px-6 py-2.5 text-sm font-semibold disabled:opacity-60 sm:w-auto"
+                      >
+                        {savingBank ? 'Saving Bank Details...' : 'Save Bank Details'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleSkipBank}
+                        disabled={savingBank}
+                        className="min-h-[44px] w-full rounded-xl border border-white/20 bg-white/5 px-6 py-2.5 text-sm font-semibold text-[#f3f1eb] transition-colors hover:bg-white/10 disabled:opacity-60 sm:w-auto"
+                      >
+                        Skip for Now
+                      </button>
+                    </div>
+                  </form>
                 </section>
               )}
 

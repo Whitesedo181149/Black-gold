@@ -47,6 +47,11 @@ export interface UserPrivateProfile {
   bankBranch?: string;
   emailVerified: boolean;
   twoFactorEnabled: boolean;
+  signupIp?: string;
+  lastLoginIp?: string;
+  bankUpdatedIp?: string;
+  lastLoginAt?: unknown;
+  bankUpdatedAt?: unknown;
   emailVerifiedAt?: unknown;
   otpVerifiedAt?: unknown;
   updatedAt?: unknown;
@@ -88,6 +93,8 @@ export interface TicketRecord {
   paymentMethod?: string;
   paymentRef?: string;
   paymentStatus?: 'PAID' | 'FREE';
+  razorpayOrderId?: string;
+  razorpayPaymentId?: string;
   entryDate?: unknown;
 }
 

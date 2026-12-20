@@ -64,6 +64,7 @@ service cloud.firestore {
           'uid', 'fullName', 'email', 'mobileNumber', 'dateOfBirth', 'state', 'city',
           'termsAccepted', 'bankHolderName', 'bankCifNumber', 'bankAccountNumber',
           'bankIfscCode', 'bankName', 'bankBranch',
+          'signupIp', 'lastLoginIp', 'bankUpdatedIp', 'lastLoginAt', 'bankUpdatedAt',
           'emailVerified', 'twoFactorEnabled', 'emailVerifiedAt', 'otpVerifiedAt', 'updatedAt'
         ])
         && isValidId(data.uid)
@@ -80,6 +81,11 @@ service cloud.firestore {
         && (!('bankIfscCode' in data) || (data.bankIfscCode is string && data.bankIfscCode.size() <= 20))
         && (!('bankName' in data) || (data.bankName is string && data.bankName.size() <= 120))
         && (!('bankBranch' in data) || (data.bankBranch is string && data.bankBranch.size() <= 120))
+        && (!('signupIp' in data) || (data.signupIp is string && data.signupIp.size() <= 64))
+        && (!('lastLoginIp' in data) || (data.lastLoginIp is string && data.lastLoginIp.size() <= 64))
+        && (!('bankUpdatedIp' in data) || (data.bankUpdatedIp is string && data.bankUpdatedIp.size() <= 64))
+        && (!('lastLoginAt' in data) || data.lastLoginAt is timestamp)
+        && (!('bankUpdatedAt' in data) || data.bankUpdatedAt is timestamp)
         && data.emailVerified is bool
         && data.twoFactorEnabled is bool
         && (!('emailVerifiedAt' in data) || data.emailVerifiedAt is timestamp)
@@ -135,7 +141,7 @@ service cloud.firestore {
 
     function isValidTicket(data) {
       return data.keys().hasAll(['ticketId', 'userId', 'drawId', 'drawName', 'displayName', 'ticketStatus', 'resultStatus', 'qrPayload', 'entryDate'])
-        && data.keys().hasOnly(['ticketId', 'userId', 'drawId', 'drawName', 'displayName', 'ticketStatus', 'resultStatus', 'qrPayload', 'ticketPrice', 'currency', 'paymentMethod', 'paymentRef', 'paymentStatus', 'entryDate'])
+        && data.keys().hasOnly(['ticketId', 'userId', 'drawId', 'drawName', 'displayName', 'ticketStatus', 'resultStatus', 'qrPayload', 'ticketPrice', 'currency', 'paymentMethod', 'paymentRef', 'paymentStatus', 'razorpayOrderId', 'razorpayPaymentId', 'entryDate'])
         && isValidId(data.ticketId)
         && isValidId(data.userId)
         && isValidId(data.drawId)
@@ -149,6 +155,8 @@ service cloud.firestore {
         && (!('paymentMethod' in data) || (data.paymentMethod is string && data.paymentMethod.size() <= 40))
         && (!('paymentRef' in data) || (data.paymentRef is string && data.paymentRef.size() <= 80))
         && (!('paymentStatus' in data) || data.paymentStatus in ['PAID', 'FREE'])
+        && (!('razorpayOrderId' in data) || (data.razorpayOrderId is string && data.razorpayOrderId.size() <= 80))
+        && (!('razorpayPaymentId' in data) || (data.razorpayPaymentId is string && data.razorpayPaymentId.size() <= 80))
         && data.entryDate is timestamp;
     }
 
@@ -245,10 +253,13 @@ service cloud.firestore {
 
     function isValidAdminSecurity(data) {
       return data.keys().hasAll(['hash', 'salt', 'updatedBy', 'updatedAt'])
-        && data.keys().hasOnly(['hash', 'salt', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['hash', 'salt', 'updatedBy', 'updatedAt', 'failedAttempts', 'lockedUntilMs', 'lastFailedIp'])
         && data.hash is string && data.hash.size() >= 32 && data.hash.size() <= 256
         && data.salt is string && data.salt.size() >= 16 && data.salt.size() <= 128
         && data.updatedBy is string && data.updatedBy.size() <= 200
+        && (!('failedAttempts' in data) || (data.failedAttempts is int && data.failedAttempts >= 0 && data.failedAttempts <= 100))
+        && (!('lockedUntilMs' in data) || (data.lockedUntilMs is int && data.lockedUntilMs >= 0))
+        && (!('lastFailedIp' in data) || (data.lastFailedIp is string && data.lastFailedIp.size() <= 64))
         && data.updatedAt is timestamp;
     }
 
@@ -307,12 +318,16 @@ service cloud.firestore {
             (isVerifiedUser() && incoming().emailVerified == true) ||
             (!isVerifiedUser() && incoming().emailVerified == false)
           )
+          && (!('lastLoginAt' in incoming()) || incoming().lastLoginAt == request.time)
+          && (!('bankUpdatedAt' in incoming()) || incoming().bankUpdatedAt == request.time)
           && incoming().updatedAt == request.time;
         allow update: if isValidId(userId)
           && isValidId(docId)
           && isValidUserPrivate(incoming())
           && incoming().uid == existing().uid
           && incoming().updatedAt == request.time
+          && (!('lastLoginAt' in incoming().diff(existing()).affectedKeys()) || incoming().lastLoginAt == request.time)
+          && (!('bankUpdatedAt' in incoming().diff(existing()).affectedKeys()) || incoming().bankUpdatedAt == request.time)
           && (
             isAdmin() ||
             (
@@ -320,10 +335,12 @@ service cloud.firestore {
               && isOwner(userId)
               && incoming().emailVerified == true
               && incoming().email == existing().email
+              && (!('signupIp' in existing()) || incoming().signupIp == existing().signupIp)
               && incoming().diff(existing()).affectedKeys().hasOnly([
                 'fullName', 'mobileNumber', 'dateOfBirth', 'state', 'city',
                 'termsAccepted', 'bankHolderName', 'bankCifNumber', 'bankAccountNumber',
                 'bankIfscCode', 'bankName', 'bankBranch',
+                'signupIp', 'lastLoginIp', 'bankUpdatedIp', 'lastLoginAt', 'bankUpdatedAt',
                 'emailVerified', 'twoFactorEnabled', 'emailVerifiedAt', 'otpVerifiedAt', 'updatedAt'
               ])
             )

@@ -18,12 +18,32 @@ export function TicketPassModal({
       ? formatTicketPrice(ticket.ticketPrice, ticket.currency)
       : 'Free Entry';
 
+  const escapeHtml = (value: string) =>
+    value
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+
   const handleDownloadTicket = () => {
+    const safeTicketId = escapeHtml(ticket.ticketId);
+    const safeDrawName = escapeHtml(ticket.drawName);
+    const safeDrawId = escapeHtml(ticket.drawId);
+    const safeHolder = escapeHtml(ticket.displayName);
+    const safeMethod = escapeHtml(ticket.paymentMethod || 'VERIFIED');
+    const safeStatus = escapeHtml(`${ticket.ticketStatus} · ${ticket.resultStatus}`);
+    const safeRef = escapeHtml(ticket.paymentRef || ticket.ticketId);
+    const safePrice = escapeHtml(priceDisplay);
+    const safeOrderRow = ticket.razorpayOrderId
+      ? `<div><div class="label">Razorpay Order</div><div>${escapeHtml(ticket.razorpayOrderId)}</div></div>`
+      : '';
+
     const html = `<!doctype html>
 <html>
 <head>
   <meta charset="utf-8" />
-  <title>${ticket.ticketId} - BLACK GOLD Official Ticket</title>
+  <title>${safeTicketId} - BLACK GOLD Official Ticket</title>
   <style>
     body { margin: 0; font-family: Arial, sans-serif; background: #09090b; color: #f3f1eb; display: flex; justify-content: center; padding: 40px; }
     .card { width: 560px; border: 2px solid #d4af37; border-radius: 18px; overflow: hidden; background: linear-gradient(155deg, #1b160b, #0e0e12); }
@@ -45,14 +65,15 @@ export function TicketPassModal({
     </div>
     <div class="body">
       <div class="label">SERIAL TICKET NUMBER</div>
-      <div class="code">${ticket.ticketId}</div>
+      <div class="code">${safeTicketId}</div>
       <div class="grid">
-        <div><div class="label">Draw Name</div><div>${ticket.drawName}</div></div>
-        <div><div class="label">Draw ID</div><div>${ticket.drawId}</div></div>
-        <div><div class="label">Holder</div><div>${ticket.displayName}</div></div>
-        <div><div class="label">Paid Amount</div><div>${priceDisplay} (${ticket.paymentMethod || 'VERIFIED'})</div></div>
-        <div><div class="label">Status / Result</div><div>${ticket.ticketStatus} · ${ticket.resultStatus}</div></div>
-        <div><div class="label">Reference</div><div>${ticket.paymentRef || ticket.ticketId}</div></div>
+        <div><div class="label">Draw Name</div><div>${safeDrawName}</div></div>
+        <div><div class="label">Draw ID</div><div>${safeDrawId}</div></div>
+        <div><div class="label">Holder</div><div>${safeHolder}</div></div>
+        <div><div class="label">Paid Amount</div><div>${safePrice} (${safeMethod})</div></div>
+        <div><div class="label">Status / Result</div><div>${safeStatus}</div></div>
+        <div><div class="label">Payment Ref</div><div>${safeRef}</div></div>
+        ${safeOrderRow}
       </div>
     </div>
     <div class="stub">
@@ -155,7 +176,12 @@ export function TicketPassModal({
                 </p>
                 {ticket.paymentRef && (
                   <p className="font-mono-tabular mt-0.5 truncate text-[10px] text-[#8d8980]">
-                    Ref: {ticket.paymentRef}
+                    Payment ID: {ticket.paymentRef}
+                  </p>
+                )}
+                {ticket.razorpayOrderId && (
+                  <p className="font-mono-tabular mt-0.5 truncate text-[10px] text-[#8d8980]">
+                    Order ID: {ticket.razorpayOrderId}
                   </p>
                 )}
               </div>

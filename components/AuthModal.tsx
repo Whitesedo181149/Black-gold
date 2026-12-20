@@ -41,6 +41,37 @@ type ModalScreen =
   | 'profile'
   | 'bank';
 
+const BANK_SKIP_EVENT = 'bg-bank-skip-change';
+
+function hasSkippedBankSetup(uid?: string | null): boolean {
+  if (!uid || typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(`bg_bank_skipped_${uid}`) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function markBankSetupSkipped(uid?: string | null): void {
+  if (!uid || typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(`bg_bank_skipped_${uid}`, '1');
+    window.dispatchEvent(new Event(BANK_SKIP_EVENT));
+  } catch {
+    // ignore storage failures
+  }
+}
+
+function clearBankSetupSkipped(uid?: string | null): void {
+  if (!uid || typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(`bg_bank_skipped_${uid}`);
+    window.dispatchEvent(new Event(BANK_SKIP_EVENT));
+  } catch {
+    // ignore storage failures
+  }
+}
+
 export function AuthModal() {
   const {
     user,
@@ -69,6 +100,13 @@ export function AuthModal() {
   // Sign-In / Registration / Reset fields
   const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
+  const [loginLockout, setLoginLockout] = useState<{
+    locked: boolean;
+    attempts: number;
+    remainingAttempts: number;
+    lockedUntilMs: number;
+  } | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [regFullName, setRegFullName] = useState('');
   const [regEmail, setRegEmail] = useState('');
   const [regPassword, setRegPassword] = useState('');
@@ -112,7 +150,7 @@ export function AuthModal() {
       ? 'verify'
       : !publicUser?.isAdultConfirmed
         ? 'profile'
-        : !privateProfile?.bankAccountNumber
+        : !privateProfile?.bankAccountNumber && !hasSkippedBankSetup(user.uid)
           ? 'bank'
           : 'profile';
 
@@ -145,6 +183,65 @@ export function AuthModal() {
     return () => clearInterval(id);
   }, [cooldownLeft]);
 
+  const activeLockRemainingMs =
+    loginLockout?.locked && loginLockout.lockedUntilMs > nowMs
+      ? loginLockout.lockedUntilMs - nowMs
+      : 0;
+  const isLoginLockedNow = activeLockRemainingMs > 0;
+
+  useEffect(() => {
+    if (!loginLockout?.locked) return;
+    const id = setInterval(() => {
+      const current = Date.now();
+      setNowMs(current);
+      if (current >= loginLockout.lockedUntilMs) {
+        setLoginLockout(null);
+      }
+    }, 1000);
+    return () => clearInterval(id);
+  }, [loginLockout]);
+
+  useEffect(() => {
+    if (!authModalOpen || user) return;
+    const normalized = loginEmail.trim().toLowerCase();
+    const timer = setTimeout(() => {
+      const url = normalized
+        ? `/api/auth/login-attempt?scope=user&email=${encodeURIComponent(normalized)}`
+        : '/api/auth/login-attempt?scope=user';
+      fetch(url, { cache: 'no-store' })
+        .then((r) => r.json())
+        .then((d: { locked?: boolean; attempts?: number; remainingAttempts?: number; lockedUntilMs?: number }) => {
+          if (d.locked && typeof d.lockedUntilMs === 'number' && d.lockedUntilMs > Date.now()) {
+            setNowMs(Date.now());
+            setLoginLockout({
+              locked: true,
+              attempts: d.attempts ?? 5,
+              remainingAttempts: 0,
+              lockedUntilMs: d.lockedUntilMs,
+            });
+          } else if (typeof d.attempts === 'number' && d.attempts > 0) {
+            setLoginLockout({
+              locked: false,
+              attempts: d.attempts,
+              remainingAttempts: d.remainingAttempts ?? Math.max(0, 5 - d.attempts),
+              lockedUntilMs: 0,
+            });
+          } else {
+            setLoginLockout(null);
+          }
+        })
+        .catch(() => {});
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [authModalOpen, user, loginEmail]);
+
+  const formatCountdown = (ms: number) => {
+    const totalSec = Math.max(1, Math.ceil(ms / 1000));
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return mins > 0 ? `${mins}m ${String(secs).padStart(2, '0')}s` : `${secs}s`;
+  };
+
   if (!authModalOpen) return null;
 
   const handleClose = () => {
@@ -176,7 +273,7 @@ export function AuthModal() {
         );
         if (!docs.publicUser.isAdultConfirmed || !docs.privateProfile.termsAccepted) {
           setScreenOverride('profile');
-        } else if (!docs.privateProfile.bankAccountNumber) {
+        } else if (!docs.privateProfile.bankAccountNumber && !hasSkippedBankSetup(signedIn.uid)) {
           setScreenOverride('bank');
         } else {
           handleClose();
@@ -193,11 +290,47 @@ export function AuthModal() {
 
   const onEmailLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const emailNormalized = loginEmail.trim().toLowerCase();
     setBusy(true);
     setError('');
     setInfo('');
     try {
+      const checkRes = await fetch('/api/auth/login-attempt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'check', email: emailNormalized, scope: 'user' }),
+      });
+      const checkData = (await checkRes.json()) as {
+        locked?: boolean;
+        attempts?: number;
+        remainingAttempts?: number;
+        lockedUntilMs?: number;
+        error?: string;
+      };
+      if (checkRes.status === 429 || checkData.locked) {
+        const until = checkData.lockedUntilMs || Date.now() + 60 * 60 * 1000;
+        setNowMs(Date.now());
+        setLoginLockout({
+          locked: true,
+          attempts: 5,
+          remainingAttempts: 0,
+          lockedUntilMs: until,
+        });
+        setError(
+          checkData.error ||
+            'Maximum 5 wrong password attempts reached. Please try again after 1 hour.',
+        );
+        return;
+      }
+
       const signedIn = await handleEmailSignIn(loginEmail, loginPassword);
+      await fetch('/api/auth/login-attempt', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'success', email: emailNormalized, scope: 'user' }),
+      }).catch(() => {});
+      setLoginLockout(null);
+
       if (!signedIn.emailVerified) {
         setInfo(
           `Your email (${signedIn.email}) is not verified yet. Please click the verification link in your inbox or resend the email below.`,
@@ -213,13 +346,69 @@ export function AuthModal() {
         );
         if (!docs.publicUser.isAdultConfirmed || !docs.privateProfile.termsAccepted) {
           setScreenOverride('profile');
-        } else if (!docs.privateProfile.bankAccountNumber) {
+        } else if (!docs.privateProfile.bankAccountNumber && !hasSkippedBankSetup(signedIn.uid)) {
           setScreenOverride('bank');
         } else {
           handleClose();
         }
       }
     } catch (err) {
+      const code =
+        err && typeof err === 'object' && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+      const isCredentialFailure =
+        code === 'auth/invalid-credential' ||
+        code === 'auth/wrong-password' ||
+        code === 'auth/user-not-found' ||
+        code === 'auth/too-many-requests';
+
+      if (isCredentialFailure) {
+        try {
+          const failRes = await fetch('/api/auth/login-attempt', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'failure', email: emailNormalized, scope: 'user' }),
+          });
+          const failData = (await failRes.json()) as {
+            locked?: boolean;
+            attempts?: number;
+            remainingAttempts?: number;
+            lockedUntilMs?: number;
+            error?: string;
+          };
+          if (failRes.status === 429 || failData.locked) {
+            const until = failData.lockedUntilMs || Date.now() + 60 * 60 * 1000;
+            setNowMs(Date.now());
+            setLoginLockout({
+              locked: true,
+              attempts: 5,
+              remainingAttempts: 0,
+              lockedUntilMs: until,
+            });
+            setError(
+              failData.error ||
+                'Wrong password entered 5 times. Login locked for 1 hour — please try again after 1 hour.',
+            );
+            return;
+          }
+          const attempts = failData.attempts ?? 1;
+          const remaining = failData.remainingAttempts ?? Math.max(0, 5 - attempts);
+          setLoginLockout({
+            locked: false,
+            attempts,
+            remainingAttempts: remaining,
+            lockedUntilMs: 0,
+          });
+          setError(
+            failData.error ||
+              `Invalid email or password. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining before 1-hour lock (${attempts}/5).`,
+          );
+          return;
+        } catch {
+          // Fall back to standard Firebase formatting if rate-limit request fails
+        }
+      }
       setError(formatFirebaseAuthError(err));
     } finally {
       setBusy(false);
@@ -378,7 +567,7 @@ export function AuthModal() {
         ...(profileEdits.photoUrl !== undefined ? { photoUrl: profileEdits.photoUrl } : {}),
       });
       await refreshUserData();
-      setInfo('18+ profile saved! Next, enter your Bank Account Details to finish setup.');
+      setInfo('18+ profile saved! Add your Bank Account Details below or click Skip for Now.');
       setScreenOverride('bank');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save profile.');
@@ -402,6 +591,7 @@ export function AuthModal() {
         bankName,
         bankBranch,
       });
+      clearBankSetupSkipped(user.uid);
       await refreshUserData();
       handleClose();
     } catch (err) {
@@ -409,6 +599,13 @@ export function AuthModal() {
     } finally {
       setBusy(false);
     }
+  };
+
+  const onSkipBankDetails = () => {
+    if (user) {
+      markBankSetupSkipped(user.uid);
+    }
+    handleClose();
   };
 
   const activeStepIndex =
@@ -574,13 +771,33 @@ export function AuthModal() {
                   </div>
                 </div>
 
+                {loginLockout && (
+                  <div
+                    className={`rounded-lg border px-3 py-2 text-xs ${
+                      isLoginLockedNow
+                        ? 'border-red-500/40 bg-red-950/40 text-red-200'
+                        : 'border-amber-500/35 bg-amber-950/30 text-amber-200'
+                    }`}
+                  >
+                    {isLoginLockedNow
+                      ? `Login locked after 5 wrong password attempts. Please try again after 1 hour (${formatCountdown(activeLockRemainingMs)} remaining).`
+                      : `Password attempts used: ${loginLockout.attempts}/5 (${loginLockout.remainingAttempts} remaining before 1-hour lock).`}
+                  </div>
+                )}
+
                 <button
                   type="submit"
-                  disabled={busy}
+                  disabled={busy || isLoginLockedNow}
                   className="gold-cta-btn flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-60"
                 >
                   <KeyRound className="h-4 w-4" />
-                  <span>{busy ? 'Signing In...' : 'Sign In with Email'}</span>
+                  <span>
+                    {isLoginLockedNow
+                      ? `Locked · Try again in ${formatCountdown(activeLockRemainingMs)}`
+                      : busy
+                        ? 'Signing In...'
+                        : 'Sign In with Email'}
+                  </span>
                 </button>
               </form>
 
@@ -731,7 +948,7 @@ export function AuthModal() {
                     >
                       Privacy Policy
                     </Link>{' '}
-                    (mandatory before account setup).
+                    (including strict no-refund / non-returnable payment policy).
                   </span>
                 </label>
 
@@ -1060,7 +1277,7 @@ export function AuthModal() {
                 disabled={busy || !profileTermsAccepted}
                 className="gold-cta-btn mt-2 min-h-[44px] w-full rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-50"
               >
-                {busy ? 'Saving Profile...' : 'Save Profile & Continue to Bank Details'}
+                {busy ? 'Saving Profile...' : 'Save Profile & Continue'}
               </button>
             </form>
           )}
@@ -1069,13 +1286,22 @@ export function AuthModal() {
           {screen === 'bank' && (
             <form onSubmit={onSaveBankDetails} className="mt-5 space-y-3.5">
               <div className="rounded-xl border border-[#d4af37]/35 bg-[#d4af37]/10 p-3.5">
-                <div className="flex items-center gap-2 text-xs font-semibold text-[#f3d27a]">
-                  <Landmark className="h-4 w-4" />
-                  <span>Step 4 · Complete Bank Account Details</span>
+                <div className="flex items-center justify-between gap-2 text-xs font-semibold text-[#f3d27a]">
+                  <div className="flex items-center gap-2">
+                    <Landmark className="h-4 w-4" />
+                    <span>Step 4 · Bank Account Details (Optional)</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onSkipBankDetails}
+                    className="rounded-md border border-[#d4af37]/40 bg-black/40 px-2.5 py-1 text-[11px] font-semibold text-[#f3d27a] transition-colors hover:bg-[#d4af37]/20"
+                  >
+                    Skip
+                  </button>
                 </div>
                 <p className="mt-1 text-[11px] text-[#d4d0c8]">
-                  Enter your bank account details accurately to finish setting up your BLACK GOLD
-                  account.
+                  Add your bank account details now, or skip for now and add them anytime from your
+                  Dashboard.
                 </p>
               </div>
 
@@ -1183,11 +1409,19 @@ export function AuthModal() {
                   <span>Back</span>
                 </button>
                 <button
+                  type="button"
+                  onClick={onSkipBankDetails}
+                  disabled={busy}
+                  className="flex min-h-[44px] items-center justify-center rounded-xl border border-white/20 bg-white/5 px-4 py-3 text-xs font-semibold text-[#f3f1eb] transition-colors hover:bg-white/10 disabled:opacity-60"
+                >
+                  Skip for Now
+                </button>
+                <button
                   type="submit"
                   disabled={busy}
                   className="gold-cta-btn min-h-[44px] flex-1 rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-60"
                 >
-                  {busy ? 'Saving Bank Details...' : 'Save Bank Details & Finish Setup'}
+                  {busy ? 'Saving Bank Details...' : 'Save & Finish'}
                 </button>
               </div>
             </form>

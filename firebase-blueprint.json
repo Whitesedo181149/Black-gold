@@ -38,6 +38,11 @@
         "bankBranch": { "type": "string", "maxLength": 120 },
         "emailVerified": { "type": "boolean" },
         "twoFactorEnabled": { "type": "boolean" },
+        "signupIp": { "type": "string", "maxLength": 64 },
+        "lastLoginIp": { "type": "string", "maxLength": 64 },
+        "bankUpdatedIp": { "type": "string", "maxLength": 64 },
+        "lastLoginAt": { "type": "string", "format": "date-time" },
+        "bankUpdatedAt": { "type": "string", "format": "date-time" },
         "emailVerifiedAt": { "type": "string", "format": "date-time" },
         "otpVerifiedAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -115,6 +120,8 @@
         "paymentMethod": { "type": "string", "maxLength": 40 },
         "paymentRef": { "type": "string", "maxLength": 80 },
         "paymentStatus": { "type": "string", "enum": ["PAID", "FREE"] },
+        "razorpayOrderId": { "type": "string", "maxLength": 80 },
+        "razorpayPaymentId": { "type": "string", "maxLength": 80 },
         "entryDate": { "type": "string", "format": "date-time" }
       },
       "required": ["ticketId", "userId", "drawId", "drawName", "displayName", "ticketStatus", "resultStatus", "qrPayload", "entryDate"]
@@ -219,12 +226,15 @@
     },
     "AdminSecurity": {
       "title": "AdminSecurity",
-      "description": "Cloud-persisted salted scrypt passcode hash for Super Admin panel lock.",
+      "description": "Cloud-persisted salted scrypt passcode hash and lockout tracking for Super Admin panel lock.",
       "type": "object",
       "properties": {
         "hash": { "type": "string", "minLength": 32, "maxLength": 256 },
         "salt": { "type": "string", "minLength": 16, "maxLength": 128 },
         "updatedBy": { "type": "string", "maxLength": 200 },
+        "failedAttempts": { "type": "number" },
+        "lockedUntilMs": { "type": "number" },
+        "lastFailedIp": { "type": "string", "maxLength": 64 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["hash", "salt", "updatedBy", "updatedAt"]

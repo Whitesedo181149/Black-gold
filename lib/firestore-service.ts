@@ -49,6 +49,21 @@ export function calculateAgeFromDob(dob: string): number {
   return age;
 }
 
+export async function fetchClientIpAddress(): Promise<string> {
+  if (typeof window === 'undefined') return '';
+  try {
+    const res = await fetch('/api/auth/login-attempt', { cache: 'no-store' });
+    if (!res.ok) return '';
+    const data = (await res.json()) as { ip?: unknown };
+    if (typeof data.ip === 'string' && data.ip && data.ip !== 'unknown') {
+      return data.ip.slice(0, 64);
+    }
+  } catch {
+    // Ignore network lookup failure
+  }
+  return '';
+}
+
 export async function ensureUserDocuments(
   uid: string,
   email: string,
@@ -103,6 +118,8 @@ export async function ensureUserDocuments(
       }
     }
 
+    const clientIp = await fetchClientIpAddress();
+
     if (!privateSnap.exists()) {
       privateProfile = {
         uid,
@@ -110,21 +127,75 @@ export async function ensureUserDocuments(
         email,
         emailVerified,
         twoFactorEnabled: false,
+        ...(clientIp ? { signupIp: clientIp, lastLoginIp: clientIp } : {}),
       };
       await setDoc(privateRef, {
         ...privateProfile,
+        ...(clientIp ? { lastLoginAt: serverTimestamp() } : {}),
         ...(emailVerified ? { emailVerifiedAt: serverTimestamp() } : {}),
         updatedAt: serverTimestamp(),
       });
+      if (clientIp && typeof window !== 'undefined') {
+        try {
+          window.sessionStorage.setItem(`bg_ip_synced_${uid}`, clientIp);
+        } catch {
+          // Ignore storage error
+        }
+      }
     } else {
       privateProfile = privateSnap.data() as UserPrivateProfile;
-      if (emailVerified && !privateProfile.emailVerified) {
-        await updateDoc(privateRef, {
-          emailVerified: true,
-          emailVerifiedAt: serverTimestamp(),
+      const syncKey = `bg_ip_synced_${uid}`;
+      let alreadySyncedIp = '';
+      if (typeof window !== 'undefined') {
+        try {
+          alreadySyncedIp = window.sessionStorage.getItem(syncKey) || '';
+        } catch {
+          alreadySyncedIp = '';
+        }
+      }
+
+      const needsEmailVerifyUpdate = Boolean(emailVerified && !privateProfile.emailVerified);
+      const needsIpUpdate = Boolean(
+        emailVerified &&
+          clientIp &&
+          (alreadySyncedIp !== clientIp ||
+            privateProfile.lastLoginIp !== clientIp ||
+            !privateProfile.signupIp),
+      );
+
+      if (needsEmailVerifyUpdate || needsIpUpdate) {
+        const patch: Record<string, unknown> = {
           updatedAt: serverTimestamp(),
-        });
-        privateProfile = { ...privateProfile, emailVerified: true };
+        };
+        if (needsEmailVerifyUpdate) {
+          patch.emailVerified = true;
+          patch.emailVerifiedAt = serverTimestamp();
+        }
+        if (clientIp && emailVerified) {
+          patch.lastLoginIp = clientIp;
+          patch.lastLoginAt = serverTimestamp();
+          if (!privateProfile.signupIp) {
+            patch.signupIp = clientIp;
+          }
+        }
+        await updateDoc(privateRef, patch);
+        privateProfile = {
+          ...privateProfile,
+          ...(needsEmailVerifyUpdate ? { emailVerified: true } : {}),
+          ...(clientIp && emailVerified
+            ? {
+                lastLoginIp: clientIp,
+                signupIp: privateProfile.signupIp || clientIp,
+              }
+            : {}),
+        };
+        if (clientIp && typeof window !== 'undefined') {
+          try {
+            window.sessionStorage.setItem(syncKey, clientIp);
+          } catch {
+            // Ignore storage error
+          }
+        }
       }
     }
 
@@ -353,6 +424,7 @@ export async function updateUserBankDetails(
   }
 
   try {
+    const clientIp = await fetchClientIpAddress();
     await updateDoc(doc(db, 'users', uid, 'private', 'profile'), {
       bankHolderName,
       bankCifNumber,
@@ -360,6 +432,8 @@ export async function updateUserBankDetails(
       bankIfscCode,
       bankName,
       bankBranch,
+      ...(clientIp ? { bankUpdatedIp: clientIp } : {}),
+      bankUpdatedAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
@@ -412,6 +486,8 @@ export interface TicketPaymentInput {
   ref: string;
   amount: number;
   currency: string;
+  razorpayOrderId?: string;
+  razorpayPaymentId?: string;
 }
 
 export async function enterDemonstrationDraw(
@@ -493,20 +569,25 @@ export async function enterDemonstrationDraw(
         createdAt: serverTimestamp(),
       });
 
+      const razorpayOrderId = payment?.razorpayOrderId?.trim().slice(0, 80);
+      const razorpayPaymentId = payment?.razorpayPaymentId?.trim().slice(0, 80);
+
       const qrPayload = JSON.stringify({
         platform: 'BLACK_GOLD',
         ticketId,
         drawId,
         amount: expectedPrice,
         currency: expectedCurrency,
+        ...(razorpayPaymentId ? { rzp: razorpayPaymentId } : {}),
         issuedAt: new Date().toISOString(),
-      });
+      }).slice(0, 400);
 
       const paymentRef =
         payment?.ref?.trim().slice(0, 80) ||
+        razorpayPaymentId ||
         (expectedPrice > 0 ? `PAY-${ticketId}` : `FREE-${ticketId}`);
       const paymentMethod =
-        payment?.method?.trim().slice(0, 40) || (expectedPrice > 0 ? 'UPI' : 'FREE');
+        payment?.method?.trim().slice(0, 40) || (expectedPrice > 0 ? 'RAZORPAY' : 'FREE');
 
       const ticketRecord: TicketRecord = {
         ticketId,
@@ -522,6 +603,8 @@ export async function enterDemonstrationDraw(
         paymentMethod,
         paymentRef,
         paymentStatus: expectedPrice > 0 ? 'PAID' : 'FREE',
+        ...(razorpayOrderId ? { razorpayOrderId } : {}),
+        ...(razorpayPaymentId ? { razorpayPaymentId } : {}),
       };
 
       tx.set(ticketRef, {

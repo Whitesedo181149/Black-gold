@@ -9,6 +9,17 @@ export default function TermsPage() {
         eligibility, and draw participation.
       </p>
 
+      <div className="rounded-xl border border-amber-500/40 bg-amber-950/30 p-4 text-sm text-amber-100">
+        <p className="font-semibold text-[#f3d27a]">
+          Important Payment Notice — Strictly Non-Refundable
+        </p>
+        <p className="mt-1 text-xs leading-relaxed text-amber-100/90 sm:text-sm">
+          Once any payment is made on BLACK GOLD, the payment is final and will{' '}
+          <strong className="text-white">NOT be returned, reversed, or refunded</strong> under any
+          circumstances. Please read all terms carefully before completing payment.
+        </p>
+      </div>
+
       <h2 className="font-display pt-3 text-lg font-semibold text-[#f3f1eb]">
         1. Lottery-Style Platform Format
       </h2>
@@ -53,12 +64,43 @@ export default function TermsPage() {
       </ul>
 
       <h2 className="font-display pt-3 text-lg font-semibold text-[#f3f1eb]">
-        4. Account &amp; Draw Rules
+        4. Strict No-Refund Policy — Payments Are Non-Refundable
+      </h2>
+      <ul className="list-disc space-y-2 pl-5">
+        <li>
+          <strong className="text-[#f3d27a]">
+            No Payment Return After Payment:
+          </strong>{' '}
+          Once a ticket payment or transaction is completed on BLACK GOLD, the{' '}
+          <strong className="text-[#f3f1eb]">
+            payment will NOT be returned, cancelled, or refunded
+          </strong>{' '}
+          under any condition.
+        </li>
+        <li>
+          All ticket purchases and draw entries are{' '}
+          <strong className="text-[#f3f1eb]">100% final and non-refundable</strong>, regardless of
+          draw outcomes, missed results, or change of mind.
+        </li>
+        <li>
+          By making a payment, you explicitly acknowledge and accept that you have decided on your
+          own responsibility and will not claim any refund, chargeback, or payment return after
+          payment is completed.
+        </li>
+      </ul>
+
+      <h2 className="font-display pt-3 text-lg font-semibold text-[#f3f1eb]">
+        5. Account, Bank Verification &amp; Draw Rules
       </h2>
       <ul className="list-disc space-y-2 pl-5">
         <li>
           Participants must complete email verification and 18+ date-of-birth verification
-          before entering draws.
+          before entering draws. Users adding bank details must ensure accurate account ownership
+          information for administrative review.
+        </li>
+        <li>
+          For account protection, entering an incorrect password or security passcode 5 times
+          automatically locks access for 1 hour (60 minutes).
         </li>
         <li>
           Draws automatically lock upon reaching their configured ticket capacity and begin a
