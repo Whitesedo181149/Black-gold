@@ -502,8 +502,18 @@ export async function enterDemonstrationDraw(
   drawId: string,
   displayName: string,
   payment?: TicketPaymentInput,
-): Promise<{ ticket: TicketRecord; drawClosedAutomatically: boolean }> {
+  quantity = 1,
+): Promise<{
+  ticket: TicketRecord;
+  tickets: TicketRecord[];
+  drawClosedAutomatically: boolean;
+}> {
   const safeDisplayName = (displayName || 'Participant').trim().slice(0, 80);
+  const safeQty = Number.isFinite(quantity) ? Math.floor(quantity) : 1;
+  if (safeQty < 1 || safeQty > 10) {
+    throw new Error('You can purchase between 1 and 10 tickets per transaction.');
+  }
+
   const drawRef = doc(db, 'demonstrationDraws', drawId);
   const entryId = `${drawId}_${uid}`;
   const entryRef = doc(db, 'demonstrationEntries', entryId);
@@ -520,40 +530,54 @@ export async function enterDemonstrationDraw(
       if (!drawSnap.exists()) {
         throw new Error('Draw not found. Ask an Admin to initialize live draws.');
       }
-      if (existingEntrySnap.exists()) {
-        throw new Error('You already have a ticket for this draw.');
+
+      const prevUserCount = existingEntrySnap.exists()
+        ? Math.max(1, Number(existingEntrySnap.data().ticketCount || 1))
+        : 0;
+
+      if (prevUserCount >= 10) {
+        throw new Error('Maximum 10 tickets per user allowed for a single draw.');
+      }
+      if (prevUserCount + safeQty > 10) {
+        throw new Error(
+          `Maximum 10 tickets per user allowed for a single draw. You can buy up to ${10 - prevUserCount} more ticket(s).`,
+        );
       }
 
       const draw = drawSnap.data() as DemonstrationDraw;
       if (draw.status !== 'ACTIVE') {
         throw new Error(`This draw is currently ${draw.status} and not accepting entries.`);
       }
-      if (draw.currentEntries >= draw.maxEntries) {
-        throw new Error('This draw has reached its maximum ticket capacity.');
+      if (draw.currentEntries + safeQty > draw.maxEntries) {
+        const slotsLeft = Math.max(0, draw.maxEntries - draw.currentEntries);
+        throw new Error(
+          slotsLeft === 0
+            ? 'This draw has reached its maximum ticket capacity.'
+            : `Only ${slotsLeft} ticket slot(s) remaining in this draw.`,
+        );
       }
 
       const expectedPrice = typeof draw.ticketPrice === 'number' ? draw.ticketPrice : 0;
       const expectedCurrency = draw.currency || 'INR';
       const paidAmount = typeof payment?.amount === 'number' ? payment.amount : 0;
-      if (expectedPrice > 0 && paidAmount < expectedPrice) {
+      if (expectedPrice > 0 && paidAmount < expectedPrice * safeQty) {
         throw new Error(
-          `Full ticket payment of ${expectedCurrency} ${expectedPrice} is required to generate this ticket.`,
+          `Full ticket payment of ${expectedCurrency} ${expectedPrice * safeQty} is required for ${safeQty} ticket(s).`,
         );
       }
 
       const prevCount = counterSnap.exists() ? Number(counterSnap.data().count || 0) : 0;
-      const nextCount = prevCount + 1;
-      const ticketId = `BG-DEMO-${String(nextCount).padStart(6, '0')}`;
-      const ticketRef = doc(db, 'tickets', ticketId);
-
-      const newEntries = draw.currentEntries + 1;
+      const nextCount = prevCount + safeQty;
+      const newEntries = draw.currentEntries + safeQty;
       const reachedLimit = newEntries >= draw.maxEntries;
-      const countdownEndsAtMs = reachedLimit ? Date.now() + 2 * 60 * 60 * 1000 : draw.countdownEndsAtMs;
+      const countdownEndsAtMs = reachedLimit
+        ? Date.now() + 2 * 60 * 60 * 1000
+        : draw.countdownEndsAtMs;
 
       if (counterSnap.exists()) {
         tx.update(counterRef, { count: nextCount });
       } else {
-        tx.set(counterRef, { count: 1 });
+        tx.set(counterRef, { count: nextCount });
       }
 
       const drawUpdate: Record<string, unknown> = {
@@ -567,72 +591,104 @@ export async function enterDemonstrationDraw(
       }
       tx.update(drawRef, drawUpdate);
 
-      tx.set(entryRef, {
-        entryId,
-        userId: uid,
-        drawId,
-        ticketId,
-        displayName: safeDisplayName,
-        createdAt: serverTimestamp(),
-      });
-
+      const batchTicketIds: string[] = [];
+      const createdTickets: TicketRecord[] = [];
       const razorpayOrderId = payment?.razorpayOrderId?.trim().slice(0, 80);
       const razorpayPaymentId = payment?.razorpayPaymentId?.trim().slice(0, 80);
-
-      const qrPayload = JSON.stringify({
-        platform: 'BLACK_GOLD',
-        ticketId,
-        drawId,
-        amount: expectedPrice,
-        currency: expectedCurrency,
-        ...(razorpayPaymentId ? { rzp: razorpayPaymentId } : {}),
-        issuedAt: new Date().toISOString(),
-      }).slice(0, 400);
-
-      const paymentRef =
-        payment?.ref?.trim().slice(0, 80) ||
-        razorpayPaymentId ||
-        (expectedPrice > 0 ? `PAY-${ticketId}` : `FREE-${ticketId}`);
       const paymentMethod =
         payment?.method?.trim().slice(0, 40) || (expectedPrice > 0 ? 'RAZORPAY' : 'FREE');
 
-      const ticketRecord: TicketRecord = {
-        ticketId,
-        userId: uid,
-        drawId,
-        drawName: draw.name,
-        displayName: safeDisplayName,
-        ticketStatus: 'ACTIVE',
-        resultStatus: 'PENDING',
-        qrPayload,
-        ticketPrice: expectedPrice,
-        currency: expectedCurrency,
-        paymentMethod,
-        paymentRef,
-        paymentStatus: expectedPrice > 0 ? 'PAID' : 'FREE',
-        ...(razorpayOrderId ? { razorpayOrderId } : {}),
-        ...(razorpayPaymentId ? { razorpayPaymentId } : {}),
+      for (let i = 1; i <= safeQty; i++) {
+        const seqNum = prevCount + i;
+        const ticketId = `BG-DEMO-${String(seqNum).padStart(6, '0')}`;
+        batchTicketIds.push(ticketId);
+
+        const qrPayload = JSON.stringify({
+          platform: 'BLACK_GOLD',
+          ticketId,
+          drawId,
+          amount: expectedPrice,
+          currency: expectedCurrency,
+          ...(razorpayPaymentId ? { rzp: razorpayPaymentId } : {}),
+          issuedAt: new Date().toISOString(),
+        }).slice(0, 400);
+
+        const paymentRef =
+          payment?.ref?.trim().slice(0, 80) ||
+          razorpayPaymentId ||
+          (expectedPrice > 0 ? `PAY-${ticketId}` : `FREE-${ticketId}`);
+
+        const ticketRecord: TicketRecord = {
+          ticketId,
+          userId: uid,
+          drawId,
+          drawName: draw.name,
+          displayName: safeDisplayName,
+          ticketStatus: 'ACTIVE',
+          resultStatus: 'PENDING',
+          qrPayload,
+          ticketPrice: expectedPrice,
+          currency: expectedCurrency,
+          paymentMethod,
+          paymentRef,
+          paymentStatus: expectedPrice > 0 ? 'PAID' : 'FREE',
+          ...(razorpayOrderId ? { razorpayOrderId } : {}),
+          ...(razorpayPaymentId ? { razorpayPaymentId } : {}),
+        };
+
+        createdTickets.push(ticketRecord);
+        tx.set(doc(db, 'tickets', ticketId), {
+          ...ticketRecord,
+          entryDate: serverTimestamp(),
+        });
+      }
+
+      const newUserTotalCount = prevUserCount + safeQty;
+      if (existingEntrySnap.exists()) {
+        tx.update(entryRef, {
+          ticketId: batchTicketIds[0],
+          displayName: safeDisplayName,
+          ticketCount: newUserTotalCount,
+          lastBatchTickets: batchTicketIds,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        tx.set(entryRef, {
+          entryId,
+          userId: uid,
+          drawId,
+          ticketId: batchTicketIds[0],
+          displayName: safeDisplayName,
+          ticketCount: newUserTotalCount,
+          lastBatchTickets: batchTicketIds,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      return {
+        ticket: createdTickets[0],
+        tickets: createdTickets,
+        drawClosedAutomatically: reachedLimit,
       };
-
-      tx.set(ticketRef, {
-        ...ticketRecord,
-        entryDate: serverTimestamp(),
-      });
-
-      return { ticket: ticketRecord, drawClosedAutomatically: reachedLimit };
     });
 
     // Best-effort user notification
     const notifId = `ntf-${Date.now()}-${uid.slice(0, 8)}`;
+    const ticketSummary =
+      outcome.tickets.length > 1
+        ? `${outcome.tickets.length} tickets (${outcome.tickets[0].ticketId} – ${outcome.tickets[outcome.tickets.length - 1].ticketId})`
+        : `Ticket ${outcome.ticket.ticketId}`;
+
     await setDoc(doc(db, 'notifications', notifId), {
       notificationId: notifId,
       userId: uid,
       title: outcome.drawClosedAutomatically
-        ? 'Ticket Purchased & Draw Capacity Reached'
-        : 'Ticket Purchased & Confirmed',
+        ? `${ticketSummary} Purchased & Draw Capacity Reached`
+        : `${ticketSummary} Purchased & Confirmed`,
       message: outcome.drawClosedAutomatically
-        ? `Ticket ${outcome.ticket.ticketId} generated. Draw ${drawId} reached 100% capacity and entered the 2-hour verification countdown.`
-        : `Your ticket ${outcome.ticket.ticketId} for ${outcome.ticket.drawName} is confirmed.`,
+        ? `${ticketSummary} generated. Draw ${drawId} reached 100% capacity and entered the 2-hour verification countdown.`
+        : `${ticketSummary} for ${outcome.ticket.drawName} confirmed.`,
       type: 'DRAW_UPDATE',
       read: false,
       createdAt: serverTimestamp(),
@@ -642,10 +698,12 @@ export async function enterDemonstrationDraw(
   } catch (error) {
     if (
       error instanceof Error &&
-      (error.message.includes('already have a ticket') ||
+      (error.message.includes('Maximum 10 tickets') ||
+        error.message.includes('between 1 and 10') ||
         error.message.includes('not found') ||
         error.message.includes('currently') ||
         error.message.includes('maximum') ||
+        error.message.includes('slot') ||
         error.message.includes('payment'))
     ) {
       throw error;
@@ -955,7 +1013,7 @@ export async function adminUpdateUserStatus(
 
 export async function adminFetchAllTickets(): Promise<TicketRecord[]> {
   try {
-    const q = query(collection(db, 'tickets'), limit(150));
+    const q = query(collection(db, 'tickets'), limit(1000));
     const snap = await getDocs(q);
     return snap.docs.map((d) => d.data() as TicketRecord);
   } catch (error) {

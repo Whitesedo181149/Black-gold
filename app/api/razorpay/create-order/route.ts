@@ -45,13 +45,21 @@ export async function POST(req: NextRequest) {
     const authUser = await verifyFirebaseBearerToken(req, { requireEmailVerified: true });
     const bearerToken = req.headers.get('authorization')?.slice(7).trim() || '';
 
-    const body = (await req.json()) as { drawId?: unknown };
+    const body = (await req.json()) as { drawId?: unknown; quantity?: unknown };
     const drawId = typeof body.drawId === 'string' ? body.drawId.trim() : '';
+    const rawQuantity = typeof body.quantity === 'number' ? Math.floor(body.quantity) : 1;
+    const quantity = Number.isFinite(rawQuantity) ? rawQuantity : 1;
     if (!VALID_ID_RE.test(drawId)) {
       return NextResponse.json({ error: 'Invalid draw identifier.' }, { status: 400 });
     }
+    if (quantity < 1 || quantity > 10) {
+      return NextResponse.json(
+        { error: 'You can purchase between 1 and 10 tickets at a time.' },
+        { status: 400 },
+      );
+    }
 
-    // Fetch authoritative draw details and duplicate entry check from Firestore
+    // Fetch authoritative draw details and user's existing draw entry count from Firestore
     const entryId = `${drawId}_${authUser.uid}`;
     const [drawRes, entryRes] = await Promise.all([
       fetch(getFirestoreDocUrl('demonstrationDraws', drawId), {
@@ -74,10 +82,31 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    let existingUserTickets = 0;
     if (entryRes.ok) {
+      const entryJson = (await entryRes.json()) as {
+        fields?: {
+          ticketCount?: { integerValue?: string; doubleValue?: number };
+        };
+      };
+      const recordedCount = readFirestoreNumber(entryJson.fields?.ticketCount);
+      existingUserTickets = recordedCount > 0 ? recordedCount : 1;
+    }
+
+    if (existingUserTickets >= 10) {
       return NextResponse.json(
-        { error: 'You already have a ticket for this draw.' },
+        { error: 'Maximum limit reached: A user can purchase at most 10 tickets per draw.' },
         { status: 409 },
+      );
+    }
+
+    if (existingUserTickets + quantity > 10) {
+      const allowedLeft = 10 - existingUserTickets;
+      return NextResponse.json(
+        {
+          error: `You already own ${existingUserTickets} ticket(s) in this draw. You can purchase at most ${allowedLeft} more ticket(s) (10 max per draw).`,
+        },
+        { status: 400 },
       );
     }
 
@@ -105,9 +134,15 @@ export async function POST(req: NextRequest) {
         { status: 400 },
       );
     }
-    if (maxEntries > 0 && currentEntries >= maxEntries) {
+    if (maxEntries > 0 && currentEntries + quantity > maxEntries) {
+      const remainingSlots = Math.max(0, maxEntries - currentEntries);
       return NextResponse.json(
-        { error: 'This draw has reached its maximum ticket capacity.' },
+        {
+          error:
+            remainingSlots === 0
+              ? 'This draw has reached its maximum ticket capacity.'
+              : `Only ${remainingSlots} ticket slot(s) remain in this draw.`,
+        },
         { status: 400 },
       );
     }
@@ -117,6 +152,7 @@ export async function POST(req: NextRequest) {
         freeEntry: true,
         amount: 0,
         currency,
+        quantity,
         drawId,
         drawName,
       });
@@ -134,7 +170,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const amountSubunits = Math.round(ticketPrice * 100);
+    const amountSubunits = Math.round(ticketPrice * quantity * 100);
     if (amountSubunits < 100) {
       return NextResponse.json(
         { error: 'Minimum payable amount for Razorpay checkout is 1.00.' },
@@ -161,6 +197,7 @@ export async function POST(req: NextRequest) {
         notes: {
           drawId,
           uid: authUser.uid,
+          quantity: String(quantity),
           drawName: drawName.slice(0, 80),
         },
       }),
@@ -192,6 +229,7 @@ export async function POST(req: NextRequest) {
       orderId: rzpBody.id,
       amount: rzpBody.amount ?? amountSubunits,
       currency: rzpBody.currency ?? currency,
+      quantity,
       drawId,
       drawName,
     });

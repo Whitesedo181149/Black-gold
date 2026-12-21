@@ -7,6 +7,8 @@ import {
   Clock,
   CreditCard,
   Lock,
+  Minus,
+  Plus,
   ShieldCheck,
   Smartphone,
   Ticket,
@@ -14,7 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { usePlatform } from '@/components/PlatformProvider';
-import { enterDemonstrationDraw } from '@/lib/firestore-service';
+import { enterDemonstrationDraw, fetchUserTickets } from '@/lib/firestore-service';
 import { formatDrawTiming, formatTicketPrice } from '@/lib/image-compress';
 import type { DemonstrationDraw, TicketRecord } from '@/lib/types';
 
@@ -68,10 +70,14 @@ function loadRazorpayCheckoutScript(): Promise<boolean> {
     );
     if (existing) {
       existing.addEventListener('load', () => resolve(Boolean(window.Razorpay)), { once: true });
-      existing.addEventListener('error', () => {
-        razorpayScriptPromise = null;
-        resolve(false);
-      }, { once: true });
+      existing.addEventListener(
+        'error',
+        () => {
+          razorpayScriptPromise = null;
+          resolve(false);
+        },
+        { once: true },
+      );
       return;
     }
 
@@ -89,21 +95,31 @@ function loadRazorpayCheckoutScript(): Promise<boolean> {
   return razorpayScriptPromise;
 }
 
+const MAX_TICKETS_PER_USER_PER_DRAW = 10;
+
 export function TicketBuyModal({
   draw,
   uid,
   displayName,
+  existingDrawTicketCount,
   onClose,
   onPurchased,
 }: {
   draw: DemonstrationDraw | null;
   uid: string | null;
   displayName: string;
+  existingDrawTicketCount?: number;
   onClose: () => void;
-  onPurchased: (ticket: TicketRecord, drawClosedAutomatically: boolean) => void;
+  onPurchased: (
+    ticket: TicketRecord,
+    drawClosedAutomatically: boolean,
+    allTickets?: TicketRecord[],
+  ) => void;
 }) {
   const { user, privateProfile, settings } = usePlatform();
   const [agreedVoluntary, setAgreedVoluntary] = useState(true);
+  const [quantity, setQuantity] = useState(1);
+  const [fetchedExistingCount, setFetchedExistingCount] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [statusLabel, setStatusLabel] = useState('');
   const [error, setError] = useState('');
@@ -130,6 +146,15 @@ export function TicketBuyModal({
         if (cancelled) return;
         setGatewayState({ checked: true, configured: false, mode: 'unconfigured' });
       });
+
+    fetchUserTickets(uid)
+      .then((tickets) => {
+        if (cancelled) return;
+        const count = tickets.filter((t) => t.drawId === draw.drawId).length;
+        setFetchedExistingCount(count);
+      })
+      .catch(() => {});
+
     return () => {
       cancelled = true;
     };
@@ -137,15 +162,36 @@ export function TicketBuyModal({
 
   if (!draw || !uid) return null;
 
+  const existingCount = Math.max(
+    existingDrawTicketCount ?? 0,
+    fetchedExistingCount ?? 0,
+  );
+  const drawSlotsRemaining = Math.max(0, draw.maxEntries - draw.currentEntries);
+  const userAllowanceLeft = Math.max(0, MAX_TICKETS_PER_USER_PER_DRAW - existingCount);
+  const maxPurchasableNow = Math.max(0, Math.min(userAllowanceLeft, drawSlotsRemaining));
+  const effectiveQuantity = maxPurchasableNow > 0 ? Math.min(quantity, maxPurchasableNow) : 0;
+
   const ticketPrice = typeof draw.ticketPrice === 'number' ? draw.ticketPrice : 199;
   const currency = draw.currency || 'INR';
-  const priceLabel = formatTicketPrice(ticketPrice, currency);
+  const unitPriceLabel = formatTicketPrice(ticketPrice, currency);
+  const totalAmount = ticketPrice * Math.max(1, effectiveQuantity);
+  const totalPriceLabel = formatTicketPrice(totalAmount, currency);
 
   const handleConfirmPurchase = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
     setStatusLabel('');
 
+    if (userAllowanceLeft <= 0) {
+      setError('Maximum limit reached: A user can purchase up to 10 tickets per draw.');
+      return;
+    }
+    if (effectiveQuantity < 1 || effectiveQuantity > maxPurchasableNow) {
+      setError(
+        `You can purchase between 1 and ${maxPurchasableNow} ticket(s) for this draw (maximum 10 per user).`,
+      );
+      return;
+    }
     if (!agreedVoluntary) {
       setError('Please confirm voluntary 18+ participation and non-refundable terms first.');
       return;
@@ -155,14 +201,24 @@ export function TicketBuyModal({
     try {
       // Free entry draws skip Razorpay checkout cleanly
       if (ticketPrice <= 0) {
-        setStatusLabel('Generating your free ticket...');
-        const outcome = await enterDemonstrationDraw(uid, draw.drawId, displayName, {
-          method: 'FREE',
-          ref: `FREE-${Date.now().toString(36).toUpperCase()}`,
-          amount: 0,
-          currency,
-        });
-        onPurchased(outcome.ticket, outcome.drawClosedAutomatically);
+        setStatusLabel(
+          effectiveQuantity > 1
+            ? `Generating ${effectiveQuantity} free tickets...`
+            : 'Generating your free ticket...',
+        );
+        const outcome = await enterDemonstrationDraw(
+          uid,
+          draw.drawId,
+          displayName,
+          {
+            method: 'FREE',
+            ref: `FREE-${Date.now().toString(36).toUpperCase()}`,
+            amount: 0,
+            currency,
+          },
+          effectiveQuantity,
+        );
+        onPurchased(outcome.ticket, outcome.drawClosedAutomatically, outcome.tickets);
         setBusy(false);
         return;
       }
@@ -188,7 +244,7 @@ export function TicketBuyModal({
           'Content-Type': 'application/json',
           Authorization: `Bearer ${idToken}`,
         },
-        body: JSON.stringify({ drawId: draw.drawId }),
+        body: JSON.stringify({ drawId: draw.drawId, quantity: effectiveQuantity }),
       });
 
       const orderData = (await orderRes.json()) as {
@@ -197,6 +253,7 @@ export function TicketBuyModal({
         orderId?: string;
         amount?: number;
         currency?: string;
+        quantity?: number;
         error?: string;
       };
 
@@ -204,14 +261,22 @@ export function TicketBuyModal({
         throw new Error(orderData.error || 'Unable to create Razorpay payment order.');
       }
 
+      const verifiedQty = orderData.quantity || effectiveQuantity;
+
       if (orderData.freeEntry) {
-        const outcome = await enterDemonstrationDraw(uid, draw.drawId, displayName, {
-          method: 'FREE',
-          ref: `FREE-${Date.now().toString(36).toUpperCase()}`,
-          amount: 0,
-          currency,
-        });
-        onPurchased(outcome.ticket, outcome.drawClosedAutomatically);
+        const outcome = await enterDemonstrationDraw(
+          uid,
+          draw.drawId,
+          displayName,
+          {
+            method: 'FREE',
+            ref: `FREE-${Date.now().toString(36).toUpperCase()}`,
+            amount: 0,
+            currency,
+          },
+          verifiedQty,
+        );
+        onPurchased(outcome.ticket, outcome.drawClosedAutomatically, outcome.tickets);
         setBusy(false);
         return;
       }
@@ -225,7 +290,7 @@ export function TicketBuyModal({
         amount: orderData.amount,
         currency: orderData.currency || currency,
         name: settings.siteName || 'BLACK GOLD',
-        description: `${draw.name} · Official Ticket`,
+        description: `${draw.name} · ${verifiedQty} Ticket${verifiedQty > 1 ? 's' : ''}`,
         order_id: orderData.orderId,
         prefill: {
           name: displayName,
@@ -235,6 +300,7 @@ export function TicketBuyModal({
         notes: {
           drawId: draw.drawId,
           uid,
+          quantity: String(verifiedQty),
         },
         theme: {
           color: '#d4af37',
@@ -269,6 +335,8 @@ export function TicketBuyModal({
               orderId?: string;
               paymentId?: string;
               method?: string;
+              quantity?: number;
+              amountPaid?: number;
               error?: string;
             };
 
@@ -278,17 +346,28 @@ export function TicketBuyModal({
               );
             }
 
-            setStatusLabel('Issuing your verified ticket...');
-            const outcome = await enterDemonstrationDraw(uid, draw.drawId, displayName, {
-              method: verifyData.method || 'RAZORPAY',
-              ref: verifyData.paymentId,
-              amount: ticketPrice,
-              currency,
-              razorpayOrderId: verifyData.orderId || rzpResponse.razorpay_order_id,
-              razorpayPaymentId: verifyData.paymentId,
-            });
+            const confirmedQty = verifyData.quantity || verifiedQty;
+            setStatusLabel(
+              confirmedQty > 1
+                ? `Issuing ${confirmedQty} verified tickets...`
+                : 'Issuing your verified ticket...',
+            );
+            const outcome = await enterDemonstrationDraw(
+              uid,
+              draw.drawId,
+              displayName,
+              {
+                method: verifyData.method || 'RAZORPAY',
+                ref: verifyData.paymentId,
+                amount: verifyData.amountPaid ?? ticketPrice * confirmedQty,
+                currency,
+                razorpayOrderId: verifyData.orderId || rzpResponse.razorpay_order_id,
+                razorpayPaymentId: verifyData.paymentId,
+              },
+              confirmedQty,
+            );
             setStatusLabel('');
-            onPurchased(outcome.ticket, outcome.drawClosedAutomatically);
+            onPurchased(outcome.ticket, outcome.drawClosedAutomatically, outcome.tickets);
           } catch (verifyErr) {
             setError(
               verifyErr instanceof Error
@@ -352,9 +431,9 @@ export function TicketBuyModal({
               <p className="truncate text-sm font-semibold text-[#f3f1eb]">{draw.prizeTitle}</p>
             </div>
             <div className="shrink-0 text-right">
-              <p className="text-[11px] text-[#a8a49c]">Ticket Price</p>
+              <p className="text-[11px] text-[#a8a49c]">Price per Ticket</p>
               <p className="font-mono-tabular gold-metallic-text text-lg font-bold sm:text-xl">
-                {priceLabel}
+                {unitPriceLabel}
               </p>
             </div>
           </div>
@@ -369,6 +448,63 @@ export function TicketBuyModal({
               <span>Final Result: {formatDrawTiming(draw.finalResultTime)}</span>
             </div>
           </div>
+        </div>
+
+        {/* Quantity Selector (Strict 10 Tickets Max Per User Per Draw) */}
+        <div className="mt-4 rounded-xl border border-white/15 bg-black/45 p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <p className="text-xs font-semibold text-[#f3f1eb]">Select Ticket Quantity</p>
+              <p className="mt-0.5 text-[11px] text-[#a8a49c]">
+                Owned in this draw:{' '}
+                <span className="font-mono-tabular font-semibold text-[#f3d27a]">
+                  {existingCount} / {MAX_TICKETS_PER_USER_PER_DRAW}
+                </span>{' '}
+                (max 10 per user)
+              </p>
+            </div>
+
+            {maxPurchasableNow > 0 ? (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={busy || effectiveQuantity <= 1}
+                  onClick={() => setQuantity((q) => Math.max(1, q - 1))}
+                  aria-label="Decrease ticket quantity"
+                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/15 bg-black/60 text-[#f3f1eb] hover:border-[#d4af37] disabled:opacity-40"
+                >
+                  <Minus className="h-4 w-4" />
+                </button>
+                <span className="font-mono-tabular min-w-[2.25rem] text-center text-base font-bold text-[#f3d27a]">
+                  {effectiveQuantity}
+                </span>
+                <button
+                  type="button"
+                  disabled={busy || effectiveQuantity >= maxPurchasableNow}
+                  onClick={() => setQuantity((q) => Math.min(maxPurchasableNow, q + 1))}
+                  aria-label="Increase ticket quantity"
+                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/15 bg-black/60 text-[#f3f1eb] hover:border-[#d4af37] disabled:opacity-40"
+                >
+                  <Plus className="h-4 w-4" />
+                </button>
+              </div>
+            ) : (
+              <span className="rounded-lg border border-amber-500/40 bg-amber-950/40 px-2.5 py-1 text-[11px] font-semibold text-amber-200">
+                {userAllowanceLeft <= 0 ? '10/10 Limit Reached' : 'Draw Closed'}
+              </span>
+            )}
+          </div>
+
+          {maxPurchasableNow > 1 && (
+            <div className="mt-2.5 flex items-center justify-between border-t border-white/10 pt-2.5 text-xs">
+              <span className="text-[#a8a49c]">
+                Total ({effectiveQuantity} &times; {unitPriceLabel})
+              </span>
+              <span className="font-mono-tabular text-sm font-bold text-[#f3d27a]">
+                {totalPriceLabel}
+              </span>
+            </div>
+          )}
         </div>
 
         {error && (
@@ -465,16 +601,24 @@ export function TicketBuyModal({
 
           <button
             type="submit"
-            disabled={busy || (ticketPrice > 0 && gatewayState.checked && !gatewayState.configured)}
+            disabled={
+              busy ||
+              maxPurchasableNow <= 0 ||
+              (ticketPrice > 0 && gatewayState.checked && !gatewayState.configured)
+            }
             className="gold-cta-btn flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-60"
           >
             <Ticket className="h-4 w-4" />
             <span>
               {busy
                 ? statusLabel || 'Processing Razorpay Payment...'
-                : ticketPrice > 0
-                  ? `Pay ${priceLabel} with Razorpay`
-                  : 'Confirm & Generate Ticket'}
+                : maxPurchasableNow <= 0
+                  ? userAllowanceLeft <= 0
+                    ? 'Maximum 10 Tickets Reached for This Draw'
+                    : 'Draw Capacity Reached'
+                  : ticketPrice > 0
+                    ? `Pay ${totalPriceLabel} (${effectiveQuantity} Ticket${effectiveQuantity > 1 ? 's' : ''}) with Razorpay`
+                    : `Confirm & Generate ${effectiveQuantity} Ticket${effectiveQuantity > 1 ? 's' : ''}`}
             </span>
           </button>
         </form>

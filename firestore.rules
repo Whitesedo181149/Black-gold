@@ -115,7 +115,7 @@ service cloud.firestore {
         && data.prizeImageUrl is string && data.prizeImageUrl.size() <= 200000
         && (!('ticketPrice' in data) || (data.ticketPrice is number && data.ticketPrice >= 0 && data.ticketPrice <= 10000000))
         && (!('currency' in data) || (data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 10))
-        && data.maxEntries is int && data.maxEntries >= 3 && data.maxEntries <= 10000000
+        && data.maxEntries is int && data.maxEntries >= 3 && data.maxEntries <= 1000000000
         && data.currentEntries is int && data.currentEntries >= 0 && data.currentEntries <= data.maxEntries
         && data.startDate is string && data.startDate.size() <= 40
         && (!('closingTime' in data) || (data.closingTime is string && data.closingTime.size() <= 60))
@@ -130,13 +130,16 @@ service cloud.firestore {
 
     function isValidEntry(data) {
       return data.keys().hasAll(['entryId', 'userId', 'drawId', 'ticketId', 'displayName', 'createdAt'])
-        && data.keys().hasOnly(['entryId', 'userId', 'drawId', 'ticketId', 'displayName', 'createdAt'])
+        && data.keys().hasOnly(['entryId', 'userId', 'drawId', 'ticketId', 'displayName', 'ticketCount', 'lastBatchTickets', 'createdAt', 'updatedAt'])
         && isValidEntryId(data.entryId)
         && isValidId(data.userId)
         && isValidId(data.drawId)
         && isValidId(data.ticketId)
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
-        && data.createdAt is timestamp;
+        && (!('ticketCount' in data) || (data.ticketCount is int && data.ticketCount >= 1 && data.ticketCount <= 10))
+        && (!('lastBatchTickets' in data) || (data.lastBatchTickets is list && data.lastBatchTickets.size() >= 1 && data.lastBatchTickets.size() <= 10 && data.lastBatchTickets[0] is string))
+        && data.createdAt is timestamp
+        && (!('updatedAt' in data) || data.updatedAt is timestamp);
     }
 
     function isValidTicket(data) {
@@ -398,11 +401,22 @@ service cloud.firestore {
             isVerifiedUser()
             && existing().status == 'ACTIVE'
             && existing().currentEntries < existing().maxEntries
-            && incoming().currentEntries == existing().currentEntries + 1
+            && incoming().currentEntries > existing().currentEntries
+            && incoming().currentEntries <= existing().currentEntries + 10
+            && incoming().currentEntries <= existing().maxEntries
             && incoming().maxEntries == existing().maxEntries
             && incoming().diff(existing()).affectedKeys().hasOnly(['currentEntries', 'status', 'countdownEndsAtMs', 'lockedAt', 'updatedAt'])
-            && !exists(/databases/$(database)/documents/demonstrationEntries/$(drawId + '_' + request.auth.uid))
             && existsAfter(/databases/$(database)/documents/demonstrationEntries/$(drawId + '_' + request.auth.uid))
+            && getAfter(/databases/$(database)/documents/demonstrationEntries/$(drawId + '_' + request.auth.uid)).data.ticketCount <= 10
+            && (
+              (
+                !exists(/databases/$(database)/documents/demonstrationEntries/$(drawId + '_' + request.auth.uid))
+                && getAfter(/databases/$(database)/documents/demonstrationEntries/$(drawId + '_' + request.auth.uid)).data.ticketCount == (incoming().currentEntries - existing().currentEntries)
+              ) || (
+                exists(/databases/$(database)/documents/demonstrationEntries/$(drawId + '_' + request.auth.uid))
+                && getAfter(/databases/$(database)/documents/demonstrationEntries/$(drawId + '_' + request.auth.uid)).data.ticketCount - (('ticketCount' in get(/databases/$(database)/documents/demonstrationEntries/$(drawId + '_' + request.auth.uid)).data) ? get(/databases/$(database)/documents/demonstrationEntries/$(drawId + '_' + request.auth.uid)).data.ticketCount : 1) == (incoming().currentEntries - existing().currentEntries)
+              )
+            )
             && (
               (incoming().currentEntries < existing().maxEntries && incoming().status == 'ACTIVE') ||
               (incoming().currentEntries == existing().maxEntries && incoming().status == 'RESULT_PENDING')
@@ -412,7 +426,7 @@ service cloud.firestore {
       allow delete: if isValidId(drawId) && isAdmin();
     }
 
-    // Unique Draw Entries (Atomic Duplicate Prevention)
+    // Per-User Draw Entry Tracker (Max 10 tickets per user per draw)
     match /demonstrationEntries/{entryId} {
       allow get: if isValidEntryId(entryId) && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
       allow list: if isAdmin() || (isVerifiedUser() && resource.data.userId == request.auth.uid);
@@ -423,17 +437,48 @@ service cloud.firestore {
         && incoming().userId == request.auth.uid
         && entryId == (incoming().drawId + '_' + request.auth.uid)
         && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().ticketCount is int
+        && incoming().ticketCount >= 1
+        && incoming().ticketCount <= 10
+        && incoming().lastBatchTickets is list
+        && incoming().lastBatchTickets.size() == incoming().ticketCount
+        && incoming().ticketId == incoming().lastBatchTickets[0]
         && !exists(/databases/$(database)/documents/demonstrationEntries/$(entryId))
         && exists(/databases/$(database)/documents/demonstrationDraws/$(incoming().drawId))
         && get(/databases/$(database)/documents/demonstrationDraws/$(incoming().drawId)).data.status == 'ACTIVE'
-        && get(/databases/$(database)/documents/demonstrationDraws/$(incoming().drawId)).data.currentEntries < get(/databases/$(database)/documents/demonstrationDraws/$(incoming().drawId)).data.maxEntries
+        && get(/databases/$(database)/documents/demonstrationDraws/$(incoming().drawId)).data.currentEntries + incoming().ticketCount <= get(/databases/$(database)/documents/demonstrationDraws/$(incoming().drawId)).data.maxEntries
         && existsAfter(/databases/$(database)/documents/tickets/$(incoming().ticketId))
-        && getAfter(/databases/$(database)/documents/demonstrationDraws/$(incoming().drawId)).data.currentEntries == get(/databases/$(database)/documents/demonstrationDraws/$(incoming().drawId)).data.currentEntries + 1;
-      allow update: if isValidEntryId(entryId) && isAdmin() && isValidEntry(incoming());
+        && getAfter(/databases/$(database)/documents/demonstrationDraws/$(incoming().drawId)).data.currentEntries == get(/databases/$(database)/documents/demonstrationDraws/$(incoming().drawId)).data.currentEntries + incoming().ticketCount;
+      allow update: if isValidEntryId(entryId)
+        && isValidEntry(incoming())
+        && (
+          isAdmin() ||
+          (
+            isVerifiedUser()
+            && existing().userId == request.auth.uid
+            && incoming().entryId == existing().entryId
+            && incoming().userId == existing().userId
+            && incoming().drawId == existing().drawId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && incoming().ticketCount is int
+            && incoming().ticketCount <= 10
+            && incoming().ticketCount > (('ticketCount' in existing()) ? existing().ticketCount : 1)
+            && incoming().lastBatchTickets is list
+            && incoming().lastBatchTickets.size() == (incoming().ticketCount - (('ticketCount' in existing()) ? existing().ticketCount : 1))
+            && incoming().ticketId == incoming().lastBatchTickets[0]
+            && exists(/databases/$(database)/documents/demonstrationDraws/$(incoming().drawId))
+            && get(/databases/$(database)/documents/demonstrationDraws/$(incoming().drawId)).data.status == 'ACTIVE'
+            && get(/databases/$(database)/documents/demonstrationDraws/$(incoming().drawId)).data.currentEntries + incoming().lastBatchTickets.size() <= get(/databases/$(database)/documents/demonstrationDraws/$(incoming().drawId)).data.maxEntries
+            && existsAfter(/databases/$(database)/documents/tickets/$(incoming().ticketId))
+            && getAfter(/databases/$(database)/documents/demonstrationDraws/$(incoming().drawId)).data.currentEntries == get(/databases/$(database)/documents/demonstrationDraws/$(incoming().drawId)).data.currentEntries + incoming().lastBatchTickets.size()
+          )
+        );
       allow delete: if isValidEntryId(entryId) && isAdmin();
     }
 
-    // Simulated Demonstration Tickets
+    // Verified Tickets
     match /tickets/{ticketId} {
       allow get: if isValidId(ticketId) && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
       allow list: if isAdmin() || (isVerifiedUser() && resource.data.userId == request.auth.uid);
@@ -445,9 +490,10 @@ service cloud.firestore {
         && incoming().ticketStatus == 'ACTIVE'
         && incoming().resultStatus == 'PENDING'
         && incoming().entryDate == request.time
-        && !exists(/databases/$(database)/documents/demonstrationEntries/$(incoming().drawId + '_' + request.auth.uid))
         && existsAfter(/databases/$(database)/documents/demonstrationEntries/$(incoming().drawId + '_' + request.auth.uid))
-        && getAfter(/databases/$(database)/documents/demonstrationEntries/$(incoming().drawId + '_' + request.auth.uid)).data.ticketId == ticketId;
+        && getAfter(/databases/$(database)/documents/demonstrationEntries/$(incoming().drawId + '_' + request.auth.uid)).data.ticketCount >= 1
+        && getAfter(/databases/$(database)/documents/demonstrationEntries/$(incoming().drawId + '_' + request.auth.uid)).data.ticketCount <= 10
+        && ticketId in getAfter(/databases/$(database)/documents/demonstrationEntries/$(incoming().drawId + '_' + request.auth.uid)).data.lastBatchTickets;
       allow update: if isValidId(ticketId)
         && isAdmin()
         && isValidTicket(incoming())
@@ -551,12 +597,12 @@ service cloud.firestore {
         && isVerifiedUser()
         && incoming().keys().hasOnly(['count'])
         && incoming().count is int
-        && (incoming().count == 1 || isAdmin());
+        && ((incoming().count >= 1 && incoming().count <= 10) || isAdmin());
       allow update: if isValidId(counterId)
         && isVerifiedUser()
         && incoming().keys().hasOnly(['count'])
         && incoming().count is int
-        && (isAdmin() || incoming().count == existing().count + 1);
+        && (isAdmin() || (incoming().count > existing().count && incoming().count <= existing().count + 10));
       allow delete: if isValidId(counterId) && isAdmin();
     }
   }

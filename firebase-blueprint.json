@@ -90,7 +90,7 @@
     },
     "DemonstrationEntry": {
       "title": "DemonstrationEntry",
-      "description": "Unique user-draw entry record preventing duplicate entries.",
+      "description": "User-draw entry tracker enforcing a maximum of 10 tickets per user per draw.",
       "type": "object",
       "properties": {
         "entryId": { "type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -98,7 +98,10 @@
         "drawId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "ticketId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "ticketCount": { "type": "number", "minimum": 1, "maximum": 10 },
+        "lastBatchTickets": { "type": "array", "maxItems": 10, "items": { "type": "string" } },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["entryId", "userId", "drawId", "ticketId", "displayName", "createdAt"]
     },

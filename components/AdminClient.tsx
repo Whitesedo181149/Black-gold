@@ -104,6 +104,43 @@ const ADMIN_NAV: Array<{
   { id: 'database', label: 'L. Database Ops', icon: Database },
 ];
 
+function parseFirestoreTimestamp(val: unknown): Date | null {
+  if (!val) return null;
+  if (val instanceof Date) {
+    return Number.isNaN(val.getTime()) ? null : val;
+  }
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    const d = new Date(val > 1e12 ? val : val * 1000);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  if (typeof val === 'string') {
+    const parsed = Date.parse(val);
+    return Number.isNaN(parsed) ? null : new Date(parsed);
+  }
+  if (typeof val === 'object') {
+    const obj = val as {
+      toDate?: () => Date;
+      seconds?: number;
+      _seconds?: number;
+    };
+    if (typeof obj.toDate === 'function') {
+      const d = obj.toDate();
+      return Number.isNaN(d.getTime()) ? null : d;
+    }
+    const sec =
+      typeof obj.seconds === 'number'
+        ? obj.seconds
+        : typeof obj._seconds === 'number'
+          ? obj._seconds
+          : null;
+    if (sec !== null) {
+      const d = new Date(sec * 1000);
+      return Number.isNaN(d.getTime()) ? null : d;
+    }
+  }
+  return null;
+}
+
 export default function SuperAdminPage() {
   const {
     user,
@@ -201,6 +238,7 @@ export default function SuperAdminPage() {
     status: 'ACTIVE',
   });
   const [editingExistingDraw, setEditingExistingDraw] = useState(false);
+  const [limitEdits, setLimitEdits] = useState<Record<string, string>>({});
 
   // Custom / Manual Winner Announcement draft
   const [customWinnerDrawId, setCustomWinnerDrawId] = useState('');
@@ -628,13 +666,92 @@ export default function SuperAdminPage() {
     if (!file) return;
     setStatusMsg(null);
     try {
-      const compressed = await compressImageFile(file, 640, 0.8, 175000);
+      const compressed = await compressImageFile(file, 960, 0.82, 175000, 16 / 9);
       setDrawForm((prev) => ({ ...prev, prizeImageUrl: compressed }));
     } catch (err) {
       setStatusMsg({
         type: 'err',
         text: err instanceof Error ? err.message : 'Unable to compress prize image.',
       });
+    }
+  };
+
+  const handleQuickUpdateDrawLimit = async (draw: DemonstrationDraw, nextMaxEntries: number) => {
+    if (!user) return;
+    const clamped = Math.max(Math.max(3, draw.currentEntries), Math.floor(nextMaxEntries));
+    if (!Number.isFinite(clamped) || clamped < 3) {
+      setStatusMsg({ type: 'err', text: 'Ticket limit must be at least 3.' });
+      return;
+    }
+    setBusy(true);
+    setStatusMsg(null);
+    try {
+      const nextStatus: DemonstrationDraw['status'] =
+        draw.status === 'FULL' && clamped > draw.currentEntries ? 'ACTIVE' : draw.status;
+      await saveDemonstrationDraw(
+        {
+          ...draw,
+          maxEntries: clamped,
+          status: nextStatus,
+        },
+        user.uid,
+        user.email || '',
+        false,
+      );
+      setLimitEdits((prev) => ({ ...prev, [draw.drawId]: String(clamped) }));
+      await refreshPlatformData();
+      setStatusMsg({
+        type: 'ok',
+        text: `Updated ticket limit for ${draw.name} to ${clamped.toLocaleString('en-IN')} tickets.`,
+      });
+    } catch (err) {
+      setStatusMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to update ticket limit.',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleQuickToggleBooking = async (draw: DemonstrationDraw) => {
+    if (!user) return;
+    setBusy(true);
+    setStatusMsg(null);
+    try {
+      const opening = draw.status !== 'ACTIVE';
+      if (opening && draw.currentEntries >= draw.maxEntries) {
+        setStatusMsg({
+          type: 'err',
+          text: `Cannot open booking for ${draw.name} because current entries (${draw.currentEntries}) reached limit (${draw.maxEntries}). Increase the limit first.`,
+        });
+        setBusy(false);
+        return;
+      }
+      const nextStatus: DemonstrationDraw['status'] = opening ? 'ACTIVE' : 'LOCKED';
+      await saveDemonstrationDraw(
+        {
+          ...draw,
+          status: nextStatus,
+        },
+        user.uid,
+        user.email || '',
+        false,
+      );
+      await refreshPlatformData();
+      setStatusMsg({
+        type: 'ok',
+        text: opening
+          ? `Booking opened for ${draw.name} (${draw.drawId}).`
+          : `Booking stopped for ${draw.name} (${draw.drawId}).`,
+      });
+    } catch (err) {
+      setStatusMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to update booking state.',
+      });
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -856,11 +973,57 @@ export default function SuperAdminPage() {
     const activeUsersCount = usersList.filter((u) => u.pub.accountStatus === 'ACTIVE').length;
     const activeDraws = draws.filter((d) => d.status === 'ACTIVE').length;
     const completedDraws = draws.filter((d) => d.status === 'COMPLETED').length;
+
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const yesterdayStart = todayStart - 24 * 60 * 60 * 1000;
+    const tomorrowStart = todayStart + 24 * 60 * 60 * 1000;
+
+    let soldTodayCount = 0;
+    let soldTodayRevenue = 0;
+    let soldYesterdayCount = 0;
+    let soldYesterdayRevenue = 0;
+    let totalRealRevenue = 0;
+
+    const drawSalesMap: Record<
+      string,
+      { total: number; today: number; yesterday: number; revenue: number }
+    > = {};
+
+    for (const t of ticketsList) {
+      const price = typeof t.ticketPrice === 'number' ? t.ticketPrice : 0;
+      totalRealRevenue += price;
+      if (!drawSalesMap[t.drawId]) {
+        drawSalesMap[t.drawId] = { total: 0, today: 0, yesterday: 0, revenue: 0 };
+      }
+      drawSalesMap[t.drawId].total += 1;
+      drawSalesMap[t.drawId].revenue += price;
+
+      const entryTime = parseFirestoreTimestamp(t.entryDate)?.getTime() ?? null;
+      if (entryTime !== null) {
+        if (entryTime >= todayStart && entryTime < tomorrowStart) {
+          soldTodayCount += 1;
+          soldTodayRevenue += price;
+          drawSalesMap[t.drawId].today += 1;
+        } else if (entryTime >= yesterdayStart && entryTime < todayStart) {
+          soldYesterdayCount += 1;
+          soldYesterdayRevenue += price;
+          drawSalesMap[t.drawId].yesterday += 1;
+        }
+      }
+    }
+
     return {
       totalUsers: usersList.length,
       verifiedCount,
       activeUsersCount,
-      totalTickets: ticketsList.length,
+      totalRealTickets: ticketsList.length,
+      totalRealRevenue,
+      soldTodayCount,
+      soldTodayRevenue,
+      soldYesterdayCount,
+      soldYesterdayRevenue,
+      drawSalesMap,
       activeDraws,
       completedDraws,
     };
@@ -1268,42 +1431,152 @@ export default function SuperAdminPage() {
                     </div>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-4 lg:grid-cols-3">
+                  {/* Real Ticket Purchases: Today vs Yesterday vs Total */}
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                    <div className="gold-border-surface rounded-xl border-[#d4af37]/50 bg-[#d4af37]/5 p-5">
+                      <p className="text-xs font-semibold text-[#e6c25a]">
+                        Sold Today (Aaj Bika)
+                      </p>
+                      <p className="font-mono-tabular mt-1.5 text-3xl font-bold text-[#f3f1eb]">
+                        {overviewStats.soldTodayCount.toLocaleString('en-IN')}
+                      </p>
+                      <p className="font-mono-tabular mt-1 text-xs text-emerald-300">
+                        Revenue: ₹{overviewStats.soldTodayRevenue.toLocaleString('en-IN')}
+                      </p>
+                    </div>
                     <div className="gold-border-surface rounded-xl p-5">
+                      <p className="text-xs font-semibold text-[#c9c5bc]">
+                        Sold Yesterday (Kal Bika)
+                      </p>
+                      <p className="font-mono-tabular mt-1.5 text-3xl font-bold text-[#f3f1eb]">
+                        {overviewStats.soldYesterdayCount.toLocaleString('en-IN')}
+                      </p>
+                      <p className="font-mono-tabular mt-1 text-xs text-[#a8a49c]">
+                        Revenue: ₹{overviewStats.soldYesterdayRevenue.toLocaleString('en-IN')}
+                      </p>
+                    </div>
+                    <div className="gold-border-surface rounded-xl p-5">
+                      <p className="text-xs font-semibold text-[#c9c5bc]">
+                        Total Real Tickets Sold
+                      </p>
+                      <p className="font-mono-tabular mt-1.5 text-3xl font-bold text-[#f3d27a]">
+                        {overviewStats.totalRealTickets.toLocaleString('en-IN')}
+                      </p>
+                      <p className="font-mono-tabular mt-1 text-xs text-[#a8a49c]">
+                        Total Revenue: ₹{overviewStats.totalRealRevenue.toLocaleString('en-IN')}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-4 lg:grid-cols-5">
+                    <div className="gold-border-surface rounded-xl p-4 sm:p-5">
                       <p className="text-xs text-[#a8a49c]">Total Registered Users</p>
                       <p className="font-mono-tabular mt-1.5 text-2xl font-bold">
                         {overviewStats.totalUsers}
                       </p>
                     </div>
-                    <div className="gold-border-surface rounded-xl p-5">
+                    <div className="gold-border-surface rounded-xl p-4 sm:p-5">
                       <p className="text-xs text-[#a8a49c]">Verified Users</p>
                       <p className="font-mono-tabular mt-1.5 text-2xl font-bold text-[#f3d27a]">
                         {overviewStats.verifiedCount}
                       </p>
                     </div>
-                    <div className="gold-border-surface rounded-xl p-5">
+                    <div className="gold-border-surface rounded-xl p-4 sm:p-5">
                       <p className="text-xs text-[#a8a49c]">Active Accounts</p>
                       <p className="font-mono-tabular mt-1.5 text-2xl font-bold">
                         {overviewStats.activeUsersCount}
                       </p>
                     </div>
-                    <div className="gold-border-surface rounded-xl p-5">
-                      <p className="text-xs text-[#a8a49c]">Total Simulated Tickets</p>
-                      <p className="font-mono-tabular mt-1.5 text-2xl font-bold">
-                        {overviewStats.totalTickets}
-                      </p>
-                    </div>
-                    <div className="gold-border-surface rounded-xl p-5">
-                      <p className="text-xs text-[#a8a49c]">Active Demonstration Draws</p>
+                    <div className="gold-border-surface rounded-xl p-4 sm:p-5">
+                      <p className="text-xs text-[#a8a49c]">Active Draws</p>
                       <p className="font-mono-tabular mt-1.5 text-2xl font-bold text-[#f3d27a]">
                         {overviewStats.activeDraws}
                       </p>
                     </div>
-                    <div className="gold-border-surface rounded-xl p-5">
-                      <p className="text-xs text-[#a8a49c]">Completed Demonstrations</p>
+                    <div className="gold-border-surface col-span-2 rounded-xl p-4 sm:col-span-1 sm:p-5">
+                      <p className="text-xs text-[#a8a49c]">Completed Draws</p>
                       <p className="font-mono-tabular mt-1.5 text-2xl font-bold">
                         {overviewStats.completedDraws}
                       </p>
+                    </div>
+                  </div>
+
+                  {/* Per-Draw Real Ticket Sales & Quick Booking Summary */}
+                  <div className="gold-border-surface rounded-2xl p-5 sm:p-6">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h2 className="font-display text-lg font-bold text-[#f3f1eb]">
+                          Real Ticket Purchases by Draw
+                        </h2>
+                        <p className="text-xs text-[#a8a49c]">
+                          Counts only real purchased tickets recorded in Firestore.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setActiveModule('draws')}
+                        className="rounded-lg border border-[#d4af37]/40 bg-[#d4af37]/10 px-3 py-1.5 text-xs font-semibold text-[#f3d27a] hover:bg-[#d4af37]/20"
+                      >
+                        Manage Booking &amp; Limits →
+                      </button>
+                    </div>
+
+                    <div className="mt-4 overflow-x-auto">
+                      <table className="w-full text-left text-xs">
+                        <thead className="border-b border-white/10 text-[#a8a49c]">
+                          <tr>
+                            <th className="py-2.5 pr-4">Draw</th>
+                            <th className="py-2.5 pr-4">Status</th>
+                            <th className="py-2.5 pr-4">Sold Today</th>
+                            <th className="py-2.5 pr-4">Sold Yesterday</th>
+                            <th className="py-2.5 pr-4">Real Total Sold</th>
+                            <th className="py-2.5">Max Limit</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/10">
+                          {draws.map((d) => {
+                            const ds = overviewStats.drawSalesMap[d.drawId] || {
+                              total: 0,
+                              today: 0,
+                              yesterday: 0,
+                              revenue: 0,
+                            };
+                            return (
+                              <tr key={d.drawId}>
+                                <td className="py-2.5 pr-4">
+                                  <p className="font-semibold text-[#f3f1eb]">{d.name}</p>
+                                  <p className="font-mono-tabular text-[11px] text-[#d4af37]">
+                                    {d.drawId}
+                                  </p>
+                                </td>
+                                <td className="py-2.5 pr-4">
+                                  <span
+                                    className={`rounded px-2 py-0.5 text-[10px] font-bold ${
+                                      d.status === 'ACTIVE'
+                                        ? 'border border-emerald-500/40 bg-emerald-950/40 text-emerald-300'
+                                        : 'border border-white/15 bg-white/5 text-[#c9c5bc]'
+                                    }`}
+                                  >
+                                    {d.status === 'ACTIVE' ? 'OPEN' : d.status}
+                                  </span>
+                                </td>
+                                <td className="font-mono-tabular py-2.5 pr-4 font-semibold text-emerald-300">
+                                  {ds.today}
+                                </td>
+                                <td className="font-mono-tabular py-2.5 pr-4 text-[#f3f1eb]">
+                                  {ds.yesterday}
+                                </td>
+                                <td className="font-mono-tabular py-2.5 pr-4 font-bold text-[#f3d27a]">
+                                  {ds.total} (₹{ds.revenue.toLocaleString('en-IN')})
+                                </td>
+                                <td className="font-mono-tabular py-2.5 text-[#c9c5bc]">
+                                  {d.maxEntries.toLocaleString('en-IN')}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
                     </div>
                   </div>
                 </section>
@@ -2025,17 +2298,19 @@ export default function SuperAdminPage() {
                         />
                       </div>
 
-                      {/* Draw Prize Image Upload or URL */}
+                      {/* Draw Prize Image Upload or URL (16:9 Ratio) */}
                       <div className="sm:col-span-2 rounded-xl border border-white/10 bg-black/40 p-4">
                         <label className="block text-xs font-medium text-[#d4d0c8]">
-                          Draw Prize Image (Upload File or Paste URL)
+                          Draw Prize Image (16:9 Aspect Ratio · Upload File or Paste URL)
                         </label>
                         <div className="mt-2 flex flex-col gap-3 sm:flex-row sm:items-center">
-                          <img
-                            src={drawForm.prizeImageUrl || '/images/prizes/chronometer.jpg'}
-                            alt="Prize preview"
-                            className="h-20 w-28 shrink-0 rounded-lg border border-[#d4af37]/40 object-cover"
-                          />
+                          <div className="aspect-video w-full shrink-0 overflow-hidden rounded-lg border border-[#d4af37]/40 bg-[#121216] sm:w-44">
+                            <img
+                              src={drawForm.prizeImageUrl || '/images/prizes/chronometer.jpg'}
+                              alt="Prize preview"
+                              className="h-full w-full object-cover"
+                            />
+                          </div>
                           <div className="flex-1 space-y-2">
                             <input
                               type="text"
@@ -2048,7 +2323,7 @@ export default function SuperAdminPage() {
                             />
                             <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#d4af37]/45 bg-[#d4af37]/10 px-3 py-1.5 text-xs font-semibold text-[#f3d27a] hover:bg-[#d4af37]/20">
                               <Camera className="h-3.5 w-3.5" />
-                              <span>Upload Prize Image from Device</span>
+                              <span>Upload 16:9 Prize Image from Device</span>
                               <input
                                 type="file"
                                 accept="image/*"
@@ -2083,106 +2358,183 @@ export default function SuperAdminPage() {
                   </div>
 
                   <div className="gold-border-surface rounded-2xl p-6">
-                    <h3 className="text-sm font-semibold">Existing Draws</h3>
-                    <div className="mt-4 space-y-3">
-                      {draws.map((d) => (
-                        <div
-                          key={d.drawId}
-                          className="flex flex-col justify-between gap-3 rounded-xl border border-white/10 bg-black/45 p-4 sm:flex-row sm:items-center"
-                        >
-                          <div>
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-mono-tabular text-xs text-[#f3d27a]">
-                                {d.drawId}
-                              </span>
-                              <span className="font-mono-tabular rounded border border-[#d4af37]/40 bg-[#d4af37]/10 px-2 py-0.5 text-[11px] font-bold text-[#f3d27a]">
-                                {formatTicketPrice(d.ticketPrice, d.currency)}
-                              </span>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-sm font-semibold">
+                          Existing Draws · Booking &amp; Ticket Limit Controls
+                        </h3>
+                        <p className="mt-0.5 text-xs text-[#a8a49c]">
+                          Stop or open booking anytime, view real sold tickets, and increase ticket
+                          limits directly from each draw card.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="mt-4 space-y-4">
+                      {draws.map((d) => {
+                        const ds = overviewStats.drawSalesMap[d.drawId] || {
+                          total: 0,
+                          today: 0,
+                          yesterday: 0,
+                          revenue: 0,
+                        };
+                        const draftLimit = limitEdits[d.drawId] ?? String(d.maxEntries);
+
+                        return (
+                          <div
+                            key={d.drawId}
+                            className="rounded-xl border border-white/10 bg-black/45 p-4 space-y-3"
+                          >
+                            <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
+                              <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
+                                <div className="aspect-video w-full shrink-0 overflow-hidden rounded-lg border border-[#d4af37]/30 bg-[#121216] sm:w-36">
+                                  <img
+                                    src={d.prizeImageUrl}
+                                    alt={d.prizeTitle}
+                                    referrerPolicy="no-referrer"
+                                    className="h-full w-full object-cover"
+                                  />
+                                </div>
+                                <div>
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-mono-tabular text-xs text-[#f3d27a]">
+                                      {d.drawId}
+                                    </span>
+                                    <span className="font-mono-tabular rounded border border-[#d4af37]/40 bg-[#d4af37]/10 px-2 py-0.5 text-[11px] font-bold text-[#f3d27a]">
+                                      {formatTicketPrice(d.ticketPrice, d.currency)}
+                                    </span>
+                                    <span
+                                      className={`rounded px-2 py-0.5 text-[10px] font-bold ${
+                                        d.status === 'ACTIVE'
+                                          ? 'border border-emerald-500/40 bg-emerald-950/40 text-emerald-300'
+                                          : 'border border-amber-500/40 bg-amber-950/40 text-amber-200'
+                                      }`}
+                                    >
+                                      {d.status === 'ACTIVE' ? 'BOOKING OPEN' : d.status}
+                                    </span>
+                                  </div>
+                                  <p className="mt-1 font-semibold text-[#f3f1eb]">{d.name}</p>
+                                  <p className="text-xs text-[#e6c25a]">{d.prizeTitle}</p>
+                                  <p className="font-mono-tabular mt-1 text-xs text-[#c9c5bc]">
+                                    Real Sold:{' '}
+                                    <strong className="text-emerald-300">{ds.total}</strong> (Today:{' '}
+                                    {ds.today} · Yesterday: {ds.yesterday}) · Max Limit:{' '}
+                                    <strong className="text-[#f3d27a]">
+                                      {d.maxEntries.toLocaleString('en-IN')}
+                                    </strong>
+                                  </p>
+                                  <p className="mt-0.5 text-[11px] text-[#8d8980]">
+                                    Closing: {formatDrawTiming(d.closingTime)} · Result:{' '}
+                                    {formatDrawTiming(d.finalResultTime)}
+                                  </p>
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-2">
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() => handleQuickToggleBooking(d)}
+                                  className={`min-h-[38px] rounded-lg border px-3.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-50 ${
+                                    d.status === 'ACTIVE'
+                                      ? 'border-red-500/45 bg-red-950/40 text-red-200 hover:bg-red-950/60'
+                                      : 'border-emerald-500/45 bg-emerald-950/40 text-emerald-200 hover:bg-emerald-950/60'
+                                  }`}
+                                >
+                                  {d.status === 'ACTIVE' ? 'Stop Booking' : 'Open Booking'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setDrawForm(d);
+                                    setEditingExistingDraw(true);
+                                  }}
+                                  className="min-h-[38px] rounded-lg border border-white/15 px-3 py-1.5 text-xs hover:border-[#d4af37]"
+                                >
+                                  Edit Full
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    setStatusMsg(null);
+                                    try {
+                                      await deleteDemonstrationDraw(
+                                        d.drawId,
+                                        user.uid,
+                                        user.email || '',
+                                      );
+                                      await refreshPlatformData();
+                                      setStatusMsg({
+                                        type: 'ok',
+                                        text: `Deleted draw ${d.drawId}.`,
+                                      });
+                                    } catch (err) {
+                                      setStatusMsg({
+                                        type: 'err',
+                                        text:
+                                          err instanceof Error
+                                            ? err.message
+                                            : 'Failed to delete draw.',
+                                      });
+                                    }
+                                  }}
+                                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-red-500/40 text-red-300 hover:bg-red-950/40"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
                             </div>
-                            <p className="mt-1 font-semibold text-[#f3f1eb]">{d.name}</p>
-                            <p className="text-xs text-[#e6c25a]">{d.prizeTitle}</p>
-                            <p className="font-mono-tabular mt-1 text-xs text-[#a8a49c]">
-                              {d.currentEntries.toLocaleString('en-US')} /{' '}
-                              {d.maxEntries.toLocaleString('en-US')} · {d.status} · Closing:{' '}
-                              {formatDrawTiming(d.closingTime)} · Result:{' '}
-                              {formatDrawTiming(d.finalResultTime)}
-                            </p>
+
+                            {/* Inline Ticket Limit Increase & Custom Limit Bar */}
+                            <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-white/10 pt-3">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="mr-1 text-[11px] font-medium text-[#a8a49c]">
+                                  Quick Increase Limit:
+                                </span>
+                                {[50, 100, 500, 1000].map((inc) => (
+                                  <button
+                                    key={inc}
+                                    type="button"
+                                    disabled={busy}
+                                    onClick={() =>
+                                      handleQuickUpdateDrawLimit(d, d.maxEntries + inc)
+                                    }
+                                    className="font-mono-tabular rounded-md border border-[#d4af37]/35 bg-[#d4af37]/10 px-2.5 py-1 text-[11px] font-semibold text-[#f3d27a] hover:bg-[#d4af37]/20 disabled:opacity-50"
+                                  >
+                                    +{inc}
+                                  </button>
+                                ))}
+                              </div>
+
+                              <div className="flex items-center gap-2">
+                                <input
+                                  type="number"
+                                  min={Math.max(3, d.currentEntries)}
+                                  value={draftLimit}
+                                  onChange={(e) =>
+                                    setLimitEdits((prev) => ({
+                                      ...prev,
+                                      [d.drawId]: e.target.value,
+                                    }))
+                                  }
+                                  aria-label={`Set ticket limit for ${d.name}`}
+                                  className="font-mono-tabular w-28 rounded-lg border border-white/15 bg-black/60 px-2.5 py-1.5 text-xs text-[#f3f1eb]"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  onClick={() =>
+                                    handleQuickUpdateDrawLimit(d, Number(draftLimit))
+                                  }
+                                  className="rounded-lg border border-[#d4af37]/50 bg-[#d4af37]/15 px-3 py-1.5 text-xs font-semibold text-[#f3d27a] hover:bg-[#d4af37]/25 disabled:opacity-50"
+                                >
+                                  Set Limit
+                                </button>
+                              </div>
+                            </div>
                           </div>
-                          <div className="flex flex-wrap items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setDrawForm(d);
-                                setEditingExistingDraw(true);
-                              }}
-                              className="rounded-lg border border-white/15 px-3 py-1.5 text-xs hover:border-[#d4af37]"
-                            >
-                              Edit
-                            </button>
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                setStatusMsg(null);
-                                try {
-                                  await saveDemonstrationDraw(
-                                    {
-                                      ...d,
-                                      status: d.status === 'ACTIVE' ? 'LOCKED' : 'ACTIVE',
-                                      ...(d.status === 'ACTIVE'
-                                        ? { countdownEndsAtMs: Date.now() + 2 * 60 * 60 * 1000 }
-                                        : {}),
-                                    },
-                                    user.uid,
-                                    user.email || '',
-                                    false,
-                                  );
-                                  await refreshPlatformData();
-                                  setStatusMsg({
-                                    type: 'ok',
-                                    text: `Updated draw ${d.drawId} status.`,
-                                  });
-                                } catch (err) {
-                                  setStatusMsg({
-                                    type: 'err',
-                                    text:
-                                      err instanceof Error
-                                        ? err.message
-                                        : 'Failed to update draw status.',
-                                  });
-                                }
-                              }}
-                              className="min-h-[36px] rounded-lg border border-[#d4af37]/40 px-3 py-1.5 text-xs text-[#f3d27a]"
-                            >
-                              {d.status === 'ACTIVE' ? 'Lock & Start 2h' : 'Activate'}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={async () => {
-                                setStatusMsg(null);
-                                try {
-                                  await deleteDemonstrationDraw(d.drawId, user.uid, user.email || '');
-                                  await refreshPlatformData();
-                                  setStatusMsg({
-                                    type: 'ok',
-                                    text: `Deleted draw ${d.drawId}.`,
-                                  });
-                                } catch (err) {
-                                  setStatusMsg({
-                                    type: 'err',
-                                    text:
-                                      err instanceof Error
-                                        ? err.message
-                                        : 'Failed to delete draw.',
-                                  });
-                                }
-                              }}
-                              className="flex h-9 w-9 items-center justify-center rounded-lg border border-red-500/40 text-red-300 hover:bg-red-950/40"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 </section>
@@ -2499,11 +2851,13 @@ export default function SuperAdminPage() {
                   <div className="mt-5 grid grid-cols-1 gap-5 md:grid-cols-3">
                     {draws.map((d) => (
                       <div key={d.drawId} className="rounded-xl border border-white/10 bg-black/45 p-4">
-                        <img
-                          src={d.prizeImageUrl}
-                          alt={d.prizeTitle}
-                          className="aspect-[4/3] w-full rounded-lg object-cover"
-                        />
+                        <div className="aspect-video w-full overflow-hidden rounded-lg bg-[#121216]">
+                          <img
+                            src={d.prizeImageUrl}
+                            alt={d.prizeTitle}
+                            className="h-full w-full object-cover"
+                          />
+                        </div>
                         <p className="mt-3 text-sm font-semibold text-[#f3f1eb]">{d.prizeTitle}</p>
                         <p className="mt-1 text-xs text-[#a8a49c]">{d.prizeDescription}</p>
                         <button

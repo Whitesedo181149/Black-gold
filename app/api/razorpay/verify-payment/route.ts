@@ -113,7 +113,6 @@ export async function POST(req: NextRequest) {
     const expectedCurrency = (drawJson.fields?.currency?.stringValue || 'INR')
       .trim()
       .toUpperCase();
-    const expectedAmountSubunits = Math.round(expectedPrice * 100);
 
     const rzpOrder = (await rzpOrderRes.json()) as {
       id?: string;
@@ -129,6 +128,9 @@ export async function POST(req: NextRequest) {
       currency?: string;
       method?: string;
     };
+
+    const orderQuantity = Math.max(1, Math.min(10, Math.floor(Number(rzpOrder.notes?.quantity || 1))));
+    const expectedAmountSubunits = Math.round(expectedPrice * orderQuantity * 100);
 
     if (
       rzpOrder.notes?.drawId !== drawId ||
@@ -152,7 +154,7 @@ export async function POST(req: NextRequest) {
     const paidCurrency = (rzpPayment.currency || 'INR').toUpperCase();
     if (paidSubunits < expectedAmountSubunits || paidCurrency !== expectedCurrency) {
       return NextResponse.json(
-        { error: 'Paid amount or currency does not match the ticket price.' },
+        { error: 'Paid amount or currency does not match the ticket total.' },
         { status: 400 },
       );
     }
@@ -167,6 +169,7 @@ export async function POST(req: NextRequest) {
       method: methodLabel,
       amountPaid: paidSubunits / 100,
       currency: paidCurrency,
+      quantity: orderQuantity,
     });
   } catch (err) {
     if (err instanceof FirebaseTokenError) {

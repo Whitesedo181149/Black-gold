@@ -51,6 +51,7 @@ export async function compressImageFile(
   maxDimension = 256,
   quality = 0.82,
   maxLength = 90000,
+  targetAspectRatio?: number,
 ): Promise<string> {
   if (!file.type.startsWith('image/')) {
     throw new Error('Please select a valid image file (PNG, JPG, or WEBP).');
@@ -70,9 +71,32 @@ export async function compressImageFile(
     image.src = dataUrl;
   });
 
-  const scale = Math.min(1, maxDimension / Math.max(img.width || 1, img.height || 1));
-  const targetW = Math.max(1, Math.round((img.width || maxDimension) * scale));
-  const targetH = Math.max(1, Math.round((img.height || maxDimension) * scale));
+  const srcW = img.width || maxDimension;
+  const srcH = img.height || maxDimension;
+
+  let targetW: number;
+  let targetH: number;
+  let sx = 0;
+  let sy = 0;
+  let sWidth = srcW;
+  let sHeight = srcH;
+
+  if (targetAspectRatio && targetAspectRatio > 0) {
+    targetW = maxDimension;
+    targetH = Math.max(1, Math.round(maxDimension / targetAspectRatio));
+    const srcAspect = srcW / srcH;
+    if (srcAspect > targetAspectRatio) {
+      sWidth = Math.round(srcH * targetAspectRatio);
+      sx = Math.max(0, Math.round((srcW - sWidth) / 2));
+    } else if (srcAspect < targetAspectRatio) {
+      sHeight = Math.round(srcW / targetAspectRatio);
+      sy = Math.max(0, Math.round((srcH - sHeight) / 2));
+    }
+  } else {
+    const scale = Math.min(1, maxDimension / Math.max(srcW, srcH));
+    targetW = Math.max(1, Math.round(srcW * scale));
+    targetH = Math.max(1, Math.round(srcH * scale));
+  }
 
   const canvas = document.createElement('canvas');
   canvas.width = targetW;
@@ -84,7 +108,7 @@ export async function compressImageFile(
 
   ctx.fillStyle = '#09090b';
   ctx.fillRect(0, 0, targetW, targetH);
-  ctx.drawImage(img, 0, 0, targetW, targetH);
+  ctx.drawImage(img, sx, sy, sWidth, sHeight, 0, 0, targetW, targetH);
 
   let currentQuality = quality;
   let output = canvas.toDataURL('image/jpeg', currentQuality);

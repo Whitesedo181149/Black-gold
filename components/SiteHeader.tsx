@@ -106,13 +106,22 @@ export function SiteHeader() {
               </span>
             </Link>
           ) : (
-            <button
-              type="button"
-              onClick={() => openAuthModal('signin')}
-              className="gold-cta-btn min-h-[40px] rounded-lg px-3.5 py-2 text-xs font-semibold whitespace-nowrap shrink-0 sm:px-4"
-            >
-              Sign In
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => openAuthModal('signin')}
+                className="min-h-[40px] rounded-lg border border-[#d4af37]/45 bg-black/50 px-3 py-2 text-xs font-semibold text-[#f3d27a] transition-colors hover:border-[#d4af37] hover:bg-[#d4af37]/10 whitespace-nowrap shrink-0 sm:px-3.5"
+              >
+                Log In
+              </button>
+              <button
+                type="button"
+                onClick={() => openAuthModal('register')}
+                className="gold-cta-btn min-h-[40px] rounded-lg px-3 py-2 text-xs font-semibold whitespace-nowrap shrink-0 sm:px-4"
+              >
+                Sign Up
+              </button>
+            </div>
           )}
 
           <button
@@ -148,7 +157,7 @@ export function SiteHeader() {
                 </Link>
               );
             })}
-            {user && (
+            {user ? (
               <Link
                 href="/dashboard"
                 onClick={() => setMobileOpen(false)}
@@ -156,6 +165,29 @@ export function SiteHeader() {
               >
                 User Dashboard
               </Link>
+            ) : (
+              <div className="mt-2 grid grid-cols-2 gap-2 border-t border-white/10 pt-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileOpen(false);
+                    openAuthModal('signin');
+                  }}
+                  className="min-h-[44px] rounded-lg border border-[#d4af37]/45 bg-black/50 px-3 py-2 text-xs font-semibold text-[#f3d27a]"
+                >
+                  Log In
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileOpen(false);
+                    openAuthModal('register');
+                  }}
+                  className="gold-cta-btn min-h-[44px] rounded-lg px-3 py-2 text-xs font-semibold"
+                >
+                  Sign Up
+                </button>
+              </div>
             )}
           </div>
         </div>

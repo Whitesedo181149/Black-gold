@@ -61,13 +61,12 @@ export function HomeClient() {
   }, [draws, drawFilter]);
 
   const stats = useMemo(() => {
-    const totalEntries = draws.reduce((acc, d) => acc + (d.currentEntries || 0), 0);
     const activeCount = draws.filter((d) => d.status === 'ACTIVE').length;
     const completedCount = draws.filter((d) => d.status === 'COMPLETED').length;
     const pendingCount = draws.filter(
       (d) => d.status === 'RESULT_PENDING' || d.status === 'FULL' || d.status === 'LOCKED',
     ).length;
-    return { totalEntries, activeCount, completedCount, pendingCount };
+    return { activeCount, completedCount, pendingCount };
   }, [draws]);
 
   // Group homepage-visible winners by drawId (with 1st/2nd/3rd sorted in order)
@@ -135,14 +134,19 @@ export function HomeClient() {
         uid={user?.uid ?? null}
         displayName={publicUser?.displayName || user?.displayName || 'Participant'}
         onClose={() => setCheckoutDraw(null)}
-        onPurchased={async (ticket, drawClosedAutomatically) => {
+        onPurchased={async (ticket, drawClosedAutomatically, allTickets) => {
           setCheckoutDraw(null);
           setIssuedTicket(ticket);
+          const count = allTickets?.length || 1;
+          const ticketLabel =
+            count > 1
+              ? `${count} tickets (${allTickets![0].ticketId} – ${allTickets![count - 1].ticketId})`
+              : `Ticket ${ticket.ticketId}`;
           setActionMessage({
             type: 'ok',
             text: drawClosedAutomatically
-              ? `Ticket ${ticket.ticketId} purchased! Draw reached 100% capacity and automatically started the 2-hour verification countdown.`
-              : `Ticket ${ticket.ticketId} purchased and generated for ${ticket.drawName}.`,
+              ? `${ticketLabel} purchased! Draw reached capacity and started the 2-hour verification countdown.`
+              : `${ticketLabel} purchased and generated for ${ticket.drawName}.`,
           });
           await refreshPlatformData();
         }}
@@ -310,14 +314,8 @@ export function HomeClient() {
             </div>
           </div>
 
-          {/* 4-Column Participation Statistics Bar */}
-          <div className="mt-8 grid grid-cols-2 gap-3 sm:mt-12 sm:gap-4 lg:grid-cols-4">
-            <div className="gold-border-surface rounded-xl p-3.5 sm:p-5">
-              <p className="text-[11px] text-[#a8a49c] sm:text-xs">Total Ticket Entries</p>
-              <p className="font-mono-tabular mt-1 text-xl font-bold text-[#f3f1eb] sm:mt-1.5 sm:text-2xl">
-                {stats.totalEntries.toLocaleString('en-US')}
-              </p>
-            </div>
+          {/* 3-Column Draw Status Summary Bar (Total Ticket Entries Reserved for Admin Only) */}
+          <div className="mt-8 grid grid-cols-1 gap-3 sm:mt-12 sm:grid-cols-3 sm:gap-4">
             <div className="gold-border-surface rounded-xl p-3.5 sm:p-5">
               <p className="text-[11px] text-[#a8a49c] sm:text-xs">Active Draws</p>
               <p className="font-mono-tabular mt-1 text-xl font-bold text-[#f3d27a] sm:mt-1.5 sm:text-2xl">
@@ -391,7 +389,6 @@ export function HomeClient() {
           <div className="mt-8 grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
             {filteredDraws.map((draw) => {
               const remaining = Math.max(0, draw.maxEntries - draw.currentEntries);
-              const pct = Math.min(100, Math.round((draw.currentEntries / draw.maxEntries) * 100));
               const priceText = formatTicketPrice(draw.ticketPrice, draw.currency);
 
               return (
@@ -399,7 +396,7 @@ export function HomeClient() {
                   key={draw.drawId}
                   className="gold-border-surface flex flex-col overflow-hidden rounded-2xl"
                 >
-                  <div className="relative aspect-[4/3] w-full overflow-hidden bg-[#121216]">
+                  <div className="relative aspect-video w-full overflow-hidden bg-[#121216]">
                     <img
                       src={draw.prizeImageUrl}
                       alt={draw.prizeTitle}
@@ -440,27 +437,11 @@ export function HomeClient() {
                           {formatDrawTiming(draw.finalResultTime)}
                         </span>
                       </div>
-                    </div>
-
-                    <div className="mt-4 space-y-2 border-t border-white/10 pt-4">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="text-[#a8a49c]">Draw Capacity</span>
-                        <span className="font-mono-tabular font-semibold text-[#f3f1eb]">
-                          {draw.currentEntries.toLocaleString('en-US')} /{' '}
-                          {draw.maxEntries.toLocaleString('en-US')}
+                      <div className="flex items-center justify-between gap-2 border-t border-white/10 pt-1.5">
+                        <span className="text-[#8d8980]">Booking Limit:</span>
+                        <span className="font-semibold text-[#f3d27a]">
+                          Max 10 tickets per user
                         </span>
-                      </div>
-                      <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
-                        <div
-                          className="h-full rounded-full bg-gradient-to-r from-[#a87f17] via-[#d4af37] to-[#f8e59d] transition-all duration-300"
-                          style={{ width: `${pct}%` }}
-                        />
-                      </div>
-                      <div className="flex items-center justify-between text-[11px] text-[#8d8980]">
-                        <span className="font-mono-tabular">
-                          {remaining.toLocaleString('en-US')} remaining
-                        </span>
-                        <span className="font-mono-tabular">{pct}% filled</span>
                       </div>
                     </div>
 

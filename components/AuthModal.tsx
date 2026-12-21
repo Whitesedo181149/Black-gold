@@ -39,7 +39,8 @@ type ModalScreen =
   | 'verify'
   | 'verified_success'
   | 'profile'
-  | 'bank';
+  | 'bank'
+  | 'loading';
 
 const BANK_SKIP_EVENT = 'bg-bank-skip-change';
 
@@ -73,6 +74,12 @@ function clearBankSetupSkipped(uid?: string | null): void {
 }
 
 export function AuthModal() {
+  const { authModalOpen } = usePlatform();
+  if (!authModalOpen) return null;
+  return <AuthModalContent />;
+}
+
+function AuthModalContent() {
   const {
     user,
     isEmailVerified,
@@ -148,11 +155,11 @@ export function AuthModal() {
         : 'signin'
     : !isEmailVerified
       ? 'verify'
-      : !publicUser?.isAdultConfirmed
-        ? 'profile'
-        : !privateProfile?.bankAccountNumber && !hasSkippedBankSetup(user.uid)
-          ? 'bank'
-          : 'profile';
+      : !publicUser
+        ? 'loading'
+        : !publicUser.isAdultConfirmed
+          ? 'profile'
+          : 'signin';
 
   const screen = screenOverride ?? derivedScreen;
 
@@ -242,7 +249,24 @@ export function AuthModal() {
     return mins > 0 ? `${mins}m ${String(secs).padStart(2, '0')}s` : `${secs}s`;
   };
 
-  if (!authModalOpen) return null;
+  useEffect(() => {
+    // If an already-verified returning user opens or completes sign-in, close cleanly without re-asking details
+    if (
+      user &&
+      isEmailVerified &&
+      publicUser?.isAdultConfirmed &&
+      screenOverride !== 'bank' &&
+      screenOverride !== 'verified_success'
+    ) {
+      closeAuthModal();
+    }
+  }, [
+    user,
+    isEmailVerified,
+    publicUser?.isAdultConfirmed,
+    screenOverride,
+    closeAuthModal,
+  ]);
 
   const handleClose = () => {
     setError('');
@@ -271,10 +295,8 @@ export function AuthModal() {
           true,
           signedIn.photoURL ?? undefined,
         );
-        if (!docs.publicUser.isAdultConfirmed || !docs.privateProfile.termsAccepted) {
+        if (!docs.publicUser.isAdultConfirmed) {
           setScreenOverride('profile');
-        } else if (!docs.privateProfile.bankAccountNumber && !hasSkippedBankSetup(signedIn.uid)) {
-          setScreenOverride('bank');
         } else {
           handleClose();
         }
@@ -344,10 +366,8 @@ export function AuthModal() {
           true,
           signedIn.photoURL ?? undefined,
         );
-        if (!docs.publicUser.isAdultConfirmed || !docs.privateProfile.termsAccepted) {
+        if (!docs.publicUser.isAdultConfirmed) {
           setScreenOverride('profile');
-        } else if (!docs.privateProfile.bankAccountNumber && !hasSkippedBankSetup(signedIn.uid)) {
-          setScreenOverride('bank');
         } else {
           handleClose();
         }
@@ -611,11 +631,17 @@ export function AuthModal() {
   const activeStepIndex =
     screen === 'signin' || screen === 'register' || screen === 'forgot'
       ? 1
-      : screen === 'verify' || screen === 'verified_success'
+      : screen === 'verify' || screen === 'verified_success' || screen === 'loading'
         ? 2
         : screen === 'profile'
           ? 3
           : 4;
+
+  // Guard against showing onboarding to already-verified returning users
+  const isReturningVerifiedUser = Boolean(user && isEmailVerified && publicUser?.isAdultConfirmed);
+  if (isReturningVerifiedUser && screen !== 'bank' && screen !== 'verified_success') {
+    return null;
+  }
 
   return (
     <AnimatePresence>
@@ -701,24 +727,43 @@ export function AuthModal() {
             </div>
           )}
 
-          {/* SCREEN: SIGN IN */}
+          {/* LOADING ACCOUNT STATUS */}
+          {screen === 'loading' && (
+            <div className="mt-6 rounded-xl border border-white/10 bg-black/45 p-6 text-center text-xs text-[#c9c5bc]">
+              Loading your verified participant profile...
+            </div>
+          )}
+
+          {/* SECTION 1: LOG IN (EXISTING USERS) */}
           {screen === 'signin' && (
             <div className="mt-5 space-y-4">
-              <div className="grid grid-cols-2 rounded-xl border border-white/10 bg-black/50 p-1 text-xs font-semibold">
+              <div className="grid grid-cols-2 gap-1.5 rounded-xl border border-white/10 bg-black/55 p-1 text-xs font-semibold">
                 <button
                   type="button"
                   onClick={() => switchScreen('signin')}
-                  className="rounded-lg bg-[#d4af37] py-2 text-[#09090b]"
+                  className="rounded-lg bg-[#d4af37] py-2.5 text-[#09090b] shadow"
                 >
-                  Sign In
+                  Log In Section
                 </button>
                 <button
                   type="button"
                   onClick={() => switchScreen('register')}
-                  className="rounded-lg py-2 text-[#c9c5bc] hover:text-white"
+                  className="rounded-lg py-2.5 text-[#c9c5bc] transition-colors hover:bg-white/5 hover:text-white"
                 >
-                  Create Account
+                  Sign Up Section
                 </button>
+              </div>
+
+              <div className="rounded-xl border border-[#d4af37]/30 bg-[#d4af37]/5 px-4 py-3">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-[#e6c25a]">
+                  Existing Member Login
+                </p>
+                <h3 className="font-display mt-0.5 text-base font-bold text-[#f3f1eb]">
+                  Log In to Your Account
+                </h3>
+                <p className="mt-0.5 text-[11px] text-[#a8a49c]">
+                  Verified members go straight to their account — no repeat detail entry needed.
+                </p>
               </div>
 
               <form onSubmit={onEmailLoginSubmit} className="space-y-3.5">
@@ -795,8 +840,8 @@ export function AuthModal() {
                     {isLoginLockedNow
                       ? `Locked · Try again in ${formatCountdown(activeLockRemainingMs)}`
                       : busy
-                        ? 'Signing In...'
-                        : 'Sign In with Email'}
+                        ? 'Logging In...'
+                        : 'Log In with Email'}
                   </span>
                 </button>
               </form>
@@ -813,34 +858,52 @@ export function AuthModal() {
                 onClick={onGoogleClick}
                 className="flex min-h-[44px] w-full items-center justify-center gap-2.5 rounded-xl border border-[#d4af37]/40 bg-black/40 px-5 py-2.5 text-sm font-semibold text-[#f3f1eb] transition-colors hover:border-[#d4af37] hover:text-[#f3d27a] disabled:opacity-60"
               >
-                <span>Continue with Google</span>
+                <span>Log In with Google</span>
               </button>
 
               <p className="text-center text-xs text-[#a8a49c]">
-                18+ only. Participation is completely voluntary at your own thought, understanding,
-                and choice — no compulsion.
+                Don&apos;t have an account?{' '}
+                <button
+                  type="button"
+                  onClick={() => switchScreen('register')}
+                  className="font-semibold text-[#f3d27a] underline hover:text-white"
+                >
+                  Go to Sign Up Section
+                </button>
               </p>
             </div>
           )}
 
-          {/* SCREEN: REGISTER */}
+          {/* SECTION 2: SIGN UP (NEW ACCOUNT REGISTRATION) */}
           {screen === 'register' && (
             <div className="mt-5 space-y-4">
-              <div className="grid grid-cols-2 rounded-xl border border-white/10 bg-black/50 p-1 text-xs font-semibold">
+              <div className="grid grid-cols-2 gap-1.5 rounded-xl border border-white/10 bg-black/55 p-1 text-xs font-semibold">
                 <button
                   type="button"
                   onClick={() => switchScreen('signin')}
-                  className="rounded-lg py-2 text-[#c9c5bc] hover:text-white"
+                  className="rounded-lg py-2.5 text-[#c9c5bc] transition-colors hover:bg-white/5 hover:text-white"
                 >
-                  Sign In
+                  Log In Section
                 </button>
                 <button
                   type="button"
                   onClick={() => switchScreen('register')}
-                  className="rounded-lg bg-[#d4af37] py-2 text-[#09090b]"
+                  className="rounded-lg bg-[#d4af37] py-2.5 text-[#09090b] shadow"
                 >
-                  Create Account
+                  Sign Up Section
                 </button>
+              </div>
+
+              <div className="rounded-xl border border-[#d4af37]/30 bg-[#d4af37]/5 px-4 py-3">
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-[#e6c25a]">
+                  New Account Registration
+                </p>
+                <h3 className="font-display mt-0.5 text-base font-bold text-[#f3f1eb]">
+                  Create a New Account
+                </h3>
+                <p className="mt-0.5 text-[11px] text-[#a8a49c]">
+                  Register once, verify your email, and enter draws up to 10 tickets per draw.
+                </p>
               </div>
 
               <form onSubmit={onRegisterSubmit} className="space-y-3">
@@ -957,12 +1020,34 @@ export function AuthModal() {
                   disabled={busy || !acceptedTerms}
                   className="gold-cta-btn mt-1 min-h-[44px] w-full rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-50"
                 >
-                  {busy ? 'Creating Account...' : 'Register & Send Verification Email'}
+                  {busy ? 'Creating Account...' : 'Sign Up & Send Verification Email'}
                 </button>
               </form>
 
+              <div className="flex items-center gap-3 text-[11px] text-[#8d8980]">
+                <span className="h-px flex-1 bg-white/10" />
+                <span>OR</span>
+                <span className="h-px flex-1 bg-white/10" />
+              </div>
+
+              <button
+                type="button"
+                disabled={busy}
+                onClick={onGoogleClick}
+                className="flex min-h-[44px] w-full items-center justify-center gap-2.5 rounded-xl border border-[#d4af37]/40 bg-black/40 px-5 py-2.5 text-sm font-semibold text-[#f3f1eb] transition-colors hover:border-[#d4af37] hover:text-[#f3d27a] disabled:opacity-60"
+              >
+                <span>Sign Up with Google</span>
+              </button>
+
               <p className="text-center text-xs text-[#a8a49c]">
-                A genuine Firebase email verification link will be sent to your email address.
+                Already have an account?{' '}
+                <button
+                  type="button"
+                  onClick={() => switchScreen('signin')}
+                  className="font-semibold text-[#f3d27a] underline hover:text-white"
+                >
+                  Go to Log In Section
+                </button>
               </p>
             </div>
           )}
@@ -1097,10 +1182,16 @@ export function AuthModal() {
 
               <button
                 type="button"
-                onClick={() => switchScreen('profile')}
+                onClick={() => {
+                  if (publicUser?.isAdultConfirmed) {
+                    handleClose();
+                  } else {
+                    switchScreen('profile');
+                  }
+                }}
                 className="gold-cta-btn w-full rounded-xl px-5 py-3 text-sm font-semibold"
               >
-                Continue to 18+ Profile
+                {publicUser?.isAdultConfirmed ? 'Continue to BLACK GOLD' : 'Continue to 18+ Profile'}
               </button>
             </div>
           )}

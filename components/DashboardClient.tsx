@@ -449,15 +449,23 @@ export default function UserDashboardPage() {
         draw={checkoutDraw}
         uid={user?.uid ?? null}
         displayName={publicUser?.displayName || user?.displayName || 'Participant'}
+        existingDrawTicketCount={
+          checkoutDraw ? tickets.filter((t) => t.drawId === checkoutDraw.drawId).length : 0
+        }
         onClose={() => setCheckoutDraw(null)}
-        onPurchased={async (ticket, drawClosedAutomatically) => {
+        onPurchased={async (ticket, drawClosedAutomatically, allTickets) => {
           setCheckoutDraw(null);
           setSelectedTicket(ticket);
+          const count = allTickets?.length || 1;
+          const ticketLabel =
+            count > 1
+              ? `${count} tickets (${allTickets![0].ticketId} – ${allTickets![count - 1].ticketId})`
+              : `Ticket ${ticket.ticketId}`;
           setFeedback({
             type: 'ok',
             text: drawClosedAutomatically
-              ? `Ticket ${ticket.ticketId} purchased! Capacity reached 100% — 2-hour verification countdown started.`
-              : `Ticket ${ticket.ticketId} purchased and generated for ${ticket.drawName}.`,
+              ? `${ticketLabel} purchased! Capacity reached — 2-hour verification countdown started.`
+              : `${ticketLabel} purchased and generated for ${ticket.drawName}.`,
           });
           await Promise.all([loadDashboardData(), refreshPlatformData()]);
         }}
@@ -481,16 +489,25 @@ export default function UserDashboardPage() {
               Participant Sign-In Required
             </h1>
             <p className="mt-3 text-sm text-[#a8a49c]">
-              Sign in or register, verify your email address via Firebase Authentication, and confirm
-              18+ adult eligibility to access your BLACK GOLD Dashboard and tickets.
+              Log in to your verified account or sign up as a new participant to access your BLACK
+              GOLD Dashboard and tickets.
             </p>
-            <button
-              type="button"
-              onClick={() => openAuthModal('signin')}
-              className="gold-cta-btn mt-6 rounded-xl px-6 py-3 text-sm font-semibold"
-            >
-              Sign In / Register
-            </button>
+            <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+              <button
+                type="button"
+                onClick={() => openAuthModal('signin')}
+                className="rounded-xl border border-[#d4af37]/50 bg-black/50 px-6 py-3 text-sm font-semibold text-[#f3d27a] hover:bg-[#d4af37]/10"
+              >
+                Log In
+              </button>
+              <button
+                type="button"
+                onClick={() => openAuthModal('register')}
+                className="gold-cta-btn rounded-xl px-6 py-3 text-sm font-semibold"
+              >
+                Sign Up
+              </button>
+            </div>
           </div>
         ) : !isEmailVerified ? (
           <div className="gold-border-surface mx-auto max-w-xl rounded-2xl p-8 text-center sm:p-10">
@@ -1032,92 +1049,115 @@ export default function UserDashboardPage() {
                 <section className="grid grid-cols-1 gap-5 md:grid-cols-2">
                   {draws.map((d) => {
                     const remaining = Math.max(0, d.maxEntries - d.currentEntries);
-                    const pct = Math.min(100, Math.round((d.currentEntries / d.maxEntries) * 100));
-                    const alreadyEntered = tickets.some((t) => t.drawId === d.drawId);
+                    const userDrawTicketCount = tickets.filter((t) => t.drawId === d.drawId).length;
+                    const userPct = Math.min(100, Math.round((userDrawTicketCount / 10) * 100));
+                    const reachedUserMax = userDrawTicketCount >= 10;
+
                     return (
-                      <div key={d.drawId} className="gold-border-surface rounded-2xl p-6">
-                        <div className="flex items-center justify-between text-xs">
-                          <span className="font-mono-tabular text-[#d4af37]">{d.drawId}</span>
-                          <span className="font-mono-tabular rounded-md border border-[#d4af37]/40 bg-[#d4af37]/10 px-2.5 py-0.5 font-bold text-[#f3d27a]">
+                      <div
+                        key={d.drawId}
+                        className="gold-border-surface overflow-hidden rounded-2xl"
+                      >
+                        <div className="relative aspect-video w-full overflow-hidden bg-[#121216]">
+                          <img
+                            src={d.prizeImageUrl}
+                            alt={d.prizeTitle}
+                            referrerPolicy="no-referrer"
+                            className="h-full w-full object-cover"
+                          />
+                          <div className="absolute inset-0 bg-gradient-to-t from-[#09090b] via-black/25 to-transparent" />
+                          <span className="font-mono-tabular absolute top-3 right-3 rounded-md border border-[#d4af37]/50 bg-black/80 px-2.5 py-1 text-xs font-bold text-[#f3d27a]">
                             {formatTicketPrice(d.ticketPrice, d.currency)}
                           </span>
-                        </div>
-                        <h3 className="font-display mt-2 text-lg font-bold text-[#f3f1eb]">
-                          {d.name}
-                        </h3>
-                        <p className="mt-1 text-xs font-medium text-[#e6c25a]">{d.prizeTitle}</p>
-                        <p className="mt-2 text-xs text-[#a8a49c]">{d.prizeDescription}</p>
-
-                        <div className="mt-3 grid grid-cols-1 gap-1.5 rounded-lg border border-white/10 bg-black/40 p-2.5 text-[11px] text-[#c9c5bc]">
-                          <div className="flex items-center justify-between">
-                            <span className="flex items-center gap-1 text-[#8d8980]">
-                              <Clock className="h-3 w-3 text-[#d4af37]" />
-                              Closing:
-                            </span>
-                            <span>{formatDrawTiming(d.closingTime)}</span>
-                          </div>
-                          <div className="flex items-center justify-between">
-                            <span className="flex items-center gap-1 text-[#8d8980]">
-                              <Trophy className="h-3 w-3 text-[#d4af37]" />
-                              Final Result:
-                            </span>
-                            <span>{formatDrawTiming(d.finalResultTime)}</span>
-                          </div>
+                          <span className="font-mono-tabular absolute bottom-3 left-4 text-xs text-[#d4af37]">
+                            {d.drawId}
+                          </span>
                         </div>
 
-                        <div className="mt-4 space-y-1.5">
-                          <div className="flex justify-between text-xs">
-                            <span className="text-[#a8a49c]">Ticket Entries</span>
-                            <span className="font-mono-tabular text-[#f3f1eb]">
-                              {d.currentEntries.toLocaleString('en-US')} / {d.maxEntries.toLocaleString('en-US')}
-                            </span>
-                          </div>
-                          <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
-                            <div
-                              className="h-full bg-[#d4af37]"
-                              style={{ width: `${pct}%` }}
-                            />
-                          </div>
-                          <p className="font-mono-tabular text-[11px] text-[#8d8980]">
-                            {remaining.toLocaleString('en-US')} slots remaining
-                          </p>
-                        </div>
+                        <div className="p-5 sm:p-6">
+                          <h3 className="font-display text-lg font-bold text-[#f3f1eb]">
+                            {d.name}
+                          </h3>
+                          <p className="mt-1 text-xs font-medium text-[#e6c25a]">{d.prizeTitle}</p>
+                          <p className="mt-2 text-xs text-[#a8a49c]">{d.prizeDescription}</p>
 
-                        {d.countdownEndsAtMs && d.status !== 'COMPLETED' && (
-                          <div className="mt-3 rounded-lg border border-white/10 bg-black/40 px-3 py-2">
-                            <CountdownClock
-                              targetMs={d.countdownEndsAtMs}
-                              label={
-                                d.status === 'RESULT_PENDING'
-                                  ? '2h Verification Lock'
-                                  : 'Window Countdown'
-                              }
-                            />
-                          </div>
-                        )}
-
-                        <div className="mt-5">
-                          {alreadyEntered ? (
-                            <div className="flex items-center gap-2 text-xs font-semibold text-emerald-400">
-                              <CheckCircle2 className="h-4 w-4" />
-                              <span>Ticket Confirmed</span>
-                            </div>
-                          ) : d.status === 'ACTIVE' && remaining > 0 ? (
-                            <button
-                              type="button"
-                              onClick={() => handleOpenBuyCheckout(d)}
-                              className="gold-cta-btn flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold"
-                            >
-                              <Ticket className="h-4 w-4" />
-                              <span>
-                                Buy Ticket · {formatTicketPrice(d.ticketPrice, d.currency)}
+                          <div className="mt-3 grid grid-cols-1 gap-1.5 rounded-lg border border-white/10 bg-black/40 p-2.5 text-[11px] text-[#c9c5bc]">
+                            <div className="flex items-center justify-between">
+                              <span className="flex items-center gap-1 text-[#8d8980]">
+                                <Clock className="h-3 w-3 text-[#d4af37]" />
+                                Closing:
                               </span>
-                            </button>
-                          ) : (
-                            <p className="text-xs text-[#a8a49c]">
-                              Draw is currently {d.status}.
+                              <span>{formatDrawTiming(d.closingTime)}</span>
+                            </div>
+                            <div className="flex items-center justify-between">
+                              <span className="flex items-center gap-1 text-[#8d8980]">
+                                <Trophy className="h-3 w-3 text-[#d4af37]" />
+                                Final Result:
+                              </span>
+                              <span>{formatDrawTiming(d.finalResultTime)}</span>
+                            </div>
+                          </div>
+
+                          <div className="mt-4 space-y-1.5">
+                            <div className="flex justify-between text-xs">
+                              <span className="text-[#a8a49c]">My Tickets in This Draw</span>
+                              <span className="font-mono-tabular text-[#f3d27a]">
+                                {userDrawTicketCount} / 10 max
+                              </span>
+                            </div>
+                            <div className="h-2 w-full overflow-hidden rounded-full bg-white/10">
+                              <div
+                                className="h-full bg-[#d4af37] transition-all duration-300"
+                                style={{ width: `${userPct}%` }}
+                              />
+                            </div>
+                            <p className="text-[11px] text-[#8d8980]">
+                              {d.status === 'ACTIVE' && remaining > 0
+                                ? reachedUserMax
+                                  ? 'Maximum 10 tickets per user reached'
+                                  : `Booking Open · Up to ${10 - userDrawTicketCount} more ticket(s) allowed`
+                                : `Status: ${d.status}`}
                             </p>
+                          </div>
+
+                          {d.countdownEndsAtMs && d.status !== 'COMPLETED' && (
+                            <div className="mt-3 rounded-lg border border-white/10 bg-black/40 px-3 py-2">
+                              <CountdownClock
+                                targetMs={d.countdownEndsAtMs}
+                                label={
+                                  d.status === 'RESULT_PENDING'
+                                    ? '2h Verification Lock'
+                                    : 'Window Countdown'
+                                }
+                              />
+                            </div>
                           )}
+
+                          <div className="mt-5">
+                            {reachedUserMax ? (
+                              <div className="flex items-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-950/30 px-3.5 py-2.5 text-xs font-semibold text-emerald-300">
+                                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                                <span>Maximum 10 / 10 Tickets Purchased</span>
+                              </div>
+                            ) : d.status === 'ACTIVE' && remaining > 0 ? (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenBuyCheckout(d)}
+                                className="gold-cta-btn flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold"
+                              >
+                                <Ticket className="h-4 w-4" />
+                                <span>
+                                  {userDrawTicketCount > 0
+                                    ? `Buy More Tickets (${userDrawTicketCount}/10 owned)`
+                                    : `Buy Ticket · ${formatTicketPrice(d.ticketPrice, d.currency)}`}
+                                </span>
+                              </button>
+                            ) : (
+                              <p className="text-xs text-[#a8a49c]">
+                                Draw booking is currently closed ({d.status}).
+                              </p>
+                            )}
+                          </div>
                         </div>
                       </div>
                     );
