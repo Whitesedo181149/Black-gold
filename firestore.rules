@@ -266,6 +266,66 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidUserSession(data) {
+      return data.keys().hasAll(['sessionId', 'userId', 'deviceLabel', 'userAgent', 'ipAddress', 'revoked', 'createdAt', 'lastActiveAt'])
+        && data.keys().hasOnly(['sessionId', 'userId', 'deviceLabel', 'userAgent', 'ipAddress', 'revoked', 'createdAt', 'lastActiveAt'])
+        && isValidId(data.sessionId)
+        && isValidId(data.userId)
+        && data.deviceLabel is string && data.deviceLabel.size() >= 1 && data.deviceLabel.size() <= 120
+        && data.userAgent is string && data.userAgent.size() <= 400
+        && data.ipAddress is string && data.ipAddress.size() <= 64
+        && data.revoked is bool
+        && data.createdAt is timestamp
+        && data.lastActiveAt is timestamp;
+    }
+
+    function isValidPaymentTransaction(data) {
+      return data.keys().hasAll([
+          'orderId', 'idempotencyKey', 'userId', 'drawId', 'drawName',
+          'quantity', 'unitPrice', 'amount', 'currency', 'status',
+          'gateway', 'ticketsIssued', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'orderId', 'idempotencyKey', 'userId', 'userEmail', 'displayName',
+          'drawId', 'drawName', 'quantity', 'unitPrice', 'amount', 'currency',
+          'status', 'gateway', 'paymentMethod', 'razorpayPaymentId',
+          'ticketsIssued', 'issuedTicketIds', 'failureReason',
+          'refundId', 'refundAmount', 'refundReason', 'refundStatus',
+          'reconcileAttempts', 'escalatedToAdmin', 'lastReconciledAt',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.orderId)
+        && data.idempotencyKey is string && data.idempotencyKey.size() >= 1 && data.idempotencyKey.size() <= 128
+        && isValidId(data.userId)
+        && (!('userEmail' in data) || (data.userEmail is string && data.userEmail.size() <= 200))
+        && (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 80))
+        && isValidId(data.drawId)
+        && data.drawName is string && data.drawName.size() >= 1 && data.drawName.size() <= 140
+        && data.quantity is int && data.quantity >= 1 && data.quantity <= 10
+        && data.unitPrice is number && data.unitPrice >= 0 && data.unitPrice <= 10000000
+        && data.amount is number && data.amount >= 0 && data.amount <= 100000000
+        && data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 10
+        && data.status in [
+          'PAYMENT_PENDING', 'PAYMENT_PROCESSING', 'PAYMENT_SUCCESSFUL', 'PAYMENT_FAILED',
+          'REFUND_INITIATED', 'REFUND_PROCESSING', 'REFUND_COMPLETED', 'REFUND_FAILED'
+        ]
+        && data.gateway in ['RAZORPAY', 'FREE']
+        && (!('paymentMethod' in data) || (data.paymentMethod is string && data.paymentMethod.size() <= 40))
+        && (!('razorpayPaymentId' in data) || (data.razorpayPaymentId is string && data.razorpayPaymentId.size() <= 80))
+        && data.ticketsIssued is bool
+        && (!('issuedTicketIds' in data) || (data.issuedTicketIds is list && data.issuedTicketIds.size() <= 10 && (data.issuedTicketIds.size() == 0 || data.issuedTicketIds[0] is string)))
+        && (!('failureReason' in data) || (data.failureReason is string && data.failureReason.size() <= 400))
+        && (!('refundId' in data) || (data.refundId is string && data.refundId.size() <= 80))
+        && (!('refundAmount' in data) || (data.refundAmount is number && data.refundAmount >= 0 && data.refundAmount <= 100000000))
+        && (!('refundReason' in data) || (data.refundReason is string && data.refundReason.size() <= 300))
+        && (!('refundStatus' in data) || data.refundStatus in ['NONE', 'INITIATED', 'PROCESSING', 'COMPLETED', 'FAILED'])
+        && (!('reconcileAttempts' in data) || (data.reconcileAttempts is int && data.reconcileAttempts >= 0 && data.reconcileAttempts <= 1000))
+        && (!('escalatedToAdmin' in data) || data.escalatedToAdmin is bool)
+        && (!('lastReconciledAt' in data) || data.lastReconciledAt is timestamp)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // --- Collection Rules ---
 
     // Startup connection check document
@@ -350,6 +410,35 @@ service cloud.firestore {
           );
         allow delete: if isValidId(userId) && isValidId(docId) && (isOwner(userId) || isAdmin());
       }
+
+      // Multi-Device Active & Revoked Session Registry
+      match /sessions/{sessionId} {
+        allow get: if isValidId(userId) && isValidId(sessionId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create: if isValidId(userId)
+          && isValidId(sessionId)
+          && isOwner(userId)
+          && isValidUserSession(incoming())
+          && incoming().sessionId == sessionId
+          && incoming().userId == userId
+          && incoming().revoked == false
+          && incoming().createdAt == request.time
+          && incoming().lastActiveAt == request.time;
+        allow update: if isValidId(userId)
+          && isValidId(sessionId)
+          && isValidUserSession(incoming())
+          && incoming().sessionId == existing().sessionId
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && (
+            isAdmin() ||
+            (
+              isOwner(userId)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['revoked', 'lastActiveAt', 'ipAddress', 'deviceLabel'])
+            )
+          );
+        allow delete: if isValidId(userId) && isValidId(sessionId) && (isOwner(userId) || isAdmin());
+      }
     }
 
     // Admin Roles Registry
@@ -431,11 +520,10 @@ service cloud.firestore {
       allow get: if isValidEntryId(entryId) && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
       allow list: if isAdmin() || (isVerifiedUser() && resource.data.userId == request.auth.uid);
       allow create: if isValidEntryId(entryId)
-        && isVerifiedUser()
         && isValidEntry(incoming())
         && incoming().entryId == entryId
-        && incoming().userId == request.auth.uid
-        && entryId == (incoming().drawId + '_' + request.auth.uid)
+        && entryId == (incoming().drawId + '_' + incoming().userId)
+        && (isAdmin() || (isVerifiedUser() && incoming().userId == request.auth.uid))
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && incoming().ticketCount is int
@@ -483,17 +571,16 @@ service cloud.firestore {
       allow get: if isValidId(ticketId) && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
       allow list: if isAdmin() || (isVerifiedUser() && resource.data.userId == request.auth.uid);
       allow create: if isValidId(ticketId)
-        && isVerifiedUser()
         && isValidTicket(incoming())
         && incoming().ticketId == ticketId
-        && incoming().userId == request.auth.uid
+        && (isAdmin() || (isVerifiedUser() && incoming().userId == request.auth.uid))
         && incoming().ticketStatus == 'ACTIVE'
         && incoming().resultStatus == 'PENDING'
         && incoming().entryDate == request.time
-        && existsAfter(/databases/$(database)/documents/demonstrationEntries/$(incoming().drawId + '_' + request.auth.uid))
-        && getAfter(/databases/$(database)/documents/demonstrationEntries/$(incoming().drawId + '_' + request.auth.uid)).data.ticketCount >= 1
-        && getAfter(/databases/$(database)/documents/demonstrationEntries/$(incoming().drawId + '_' + request.auth.uid)).data.ticketCount <= 10
-        && ticketId in getAfter(/databases/$(database)/documents/demonstrationEntries/$(incoming().drawId + '_' + request.auth.uid)).data.lastBatchTickets;
+        && existsAfter(/databases/$(database)/documents/demonstrationEntries/$(incoming().drawId + '_' + incoming().userId))
+        && getAfter(/databases/$(database)/documents/demonstrationEntries/$(incoming().drawId + '_' + incoming().userId)).data.ticketCount >= 1
+        && getAfter(/databases/$(database)/documents/demonstrationEntries/$(incoming().drawId + '_' + incoming().userId)).data.ticketCount <= 10
+        && ticketId in getAfter(/databases/$(database)/documents/demonstrationEntries/$(incoming().drawId + '_' + incoming().userId)).data.lastBatchTickets;
       allow update: if isValidId(ticketId)
         && isAdmin()
         && isValidTicket(incoming())
@@ -502,6 +589,47 @@ service cloud.firestore {
         && incoming().drawId == existing().drawId
         && incoming().entryDate == existing().entryDate;
       allow delete: if isValidId(ticketId) && isAdmin();
+    }
+
+    // Payment & Refund Lifecycle Ledger
+    match /paymentTransactions/{orderId} {
+      allow get: if isValidId(orderId) && (isAdmin() || (isVerifiedUser() && existing().userId == request.auth.uid));
+      allow list: if isAdmin() || (isVerifiedUser() && resource.data.userId == request.auth.uid);
+      allow create: if isValidId(orderId)
+        && isVerifiedUser()
+        && isValidPaymentTransaction(incoming())
+        && incoming().orderId == orderId
+        && incoming().userId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && incoming().ticketsIssued == false
+        && (!('refundId' in incoming()))
+        && (!('refundStatus' in incoming()) || incoming().refundStatus == 'NONE')
+        && (isAdmin() || incoming().status in ['PAYMENT_PENDING', 'PAYMENT_PROCESSING']);
+      allow update: if isValidId(orderId)
+        && isValidPaymentTransaction(incoming())
+        && incoming().orderId == existing().orderId
+        && incoming().userId == existing().userId
+        && incoming().drawId == existing().drawId
+        && incoming().idempotencyKey == existing().idempotencyKey
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            isVerifiedUser()
+            && existing().userId == request.auth.uid
+            && !(existing().status in ['REFUND_INITIATED', 'REFUND_PROCESSING', 'REFUND_COMPLETED', 'REFUND_FAILED'])
+            && incoming().status in ['PAYMENT_PENDING', 'PAYMENT_PROCESSING', 'PAYMENT_SUCCESSFUL', 'PAYMENT_FAILED']
+            && (!('issuedTicketIds' in incoming()) || incoming().issuedTicketIds.size() == 0 || existsAfter(/databases/$(database)/documents/tickets/$(incoming().issuedTicketIds[0])))
+            && (!incoming().ticketsIssued || ('issuedTicketIds' in incoming() && incoming().issuedTicketIds.size() >= 1))
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'paymentMethod', 'razorpayPaymentId', 'ticketsIssued', 'issuedTicketIds',
+              'failureReason', 'reconcileAttempts', 'escalatedToAdmin', 'lastReconciledAt', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(orderId) && isAdmin();
     }
 
     // Simulated Winners (Public non-PII Results)

@@ -9,8 +9,10 @@ import {
   Camera,
   CheckCircle2,
   Clock,
+  CreditCard,
   History,
   Landmark,
+  Laptop,
   LayoutDashboard,
   LifeBuoy,
   Lock,
@@ -24,6 +26,7 @@ import {
   Trash2,
   Trophy,
   User as UserIcon,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { usePlatform } from '@/components/PlatformProvider';
@@ -36,10 +39,15 @@ import { CountdownClock } from '@/components/CountdownClock';
 import {
   calculateAgeFromDob,
   deleteAllUserAccountData,
+  enterDemonstrationDraw,
   fetchUserNotifications,
+  fetchUserPaymentTransactions,
+  fetchUserSessions,
   fetchUserSupportRequests,
   fetchUserTickets,
   markNotificationRead,
+  revokeOtherUserSessions,
+  revokeUserSession,
   submitSupportRequest,
   updateUserBankDetails,
   updateUserProfileDetails,
@@ -51,9 +59,52 @@ import { INDIAN_STATES_AND_UTS } from '@/lib/india-states';
 import type {
   AppNotification,
   DemonstrationDraw,
+  PaymentLifecycleStatus,
+  PaymentTransactionRecord,
   SupportRequest,
   TicketRecord,
+  UserSessionRecord,
 } from '@/lib/types';
+
+function formatPaymentStatusLabel(status: PaymentLifecycleStatus): string {
+  switch (status) {
+    case 'PAYMENT_PENDING':
+      return 'Payment Pending';
+    case 'PAYMENT_PROCESSING':
+      return 'Payment Processing';
+    case 'PAYMENT_SUCCESSFUL':
+      return 'Payment Successful';
+    case 'PAYMENT_FAILED':
+      return 'Payment Failed';
+    case 'REFUND_INITIATED':
+      return 'Refund Initiated';
+    case 'REFUND_PROCESSING':
+      return 'Refund Processing';
+    case 'REFUND_COMPLETED':
+      return 'Refund Completed';
+    case 'REFUND_FAILED':
+      return 'Refund Failed';
+    default:
+      return status;
+  }
+}
+
+function getPaymentStatusBadgeClass(status: PaymentLifecycleStatus): string {
+  switch (status) {
+    case 'PAYMENT_SUCCESSFUL':
+      return 'border-emerald-500/40 bg-emerald-950/40 text-emerald-300';
+    case 'PAYMENT_FAILED':
+    case 'REFUND_FAILED':
+      return 'border-red-500/40 bg-red-950/40 text-red-200';
+    case 'REFUND_COMPLETED':
+      return 'border-sky-500/40 bg-sky-950/40 text-sky-200';
+    case 'REFUND_INITIATED':
+    case 'REFUND_PROCESSING':
+      return 'border-amber-500/40 bg-amber-950/40 text-amber-200';
+    default:
+      return 'border-[#d4af37]/40 bg-[#d4af37]/15 text-[#f3d27a]';
+  }
+}
 
 type DashboardTab =
   | 'overview'
@@ -76,7 +127,7 @@ const SIDEBAR_ITEMS: Array<{
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'tickets', label: 'My Tickets', icon: Ticket },
   { id: 'draws', label: 'Available Draws', icon: Calendar },
-  { id: 'history', label: 'Participation History', icon: History },
+  { id: 'history', label: 'Transactions & History', icon: History },
   { id: 'results', label: 'Draw Results', icon: Trophy },
   { id: 'rewards', label: 'Milestones', icon: Award },
   { id: 'notifications', label: 'Notifications', icon: Bell },
@@ -90,6 +141,8 @@ export default function UserDashboardPage() {
   const {
     user,
     authReady,
+    isOnline,
+    currentSessionId,
     isEmailVerified,
     publicUser,
     privateProfile,
@@ -144,7 +197,11 @@ export default function UserDashboardPage() {
   const [tickets, setTickets] = useState<TicketRecord[]>([]);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [supportRequests, setSupportRequests] = useState<SupportRequest[]>([]);
+  const [paymentTransactions, setPaymentTransactions] = useState<PaymentTransactionRecord[]>([]);
+  const [sessions, setSessions] = useState<UserSessionRecord[]>([]);
   const [loadingData, setLoadingData] = useState(false);
+  const [reconcilingOrderId, setReconcilingOrderId] = useState<string | null>(null);
+  const [revokingSessionId, setRevokingSessionId] = useState<string | null>(null);
 
   // Ticket filtering/sorting
   const [ticketQuery, setTicketQuery] = useState('');
@@ -223,14 +280,18 @@ export default function UserDashboardPage() {
     if (!user || !isEmailVerified) return;
     setLoadingData(true);
     try {
-      const [t, n, s] = await Promise.all([
+      const [t, n, s, ptx, sess] = await Promise.all([
         fetchUserTickets(user.uid),
         fetchUserNotifications(user.uid),
         fetchUserSupportRequests(user.uid),
+        fetchUserPaymentTransactions(user.uid).catch(() => [] as PaymentTransactionRecord[]),
+        fetchUserSessions(user.uid).catch(() => [] as UserSessionRecord[]),
       ]);
       setTickets(t);
       setNotifications(n);
       setSupportRequests(s);
+      setPaymentTransactions(ptx);
+      setSessions(sess);
     } catch (err) {
       console.error('Failed to load user dashboard data:', err);
     } finally {
@@ -245,12 +306,16 @@ export default function UserDashboardPage() {
       fetchUserTickets(user.uid),
       fetchUserNotifications(user.uid),
       fetchUserSupportRequests(user.uid),
+      fetchUserPaymentTransactions(user.uid).catch(() => [] as PaymentTransactionRecord[]),
+      fetchUserSessions(user.uid).catch(() => [] as UserSessionRecord[]),
     ])
-      .then(([t, n, s]) => {
+      .then(([t, n, s, ptx, sess]) => {
         if (cancelled) return;
         setTickets(t);
         setNotifications(n);
         setSupportRequests(s);
+        setPaymentTransactions(ptx);
+        setSessions(sess);
       })
       .catch((err) => {
         console.error('Failed to load user dashboard data:', err);
@@ -259,6 +324,99 @@ export default function UserDashboardPage() {
       cancelled = true;
     };
   }, [authReady, user, isEmailVerified]);
+
+  const handleVerifyPaymentStatus = useCallback(
+    async (orderId?: string) => {
+      if (!user) return;
+      if (!isOnline) {
+        setFeedback({
+          type: 'err',
+          text: 'You are currently offline. Reconnect to the internet to verify payment status with Razorpay.',
+        });
+        return;
+      }
+      setReconcilingOrderId(orderId || 'ALL');
+      setFeedback(null);
+      try {
+        const token = await user.getIdToken();
+        const res = await fetch('/api/razorpay/reconcile', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(orderId ? { orderId } : { sweepAllPending: true }),
+          signal: AbortSignal.timeout(12000),
+        });
+        const data = (await res.json()) as {
+          results?: Array<{
+            orderId: string;
+            drawId: string;
+            newStatus: PaymentLifecycleStatus;
+            needsTicketIssuance: boolean;
+            razorpayPaymentId?: string;
+            paymentMethod?: string;
+            amountPaid?: number;
+            currency: string;
+            quantity: number;
+            message: string;
+          }>;
+          error?: string;
+        };
+        if (!res.ok) {
+          throw new Error(data.error || 'Unable to verify payment status.');
+        }
+
+        const results = data.results || [];
+        let issuedCount = 0;
+        for (const item of results) {
+          if (item.newStatus === 'PAYMENT_SUCCESSFUL' && item.needsTicketIssuance && item.razorpayPaymentId) {
+            await enterDemonstrationDraw(
+              user.uid,
+              item.drawId,
+              publicUser?.displayName || user.displayName || 'Participant',
+              {
+                method: item.paymentMethod || 'RAZORPAY',
+                ref: item.razorpayPaymentId,
+                amount: item.amountPaid ?? 0,
+                currency: item.currency || 'INR',
+                razorpayOrderId: item.orderId,
+                razorpayPaymentId: item.razorpayPaymentId,
+              },
+              item.quantity || 1,
+            );
+            issuedCount += item.quantity || 1;
+          }
+        }
+
+        await Promise.all([loadDashboardData(), refreshPlatformData()]);
+        if (issuedCount > 0) {
+          setFeedback({
+            type: 'ok',
+            text: `Verified payment with Razorpay and safely issued ${issuedCount} ticket(s) without charging you again.`,
+          });
+        } else if (results.length > 0) {
+          setFeedback({
+            type: results[0].newStatus === 'PAYMENT_FAILED' ? 'err' : 'ok',
+            text: results[0].message,
+          });
+        } else {
+          setFeedback({
+            type: 'ok',
+            text: 'All transactions are already up to date.',
+          });
+        }
+      } catch (err) {
+        setFeedback({
+          type: 'err',
+          text: err instanceof Error ? err.message : 'Unable to reconcile transaction status.',
+        });
+      } finally {
+        setReconcilingOrderId(null);
+      }
+    },
+    [user, isOnline, publicUser, loadDashboardData, refreshPlatformData],
+  );
 
   const filteredTickets = useMemo(() => {
     const q = ticketQuery.trim().toLowerCase();
@@ -813,6 +971,49 @@ export default function UserDashboardPage() {
                 </div>
               )}
 
+              {!isOnline && (
+                <div className="flex items-start gap-2.5 rounded-2xl border border-amber-500/45 bg-amber-950/35 p-4 text-xs text-amber-200">
+                  <WifiOff className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                  <div>
+                    <p className="font-semibold text-amber-100">Internet Connection Lost</p>
+                    <p className="mt-0.5">
+                      Offline mode active. Any pending Razorpay order will stay safe until your
+                      connection returns.
+                    </p>
+                  </div>
+                </div>
+              )}
+
+              {paymentTransactions.some(
+                (t) =>
+                  t.status === 'PAYMENT_PENDING' ||
+                  t.status === 'PAYMENT_PROCESSING' ||
+                  (t.status === 'PAYMENT_SUCCESSFUL' && !t.ticketsIssued),
+              ) && (
+                <div className="flex flex-col items-start justify-between gap-3 rounded-2xl border border-[#d4af37]/50 bg-[#d4af37]/10 p-4 sm:flex-row sm:items-center">
+                  <div className="text-xs">
+                    <p className="font-semibold text-[#f8e59d]">
+                      Pending Payment Verification Detected
+                    </p>
+                    <p className="mt-0.5 text-[#d4d0c8]">
+                      You have an unresolved or interrupted payment order. Check its status with
+                      Razorpay before making a new purchase.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={reconcilingOrderId !== null || !isOnline}
+                    onClick={() => handleVerifyPaymentStatus()}
+                    className="gold-cta-btn inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-60"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${reconcilingOrderId ? 'animate-spin' : ''}`}
+                    />
+                    <span>Verify Pending Payments</span>
+                  </button>
+                </div>
+              )}
+
               {feedback && (
                 <div
                   className={`rounded-xl border px-4 py-3 text-xs ${
@@ -1165,74 +1366,193 @@ export default function UserDashboardPage() {
                 </section>
               )}
 
-              {/* 4. PARTICIPATION HISTORY */}
+              {/* 4. TRANSACTIONS & PARTICIPATION HISTORY */}
               {activeTab === 'history' && (
-                <section className="gold-border-surface rounded-2xl p-4 sm:p-6">
-                  <h2 className="font-display text-xl font-bold text-[#f3f1eb]">
-                    Participation History
-                  </h2>
+                <section className="space-y-6">
+                  <div className="gold-border-surface rounded-2xl p-4 sm:p-6">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <h2 className="font-display text-xl font-bold text-[#f3f1eb]">
+                          Payment &amp; Refund Transactions
+                        </h2>
+                        <p className="mt-1 text-xs text-[#a8a49c]">
+                          Complete transaction audit ledger with disconnection recovery and refund
+                          status tracking.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={reconcilingOrderId !== null || !isOnline}
+                        onClick={() => handleVerifyPaymentStatus()}
+                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-[#d4af37]/45 bg-[#d4af37]/10 px-3.5 py-2 text-xs font-semibold text-[#f3d27a] hover:bg-[#d4af37]/20 disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 ${reconcilingOrderId === 'ALL' ? 'animate-spin' : ''}`}
+                        />
+                        <span>Sync Pending Payments</span>
+                      </button>
+                    </div>
 
-                  {/* Mobile Cards */}
-                  <div className="mt-4 space-y-3 sm:hidden">
-                    {tickets.length === 0 ? (
-                      <p className="py-4 text-center text-xs text-[#a8a49c]">
-                        No participation history recorded yet.
+                    {paymentTransactions.length === 0 ? (
+                      <p className="mt-4 py-6 text-center text-xs text-[#a8a49c]">
+                        No Razorpay payment transactions recorded yet.
                       </p>
                     ) : (
-                      tickets.map((t) => (
-                        <div
-                          key={t.ticketId}
-                          className="rounded-xl border border-white/10 bg-black/45 p-3.5 text-xs space-y-1.5"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-mono-tabular font-semibold text-[#f3d27a]">
-                              {t.ticketId}
-                            </span>
-                            <span className="text-[#e6c25a]">{t.resultStatus}</span>
-                          </div>
-                          <p className="font-medium text-[#f3f1eb]">{t.drawName}</p>
-                          <p className="font-mono-tabular text-[11px] text-[#a8a49c]">
-                            {t.drawId} · {t.ticketStatus}
-                          </p>
-                        </div>
-                      ))
+                      <div className="mt-4 space-y-3">
+                        {paymentTransactions.map((tx) => {
+                          const canVerify =
+                            tx.status === 'PAYMENT_PENDING' ||
+                            tx.status === 'PAYMENT_PROCESSING' ||
+                            tx.status === 'REFUND_INITIATED' ||
+                            tx.status === 'REFUND_PROCESSING' ||
+                            (tx.status === 'PAYMENT_SUCCESSFUL' && !tx.ticketsIssued);
+                          const matchedDraw = draws.find((d) => d.drawId === tx.drawId);
+                          return (
+                            <div
+                              key={tx.orderId}
+                              className="rounded-xl border border-white/10 bg-black/45 p-4 text-xs"
+                            >
+                              <div className="flex flex-wrap items-start justify-between gap-2">
+                                <div>
+                                  <p className="font-semibold text-[#f3f1eb]">
+                                    {tx.drawName} · {tx.quantity} Ticket
+                                    {tx.quantity > 1 ? 's' : ''}
+                                  </p>
+                                  <p className="font-mono-tabular mt-0.5 text-[11px] text-[#a8a49c]">
+                                    Order: {tx.orderId}
+                                    {tx.razorpayPaymentId ? ` · Pay ID: ${tx.razorpayPaymentId}` : ''}
+                                  </p>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-mono-tabular font-bold text-[#f3d27a]">
+                                    {formatTicketPrice(tx.amount, tx.currency)}
+                                  </span>
+                                  <span
+                                    className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold ${getPaymentStatusBadgeClass(tx.status)}`}
+                                  >
+                                    {formatPaymentStatusLabel(tx.status)}
+                                  </span>
+                                </div>
+                              </div>
+
+                              {tx.failureReason && (
+                                <p className="mt-2 text-[11px] text-red-200">
+                                  Details: {tx.failureReason}
+                                </p>
+                              )}
+                              {tx.refundId && (
+                                <p className="mt-2 text-[11px] text-sky-200">
+                                  Refund ID: <span className="font-mono-tabular">{tx.refundId}</span>{' '}
+                                  · Amount:{' '}
+                                  {formatTicketPrice(tx.refundAmount || tx.amount, tx.currency)}
+                                  {tx.refundReason ? ` · ${tx.refundReason}` : ''}
+                                </p>
+                              )}
+                              {tx.escalatedToAdmin && (
+                                <p className="mt-2 text-[11px] text-amber-200">
+                                  Pending beyond 15 minutes — escalated to BLACK GOLD Admin review.
+                                </p>
+                              )}
+
+                              <div className="mt-3 flex flex-wrap items-center gap-2">
+                                {canVerify && (
+                                  <button
+                                    type="button"
+                                    disabled={reconcilingOrderId !== null || !isOnline}
+                                    onClick={() => handleVerifyPaymentStatus(tx.orderId)}
+                                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#d4af37]/45 bg-[#d4af37]/15 px-3 py-1.5 text-[11px] font-semibold text-[#f3d27a] hover:bg-[#d4af37]/25 disabled:opacity-50"
+                                  >
+                                    <RefreshCw
+                                      className={`h-3 w-3 ${reconcilingOrderId === tx.orderId ? 'animate-spin' : ''}`}
+                                    />
+                                    <span>Verify Payment Status</span>
+                                  </button>
+                                )}
+                                {tx.status === 'PAYMENT_FAILED' && matchedDraw && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleOpenBuyCheckout(matchedDraw)}
+                                    className="inline-flex items-center gap-1.5 rounded-lg border border-white/20 bg-white/5 px-3 py-1.5 text-[11px] font-semibold text-[#f3f1eb] hover:bg-white/10"
+                                  >
+                                    <CreditCard className="h-3 w-3 text-[#d4af37]" />
+                                    <span>Safe Retry Purchase</span>
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
                     )}
                   </div>
 
-                  {/* Desktop Table */}
-                  <div className="mt-4 hidden overflow-x-auto sm:block">
-                    <table className="w-full text-left text-xs">
-                      <thead className="border-b border-white/10 text-[#a8a49c]">
-                        <tr>
-                          <th className="py-3 pr-4">Ticket ID</th>
-                          <th className="py-3 pr-4">Draw ID</th>
-                          <th className="py-3 pr-4">Draw Title</th>
-                          <th className="py-3 pr-4">Ticket State</th>
-                          <th className="py-3">Result State</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-white/10">
-                        {tickets.length === 0 ? (
-                          <tr>
-                            <td colSpan={5} className="py-6 text-center text-[#a8a49c]">
-                              No participation history recorded yet.
-                            </td>
-                          </tr>
-                        ) : (
-                          tickets.map((t) => (
-                            <tr key={t.ticketId}>
-                              <td className="font-mono-tabular py-3 pr-4 text-[#f3d27a]">
+                  <div className="gold-border-surface rounded-2xl p-4 sm:p-6">
+                    <h2 className="font-display text-xl font-bold text-[#f3f1eb]">
+                      Ticket Participation History
+                    </h2>
+
+                    {/* Mobile Cards */}
+                    <div className="mt-4 space-y-3 sm:hidden">
+                      {tickets.length === 0 ? (
+                        <p className="py-4 text-center text-xs text-[#a8a49c]">
+                          No participation history recorded yet.
+                        </p>
+                      ) : (
+                        tickets.map((t) => (
+                          <div
+                            key={t.ticketId}
+                            className="rounded-xl border border-white/10 bg-black/45 p-3.5 text-xs space-y-1.5"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-mono-tabular font-semibold text-[#f3d27a]">
                                 {t.ticketId}
+                              </span>
+                              <span className="text-[#e6c25a]">{t.resultStatus}</span>
+                            </div>
+                            <p className="font-medium text-[#f3f1eb]">{t.drawName}</p>
+                            <p className="font-mono-tabular text-[11px] text-[#a8a49c]">
+                              {t.drawId} · {t.ticketStatus}
+                            </p>
+                          </div>
+                        ))
+                      )}
+                    </div>
+
+                    {/* Desktop Table */}
+                    <div className="mt-4 hidden overflow-x-auto sm:block">
+                      <table className="w-full text-left text-xs">
+                        <thead className="border-b border-white/10 text-[#a8a49c]">
+                          <tr>
+                            <th className="py-3 pr-4">Ticket ID</th>
+                            <th className="py-3 pr-4">Draw ID</th>
+                            <th className="py-3 pr-4">Draw Title</th>
+                            <th className="py-3 pr-4">Ticket State</th>
+                            <th className="py-3">Result State</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/10">
+                          {tickets.length === 0 ? (
+                            <tr>
+                              <td colSpan={5} className="py-6 text-center text-[#a8a49c]">
+                                No participation history recorded yet.
                               </td>
-                              <td className="font-mono-tabular py-3 pr-4">{t.drawId}</td>
-                              <td className="py-3 pr-4">{t.drawName}</td>
-                              <td className="py-3 pr-4">{t.ticketStatus}</td>
-                              <td className="py-3 text-[#e6c25a]">{t.resultStatus}</td>
                             </tr>
-                          ))
-                        )}
-                      </tbody>
-                    </table>
+                          ) : (
+                            tickets.map((t) => (
+                              <tr key={t.ticketId}>
+                                <td className="font-mono-tabular py-3 pr-4 text-[#f3d27a]">
+                                  {t.ticketId}
+                                </td>
+                                <td className="font-mono-tabular py-3 pr-4">{t.drawId}</td>
+                                <td className="py-3 pr-4">{t.drawName}</td>
+                                <td className="py-3 pr-4">{t.ticketStatus}</td>
+                                <td className="py-3 text-[#e6c25a]">{t.resultStatus}</td>
+                              </tr>
+                            ))
+                          )}
+                        </tbody>
+                      </table>
+                    </div>
                   </div>
                 </section>
               )}
@@ -1754,6 +2074,128 @@ export default function UserDashboardPage() {
                           {twoFactorEnabled ? 'Disable' : 'Enable'}
                         </button>
                       </div>
+                    </div>
+                  </div>
+
+                  {/* Active Devices & Multi-Session Management */}
+                  <div className="rounded-xl border border-white/10 bg-black/45 p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-2">
+                        <Laptop className="h-4 w-4 text-[#f3d27a]" />
+                        <div>
+                          <h3 className="text-sm font-semibold text-[#f3f1eb]">
+                            Active Devices &amp; Sessions
+                          </h3>
+                          <p className="text-[11px] text-[#a8a49c]">
+                            Manage signed-in browsers and revoke unfamiliar sessions.
+                          </p>
+                        </div>
+                      </div>
+                      {sessions.filter((s) => s.sessionId !== currentSessionId && !s.revoked)
+                        .length > 0 && (
+                        <button
+                          type="button"
+                          disabled={revokingSessionId !== null}
+                          onClick={async () => {
+                            setRevokingSessionId('OTHER');
+                            setFeedback(null);
+                            try {
+                              const count = await revokeOtherUserSessions(
+                                user.uid,
+                                currentSessionId,
+                              );
+                              await loadDashboardData();
+                              setFeedback({
+                                type: 'ok',
+                                text: `Signed out ${count} other device session(s).`,
+                              });
+                            } catch (err) {
+                              setFeedback({
+                                type: 'err',
+                                text:
+                                  err instanceof Error
+                                    ? err.message
+                                    : 'Failed to revoke other sessions.',
+                              });
+                            } finally {
+                              setRevokingSessionId(null);
+                            }
+                          }}
+                          className="rounded-lg border border-amber-500/40 bg-amber-950/30 px-3 py-1.5 text-[11px] font-semibold text-amber-200 hover:bg-amber-950/50 disabled:opacity-50"
+                        >
+                          Sign Out All Other Devices
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="mt-3 space-y-2 text-xs">
+                      {sessions.length === 0 ? (
+                        <p className="text-[#a8a49c]">
+                          Active session registered for this browser.
+                        </p>
+                      ) : (
+                        sessions.map((sess) => {
+                          const isCurrent = sess.sessionId === currentSessionId;
+                          return (
+                            <div
+                              key={sess.sessionId}
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/10 bg-black/50 px-3 py-2.5"
+                            >
+                              <div>
+                                <div className="flex items-center gap-2">
+                                  <span className="font-semibold text-[#f3f1eb]">
+                                    {sess.deviceLabel || 'Web Browser'}
+                                  </span>
+                                  {isCurrent && (
+                                    <span className="rounded bg-emerald-950/60 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                                      Current Device
+                                    </span>
+                                  )}
+                                  {sess.revoked && (
+                                    <span className="rounded bg-red-950/60 px-2 py-0.5 text-[10px] font-semibold text-red-300">
+                                      Revoked
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="font-mono-tabular mt-0.5 text-[11px] text-[#a8a49c]">
+                                  IP: {sess.ipAddress || 'unknown'} · ID: {sess.sessionId.slice(0, 16)}
+                                </p>
+                              </div>
+                              {!isCurrent && !sess.revoked && (
+                                <button
+                                  type="button"
+                                  disabled={revokingSessionId !== null}
+                                  onClick={async () => {
+                                    setRevokingSessionId(sess.sessionId);
+                                    setFeedback(null);
+                                    try {
+                                      await revokeUserSession(user.uid, sess.sessionId);
+                                      await loadDashboardData();
+                                      setFeedback({
+                                        type: 'ok',
+                                        text: `Session ${sess.deviceLabel} revoked.`,
+                                      });
+                                    } catch (err) {
+                                      setFeedback({
+                                        type: 'err',
+                                        text:
+                                          err instanceof Error
+                                            ? err.message
+                                            : 'Unable to revoke session.',
+                                      });
+                                    } finally {
+                                      setRevokingSessionId(null);
+                                    }
+                                  }}
+                                  className="rounded-lg border border-red-500/40 px-2.5 py-1 text-[11px] font-semibold text-red-200 hover:bg-red-950/40 disabled:opacity-50"
+                                >
+                                  Revoke Device
+                                </button>
+                              )}
+                            </div>
+                          );
+                        })
+                      )}
                     </div>
                   </div>
 

@@ -1,154 +1,169 @@
+import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
-import firebaseConfig from '../../../../firebase-applet-config.json';
 import { FirebaseTokenError, verifyFirebaseBearerToken } from '@/lib/server-firebase-auth';
+import {
+  beginTrackedRequest,
+  CircuitOpenError,
+  fetchWithResilience,
+  recordPaymentTelemetry,
+  recordRouteMetric,
+  recordSystemError,
+} from '@/lib/enterprise-resilience';
+import {
+  createPaymentTransactionDoc,
+  getFirestoreDocUrl,
+  queryUserPaymentTransactionsRest,
+  readNum,
+  readStr,
+  type FirestoreValue,
+} from '@/lib/firestore-rest';
+
+import { getRazorpayBasicAuthHeader, getRazorpayConfig } from '@/lib/razorpay-config';
 
 const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 
-function getRazorpayConfig() {
-  const keyId = (process.env.RAZORPAY_KEY_ID || '').trim();
-  const keySecret = (process.env.RAZORPAY_KEY_SECRET || '').trim();
-  return {
-    keyId,
-    keySecret,
-    configured: Boolean(keyId && keySecret),
-    mode: keyId.startsWith('rzp_live_')
-      ? ('live' as const)
-      : keyId.startsWith('rzp_test_')
-        ? ('test' as const)
-        : ('unconfigured' as const),
-  };
-}
-
-function getFirestoreDocUrl(collection: string, docId: string): string {
-  const projectId = firebaseConfig.projectId;
-  const databaseId = firebaseConfig.firestoreDatabaseId || '(default)';
-  return `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${databaseId}/documents/${collection}/${encodeURIComponent(docId)}`;
-}
-
-function readFirestoreNumber(field?: { integerValue?: string; doubleValue?: number }): number {
-  if (!field) return 0;
-  if (typeof field.doubleValue === 'number') return field.doubleValue;
-  if (typeof field.integerValue === 'string') return Number(field.integerValue) || 0;
-  return 0;
-}
-
 export async function GET() {
-  const cfg = getRazorpayConfig();
-  return NextResponse.json({
-    configured: cfg.configured,
-    mode: cfg.mode,
-  });
+  const start = performance.now();
+  const done = beginTrackedRequest();
+  try {
+    const cfg = getRazorpayConfig();
+    recordRouteMetric('/api/razorpay/create-order', performance.now() - start, 200);
+    return NextResponse.json({
+      configured: cfg.configured,
+      mode: cfg.mode,
+      verificationMode: cfg.verificationMode,
+    });
+  } finally {
+    done();
+  }
 }
 
 export async function POST(req: NextRequest) {
+  const start = performance.now();
+  const done = beginTrackedRequest();
+  let finalStatus = 200;
+
+  const finish = (body: unknown, status = 200) => {
+    finalStatus = status;
+    recordRouteMetric('/api/razorpay/create-order', performance.now() - start, finalStatus);
+    done();
+    return NextResponse.json(body, { status });
+  };
+
   try {
     const authUser = await verifyFirebaseBearerToken(req, { requireEmailVerified: true });
     const bearerToken = req.headers.get('authorization')?.slice(7).trim() || '';
 
-    const body = (await req.json()) as { drawId?: unknown; quantity?: unknown };
+    const body = (await req.json()) as {
+      drawId?: unknown;
+      quantity?: unknown;
+      idempotencyKey?: unknown;
+      displayName?: unknown;
+    };
     const drawId = typeof body.drawId === 'string' ? body.drawId.trim() : '';
     const rawQuantity = typeof body.quantity === 'number' ? Math.floor(body.quantity) : 1;
     const quantity = Number.isFinite(rawQuantity) ? rawQuantity : 1;
+    const clientIdem =
+      typeof body.idempotencyKey === 'string' && body.idempotencyKey.trim().length >= 8
+        ? body.idempotencyKey.trim().slice(0, 128)
+        : crypto
+            .createHash('sha256')
+            .update(`${authUser.uid}:${drawId}:${quantity}:${Math.floor(Date.now() / 600_000)}`)
+            .digest('hex')
+            .slice(0, 48);
+
     if (!VALID_ID_RE.test(drawId)) {
-      return NextResponse.json({ error: 'Invalid draw identifier.' }, { status: 400 });
+      return finish({ error: 'Invalid draw identifier.' }, 400);
     }
     if (quantity < 1 || quantity > 10) {
-      return NextResponse.json(
-        { error: 'You can purchase between 1 and 10 tickets at a time.' },
-        { status: 400 },
-      );
+      return finish({ error: 'You can purchase between 1 and 10 tickets at a time.' }, 400);
     }
 
-    // Fetch authoritative draw details and user's existing draw entry count from Firestore
+    recordPaymentTelemetry('attempt');
+
+    // Fetch authoritative draw details, user's draw entry count, and any existing pending/processing order
     const entryId = `${drawId}_${authUser.uid}`;
-    const [drawRes, entryRes] = await Promise.all([
-      fetch(getFirestoreDocUrl('demonstrationDraws', drawId), {
-        headers: { Authorization: `Bearer ${bearerToken}` },
-        cache: 'no-store',
-      }),
-      fetch(getFirestoreDocUrl('demonstrationEntries', entryId), {
-        headers: { Authorization: `Bearer ${bearerToken}` },
-        cache: 'no-store',
-      }),
+    const [drawRes, entryRes, userTxs] = await Promise.all([
+      fetchWithResilience(
+        'firestore',
+        getFirestoreDocUrl('demonstrationDraws', drawId),
+        { headers: { Authorization: `Bearer ${bearerToken}` } },
+        { timeoutMs: 5000, maxRetries: 1, idempotent: true },
+      ),
+      fetchWithResilience(
+        'firestore',
+        getFirestoreDocUrl('demonstrationEntries', entryId),
+        { headers: { Authorization: `Bearer ${bearerToken}` } },
+        { timeoutMs: 5000, maxRetries: 1, idempotent: true },
+      ),
+      queryUserPaymentTransactionsRest(bearerToken, authUser.uid),
     ]);
 
     if (drawRes.status === 404) {
-      return NextResponse.json({ error: 'Selected draw was not found.' }, { status: 404 });
+      return finish({ error: 'Selected draw was not found.' }, 404);
     }
     if (!drawRes.ok) {
-      return NextResponse.json(
-        { error: 'Unable to validate draw status with database.' },
-        { status: 502 },
-      );
+      return finish({ error: 'Unable to validate draw status with database.' }, 502);
     }
 
     let existingUserTickets = 0;
     if (entryRes.ok) {
       const entryJson = (await entryRes.json()) as {
-        fields?: {
-          ticketCount?: { integerValue?: string; doubleValue?: number };
-        };
+        fields?: { ticketCount?: FirestoreValue };
       };
-      const recordedCount = readFirestoreNumber(entryJson.fields?.ticketCount);
+      const recordedCount = readNum(entryJson.fields?.ticketCount);
       existingUserTickets = recordedCount > 0 ? recordedCount : 1;
     }
 
     if (existingUserTickets >= 10) {
-      return NextResponse.json(
+      return finish(
         { error: 'Maximum limit reached: A user can purchase at most 10 tickets per draw.' },
-        { status: 409 },
+        409,
       );
     }
 
     if (existingUserTickets + quantity > 10) {
       const allowedLeft = 10 - existingUserTickets;
-      return NextResponse.json(
+      return finish(
         {
           error: `You already own ${existingUserTickets} ticket(s) in this draw. You can purchase at most ${allowedLeft} more ticket(s) (10 max per draw).`,
         },
-        { status: 400 },
+        400,
       );
     }
 
     const drawJson = (await drawRes.json()) as {
-      fields?: {
-        name?: { stringValue?: string };
-        status?: { stringValue?: string };
-        ticketPrice?: { integerValue?: string; doubleValue?: number };
-        currency?: { stringValue?: string };
-        currentEntries?: { integerValue?: string; doubleValue?: number };
-        maxEntries?: { integerValue?: string; doubleValue?: number };
-      };
+      fields?: Record<string, FirestoreValue>;
     };
 
-    const drawStatus = drawJson.fields?.status?.stringValue || '';
-    const currentEntries = readFirestoreNumber(drawJson.fields?.currentEntries);
-    const maxEntries = readFirestoreNumber(drawJson.fields?.maxEntries);
-    const ticketPrice = readFirestoreNumber(drawJson.fields?.ticketPrice);
-    const currency = (drawJson.fields?.currency?.stringValue || 'INR').trim().toUpperCase();
-    const drawName = (drawJson.fields?.name?.stringValue || 'BLACK GOLD Draw').trim();
+    const drawStatus = readStr(drawJson.fields?.status);
+    const currentEntries = readNum(drawJson.fields?.currentEntries);
+    const maxEntries = readNum(drawJson.fields?.maxEntries);
+    const ticketPrice = readNum(drawJson.fields?.ticketPrice);
+    const currency = (readStr(drawJson.fields?.currency) || 'INR').trim().toUpperCase();
+    const drawName = (readStr(drawJson.fields?.name) || 'BLACK GOLD Draw').trim();
 
     if (drawStatus !== 'ACTIVE') {
-      return NextResponse.json(
+      return finish(
         { error: `This draw is currently ${drawStatus || 'closed'} and not accepting entries.` },
-        { status: 400 },
+        400,
       );
     }
     if (maxEntries > 0 && currentEntries + quantity > maxEntries) {
       const remainingSlots = Math.max(0, maxEntries - currentEntries);
-      return NextResponse.json(
+      return finish(
         {
           error:
             remainingSlots === 0
               ? 'This draw has reached its maximum ticket capacity.'
               : `Only ${remainingSlots} ticket slot(s) remain in this draw.`,
         },
-        { status: 400 },
+        400,
       );
     }
 
     if (ticketPrice <= 0) {
-      return NextResponse.json({
+      return finish({
         freeEntry: true,
         amount: 0,
         currency,
@@ -160,21 +175,95 @@ export async function POST(req: NextRequest) {
 
     const cfg = getRazorpayConfig();
     if (!cfg.configured) {
-      return NextResponse.json(
+      return finish(
         {
           configured: false,
           error:
             'Razorpay gateway keys are not configured yet. Please add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in Settings -> Secrets.',
         },
-        { status: 503 },
+        503,
       );
+    }
+
+    const authHeader = getRazorpayBasicAuthHeader(cfg);
+
+    // Guard against duplicate charges / interrupted payments:
+    // Check if there is an existing unresolved or un-issued transaction for this user + draw!
+    const existingForDraw = userTxs.filter(
+      (t) =>
+        t.drawId === drawId &&
+        t.gateway === 'RAZORPAY' &&
+        (t.status === 'PAYMENT_PENDING' ||
+          t.status === 'PAYMENT_PROCESSING' ||
+          (t.status === 'PAYMENT_SUCCESSFUL' && !t.ticketsIssued)),
+    );
+
+    for (const pendingTx of existingForDraw) {
+      // Query Razorpay order payments directly to ensure we NEVER ask user to pay again if already paid!
+      try {
+        const payListRes = await fetchWithResilience(
+          'razorpay',
+          `https://api.razorpay.com/v1/orders/${encodeURIComponent(pendingTx.orderId)}/payments`,
+          { headers: { Authorization: authHeader } },
+          { timeoutMs: 6000, maxRetries: 1, idempotent: true },
+        );
+        if (payListRes.ok) {
+          const payList = (await payListRes.json()) as {
+            items?: Array<{ id?: string; status?: string; method?: string; amount?: number }>;
+          };
+          const captured = (payList.items || []).find(
+            (p) => p.status === 'captured' || p.status === 'authorized',
+          );
+          if (captured && captured.id) {
+            return finish(
+              {
+                configured: true,
+                alreadyPaidPendingReconcile: true,
+                existingOrderId: pendingTx.orderId,
+                existingPaymentId: captured.id,
+                quantity: pendingTx.quantity,
+                message:
+                  'A completed payment from your previous attempt was detected. Reconciling and issuing your tickets automatically without charging you again.',
+              },
+              200,
+            );
+          }
+        }
+      } catch {
+        // Proceed to safe order reuse / creation check below
+      }
+
+      // Reuse active pending order with same idempotencyKey or same quantity within last 20 minutes
+      const createdAtMs =
+        typeof pendingTx.createdAt === 'string' ? Date.parse(pendingTx.createdAt) : 0;
+      const isFreshPending = createdAtMs > 0 && Date.now() - createdAtMs < 20 * 60 * 1000;
+      if (
+        (pendingTx.idempotencyKey === clientIdem || isFreshPending) &&
+        pendingTx.quantity === quantity &&
+        pendingTx.currency === currency &&
+        pendingTx.status === 'PAYMENT_PENDING'
+      ) {
+        return finish({
+          configured: true,
+          freeEntry: false,
+          reusedPendingOrder: true,
+          keyId: cfg.keyId,
+          orderId: pendingTx.orderId,
+          amount: Math.round(pendingTx.amount * 100),
+          currency: pendingTx.currency,
+          quantity: pendingTx.quantity,
+          drawId,
+          drawName,
+          idempotencyKey: pendingTx.idempotencyKey,
+        });
+      }
     }
 
     const amountSubunits = Math.round(ticketPrice * quantity * 100);
     if (amountSubunits < 100) {
-      return NextResponse.json(
+      return finish(
         { error: 'Minimum payable amount for Razorpay checkout is 1.00.' },
-        { status: 400 },
+        400,
       );
     }
 
@@ -182,27 +271,33 @@ export async function POST(req: NextRequest) {
       0,
       40,
     );
-    const basicAuth = Buffer.from(`${cfg.keyId}:${cfg.keySecret}`).toString('base64');
 
-    const rzpRes = await fetch('https://api.razorpay.com/v1/orders', {
-      method: 'POST',
-      headers: {
-        Authorization: `Basic ${basicAuth}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        amount: amountSubunits,
-        currency,
-        receipt,
-        notes: {
-          drawId,
-          uid: authUser.uid,
-          quantity: String(quantity),
-          drawName: drawName.slice(0, 80),
+    // Order creation uses X-Razorpay-Idempotency? Note Razorpay Orders API doesn't fail on normal POST,
+    // and our server already checks/reuses existing fresh pending orders above.
+    const rzpRes = await fetchWithResilience(
+      'razorpay',
+      'https://api.razorpay.com/v1/orders',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: authHeader,
+          'Content-Type': 'application/json',
         },
-      }),
-      cache: 'no-store',
-    });
+        body: JSON.stringify({
+          amount: amountSubunits,
+          currency,
+          receipt,
+          notes: {
+            drawId,
+            uid: authUser.uid,
+            quantity: String(quantity),
+            drawName: drawName.slice(0, 80),
+            idempotencyKey: clientIdem,
+          },
+        }),
+      },
+      { timeoutMs: 8000, idempotent: false },
+    );
 
     const rzpBody = (await rzpRes.json()) as {
       id?: string;
@@ -212,17 +307,49 @@ export async function POST(req: NextRequest) {
     };
 
     if (!rzpRes.ok || !rzpBody.id) {
-      return NextResponse.json(
+      recordPaymentTelemetry('failure');
+      recordSystemError(
+        '/api/razorpay/create-order',
+        'ERROR',
+        'Razorpay order creation rejected by gateway',
+        rzpBody.error?.description,
+      );
+      return finish(
         {
           error:
             rzpBody.error?.description ||
             'Unable to create Razorpay payment order. Please check your Razorpay API keys.',
         },
-        { status: 502 },
+        502,
       );
     }
 
-    return NextResponse.json({
+    // Persist safe PAYMENT_PENDING transaction BEFORE sending orderId to browser
+    const safeDisplayName =
+      typeof body.displayName === 'string' && body.displayName.trim()
+        ? body.displayName.trim().slice(0, 80)
+        : undefined;
+
+    await createPaymentTransactionDoc(bearerToken, {
+      orderId: rzpBody.id,
+      idempotencyKey: clientIdem,
+      userId: authUser.uid,
+      userEmail: authUser.email || undefined,
+      displayName: safeDisplayName,
+      drawId,
+      drawName,
+      quantity,
+      unitPrice: ticketPrice,
+      amount: (rzpBody.amount ?? amountSubunits) / 100,
+      currency: rzpBody.currency ?? currency,
+      status: 'PAYMENT_PENDING',
+      gateway: 'RAZORPAY',
+      ticketsIssued: false,
+    }).catch((err) => {
+      console.error('Failed to persist initial paymentTransactions record:', err);
+    });
+
+    return finish({
       configured: true,
       freeEntry: false,
       keyId: cfg.keyId,
@@ -232,15 +359,21 @@ export async function POST(req: NextRequest) {
       quantity,
       drawId,
       drawName,
+      idempotencyKey: clientIdem,
     });
   } catch (err) {
     if (err instanceof FirebaseTokenError) {
-      return NextResponse.json({ error: err.message }, { status: err.status });
+      return finish({ error: err.message }, err.status);
     }
-    console.error('Razorpay create-order error:', err);
-    return NextResponse.json(
-      { error: 'Unable to initialize Razorpay payment order.' },
-      { status: 500 },
+    if (err instanceof CircuitOpenError) {
+      recordSystemError('/api/razorpay/create-order', 'CRITICAL', err.message);
+      return finish({ error: err.message }, 503);
+    }
+    recordSystemError(
+      '/api/razorpay/create-order',
+      'ERROR',
+      err instanceof Error ? err.message : 'Unexpected order creation failure',
     );
+    return finish({ error: 'Unable to initialize Razorpay payment order.' }, 500);
   }
 }

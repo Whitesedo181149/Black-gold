@@ -7,11 +7,14 @@ import {
   BadgeCheck,
   Bell,
   Camera,
+  Cpu,
+  CreditCard,
   Database,
   Download,
   Eye,
   EyeOff,
   FileEdit,
+  Gift,
   Globe,
   Image as ImageIcon,
   KeyRound,
@@ -21,7 +24,9 @@ import {
   MailCheck,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
+  ServerCrash,
   Settings,
   ShieldAlert,
   Ticket,
@@ -38,10 +43,12 @@ import { AuthModal } from '@/components/AuthModal';
 import {
   adminBroadcastNotification,
   adminDeleteWinner,
+  adminFetchAllPaymentTransactions,
   adminFetchAllTickets,
   adminFetchAllUsers,
   adminFetchDrawTickets,
   adminFetchLogsAndSupport,
+  adminGiftFreeTickets,
   adminPublishSimulatedWinners,
   adminResolveSupportRequest,
   adminSaveAdminRole,
@@ -64,6 +71,8 @@ import type {
   AdminUserRecord,
   DemonstrationDraw,
   DemonstrationWinner,
+  PaymentLifecycleStatus,
+  PaymentTransactionRecord,
   SupportRequest,
   TicketRecord,
   UserPrivateProfile,
@@ -83,7 +92,106 @@ type AdminModule =
   | 'notifications'
   | 'security'
   | 'settings'
-  | 'database';
+  | 'database'
+  | 'monitoring'
+  | 'payments';
+
+interface AdminMonitoringSnapshot {
+  generatedAtIso: string;
+  database: {
+    provider: string;
+    reachable: boolean;
+    latencyMs: number;
+  };
+  gateway: {
+    provider: string;
+    configured: boolean;
+    mode?: 'live' | 'test' | 'unconfigured';
+    maskedKeyId?: string;
+    verificationMode?: 'API_KEY_DIRECT' | 'API_KEY_AND_WEBHOOK' | 'UNCONFIGURED';
+    webhookSecretConfigured: boolean;
+    circuitState: string;
+    lastVerification?: {
+      ok: boolean;
+      mode: 'live' | 'test' | 'unconfigured';
+      maskedKeyId: string;
+      status: number;
+      message: string;
+      checkedAtIso: string;
+    };
+  };
+  uptimeSeconds: number;
+  activeUsers5m: number;
+  concurrentRequests: number;
+  concurrentLogins: number;
+  totalRequests: number;
+  totalErrors: number;
+  errorRatePercent: number;
+  latency: {
+    sampleCount: number;
+    avgMs: number;
+    p95Ms: number;
+    p99Ms: number;
+  };
+  auth: {
+    successfulLogins: number;
+    failedLogins: number;
+  };
+  payments: {
+    attempts: number;
+    successful: number;
+    failed: number;
+    refundSuccess: number;
+    refundFailure: number;
+  };
+  system: {
+    cpuPercent: number;
+    cpuCores: number;
+    loadAvg1m: number;
+    rssMb: number;
+    heapUsedMb: number;
+    heapTotalMb: number;
+    systemMemoryUsedPercent: number;
+    totalSysMemMb: number;
+    redisMode: string;
+  };
+  circuits: Record<
+    string,
+    {
+      state: 'CLOSED' | 'OPEN' | 'HALF_OPEN';
+      failures: number;
+      openUntilMs: number;
+    }
+  >;
+  recentRouteSamples: Array<{
+    route: string;
+    durationMs: number;
+    status: number;
+    timestampMs: number;
+  }>;
+  errorLogs: Array<{
+    id: string;
+    timestampIso: string;
+    route: string;
+    severity: string;
+    message: string;
+  }>;
+  securityAlerts: Array<{
+    id: string;
+    timestampIso: string;
+    category: string;
+    ip: string;
+    summary: string;
+  }>;
+  webhookEvents: Array<{
+    eventId: string;
+    event: string;
+    orderId?: string;
+    paymentId?: string;
+    status: string;
+    receivedAtIso: string;
+  }>;
+}
 
 const ADMIN_NAV: Array<{
   id: AdminModule;
@@ -102,6 +210,8 @@ const ADMIN_NAV: Array<{
   { id: 'security', label: 'J. Security & Roles', icon: ShieldAlert },
   { id: 'settings', label: 'K. Site Settings', icon: Settings },
   { id: 'database', label: 'L. Database Ops', icon: Database },
+  { id: 'monitoring', label: 'M. System Monitor', icon: Cpu },
+  { id: 'payments', label: 'N. Payments & Refunds', icon: CreditCard },
 ];
 
 function parseFirestoreTimestamp(val: unknown): Date | null {
@@ -198,6 +308,28 @@ export default function SuperAdminPage() {
   const [logs, setLogs] = useState<AdminLog[]>([]);
   const [supportList, setSupportList] = useState<SupportRequest[]>([]);
   const [adminsList, setAdminsList] = useState<AdminUserRecord[]>([]);
+  const [paymentTransactions, setPaymentTransactions] = useState<PaymentTransactionRecord[]>([]);
+  const [monitoringData, setMonitoringData] = useState<AdminMonitoringSnapshot | null>(null);
+  const [monitoringBusy, setMonitoringBusy] = useState(false);
+  const [liveMonitorPolling, setLiveMonitorPolling] = useState(false);
+  const [reconcileBusy, setReconcileBusy] = useState(false);
+  const [paymentFilter, setPaymentFilter] = useState<
+    'ALL' | 'PENDING' | 'ESCALATED' | 'SUCCESSFUL' | 'FAILED' | 'REFUNDS'
+  >('ALL');
+  const [paymentSearch, setPaymentSearch] = useState('');
+  const [refundDraft, setRefundDraft] = useState<{
+    tx: PaymentTransactionRecord;
+    amount: string;
+    reason: string;
+  } | null>(null);
+  const [refundBusy, setRefundBusy] = useState(false);
+  const [giftModalOpen, setGiftModalOpen] = useState(false);
+  const [giftTargetUid, setGiftTargetUid] = useState('');
+  const [giftDrawId, setGiftDrawId] = useState('');
+  const [giftQuantity, setGiftQuantity] = useState(1);
+  const [giftNote, setGiftNote] = useState('');
+  const [giftUserSearch, setGiftUserSearch] = useState('');
+  const [giftBusy, setGiftBusy] = useState(false);
   const [selectedUserDetail, setSelectedUserDetail] = useState<{
     pub: UserPublic;
     priv?: UserPrivateProfile;
@@ -398,20 +530,60 @@ export default function SuperAdminPage() {
     };
   }, [authReady, user, isAdmin]);
 
+  const loadMonitoringSnapshot = useCallback(
+    async (verifyGateway = false) => {
+      if (!user || !isAdmin) return;
+      setMonitoringBusy(true);
+      try {
+        const token = await user.getIdToken();
+        const url = verifyGateway
+          ? '/api/admin/monitoring?verifyGateway=1'
+          : '/api/admin/monitoring';
+        const res = await fetch(url, {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(errBody.error || 'Failed to load monitoring snapshot.');
+        }
+        const data = (await res.json()) as AdminMonitoringSnapshot;
+        setMonitoringData(data);
+        if (verifyGateway && data.gateway.lastVerification) {
+          setStatusMsg({
+            type: data.gateway.lastVerification.ok ? 'ok' : 'err',
+            text: data.gateway.lastVerification.message,
+          });
+        }
+      } catch (err) {
+        setStatusMsg({
+          type: 'err',
+          text: err instanceof Error ? err.message : 'Unable to fetch monitoring metrics.',
+        });
+      } finally {
+        setMonitoringBusy(false);
+      }
+    },
+    [user, isAdmin],
+  );
+
   const loadAdminDatasets = useCallback(async () => {
     if (!user || !isAdmin) return;
     setBusy(true);
     try {
-      const [u, t, extra] = await Promise.all([
+      const [u, t, extra, ptx] = await Promise.all([
         adminFetchAllUsers(),
         adminFetchAllTickets(),
         adminFetchLogsAndSupport(),
+        adminFetchAllPaymentTransactions().catch(() => [] as PaymentTransactionRecord[]),
       ]);
       setUsersList(u);
       setTicketsList(t);
       setLogs(extra.logs);
       setSupportList(extra.supportRequests);
       setAdminsList(extra.admins);
+      setPaymentTransactions(ptx);
     } catch (err) {
       setStatusMsg({
         type: 'err',
@@ -429,14 +601,16 @@ export default function SuperAdminPage() {
       adminFetchAllUsers(),
       adminFetchAllTickets(),
       adminFetchLogsAndSupport(),
+      adminFetchAllPaymentTransactions().catch(() => [] as PaymentTransactionRecord[]),
     ])
-      .then(([u, t, extra]) => {
+      .then(([u, t, extra, ptx]) => {
         if (cancelled) return;
         setUsersList(u);
         setTicketsList(t);
         setLogs(extra.logs);
         setSupportList(extra.supportRequests);
         setAdminsList(extra.admins);
+        setPaymentTransactions(ptx);
       })
       .catch((err) => {
         if (!cancelled) {
@@ -450,6 +624,189 @@ export default function SuperAdminPage() {
       cancelled = true;
     };
   }, [authReady, user, isAdmin, passcodeUnlocked]);
+
+  useEffect(() => {
+    if (!authReady || !user || !isAdmin || !passcodeUnlocked || activeModule !== 'monitoring') {
+      return;
+    }
+    let cancelled = false;
+    user
+      .getIdToken()
+      .then((token) =>
+        fetch('/api/admin/monitoring', {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
+        }),
+      )
+      .then(async (res) => {
+        if (!res.ok) return null;
+        return (await res.json()) as AdminMonitoringSnapshot;
+      })
+      .then((data) => {
+        if (!cancelled && data) setMonitoringData(data);
+      })
+      .catch(() => {});
+
+    if (!liveMonitorPolling) {
+      return () => {
+        cancelled = true;
+      };
+    }
+    const id = setInterval(() => {
+      loadMonitoringSnapshot();
+    }, 15000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [authReady, user, isAdmin, passcodeUnlocked, activeModule, liveMonitorPolling, loadMonitoringSnapshot]);
+
+  const handleAdminReconcile = async (orderId?: string) => {
+    if (!user) return;
+    setReconcileBusy(true);
+    setStatusMsg(null);
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch('/api/razorpay/reconcile', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(orderId ? { orderId } : { adminSweep: true }),
+        signal: AbortSignal.timeout(15000),
+      });
+      const data = (await res.json()) as {
+        reconciledCount?: number;
+        results?: Array<{ orderId: string; newStatus: PaymentLifecycleStatus; message: string }>;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to reconcile transactions.');
+      }
+      await loadAdminDatasets();
+      setStatusMsg({
+        type: 'ok',
+        text:
+          data.reconciledCount && data.reconciledCount > 0
+            ? `Reconciled ${data.reconciledCount} transaction(s) with Razorpay.`
+            : 'No unresolved transactions required updates.',
+      });
+    } catch (err) {
+      setStatusMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to run payment reconciliation.',
+      });
+    } finally {
+      setReconcileBusy(false);
+    }
+  };
+
+  const handleIssueRefund = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !refundDraft) return;
+    setRefundBusy(true);
+    setStatusMsg(null);
+    try {
+      const token = await user.getIdToken();
+      const parsedAmount = Number(refundDraft.amount);
+      if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+        throw new Error('Enter a valid positive refund amount.');
+      }
+      const res = await fetch('/api/razorpay/refund', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          orderId: refundDraft.tx.orderId,
+          amount: parsedAmount,
+          reason: refundDraft.reason.trim() || 'Admin-approved refund',
+        }),
+        signal: AbortSignal.timeout(12000),
+      });
+      const data = (await res.json()) as {
+        refundId?: string;
+        refundAmount?: number;
+        currency?: string;
+        status?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'Refund request rejected by gateway.');
+      }
+      setRefundDraft(null);
+      await loadAdminDatasets();
+      setStatusMsg({
+        type: 'ok',
+        text: `Refund ${data.refundId} initiated (${data.currency || 'INR'} ${data.refundAmount}) · Status: ${data.status}.`,
+      });
+    } catch (err) {
+      setStatusMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to issue refund.',
+      });
+    } finally {
+      setRefundBusy(false);
+    }
+  };
+
+  const openGiftTicketModal = (presetUid?: string) => {
+    const firstActiveDraw = draws.find((d) => d.status === 'ACTIVE') || draws[0];
+    setGiftTargetUid(presetUid || usersList[0]?.pub.uid || '');
+    setGiftDrawId(firstActiveDraw?.drawId || '');
+    setGiftQuantity(1);
+    setGiftNote('');
+    setGiftUserSearch('');
+    setGiftModalOpen(true);
+  };
+
+  const handleGiftFreeTicketSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || giftBusy) return;
+    const target = usersList.find((u) => u.pub.uid === giftTargetUid);
+    if (!target) {
+      setStatusMsg({ type: 'err', text: 'Please select a user to receive the free ticket.' });
+      return;
+    }
+    if (!giftDrawId) {
+      setStatusMsg({ type: 'err', text: 'Please select an active draw.' });
+      return;
+    }
+
+    setGiftBusy(true);
+    setStatusMsg(null);
+    try {
+      const targetName = target.priv?.fullName || target.pub.displayName;
+      const result = await adminGiftFreeTickets({
+        targetUid: target.pub.uid,
+        targetDisplayName: targetName,
+        drawId: giftDrawId,
+        quantity: giftQuantity,
+        giftNote,
+        actorUid: user.uid,
+        actorEmail: user.email || '',
+      });
+      await Promise.all([loadAdminDatasets(), refreshPlatformData()]);
+      const ticketRange =
+        result.tickets.length > 1
+          ? `${result.tickets[0].ticketId} - ${result.tickets[result.tickets.length - 1].ticketId}`
+          : result.tickets[0]?.ticketId || '';
+      setGiftModalOpen(false);
+      setStatusMsg({
+        type: 'ok',
+        text: `Gifted ${result.tickets.length} free ticket(s) (${ticketRange}) to ${targetName}.${result.drawClosedAutomatically ? ' Draw reached 100% capacity and started countdown.' : ''}`,
+      });
+    } catch (err) {
+      setStatusMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to gift free ticket.',
+      });
+    } finally {
+      setGiftBusy(false);
+    }
+  };
 
   const handlePasscodeSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1686,6 +2043,14 @@ export default function SuperAdminPage() {
                           <div className="mt-3 flex flex-wrap gap-2">
                             <button
                               type="button"
+                              onClick={() => openGiftTicketModal(pub.uid)}
+                              className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-950/35 px-3 py-1.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-950/55"
+                            >
+                              <Gift className="h-3.5 w-3.5" />
+                              <span>Gift Ticket</span>
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => setSelectedUserDetail({ pub, priv })}
                               className="min-h-[38px] flex-1 rounded-lg border border-[#d4af37]/40 bg-[#d4af37]/10 px-3 py-1.5 text-xs font-semibold text-[#f3d27a]"
                             >
@@ -1810,6 +2175,14 @@ export default function SuperAdminPage() {
                               </td>
                               <td className="py-3 pr-4">{pub.accountStatus}</td>
                               <td className="py-3 text-right space-x-2 whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  onClick={() => openGiftTicketModal(pub.uid)}
+                                  className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-950/35 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-950/55"
+                                >
+                                  <Gift className="h-3 w-3" />
+                                  <span>Gift Ticket</span>
+                                </button>
                                 <button
                                   type="button"
                                   onClick={() => setSelectedUserDetail({ pub, priv })}
@@ -2544,8 +2917,23 @@ export default function SuperAdminPage() {
               {activeModule === 'tickets' && (
                 <section className="gold-border-surface rounded-2xl p-6">
                   <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
-                    <h2 className="font-display text-xl font-bold">Simulated Ticket Ledger</h2>
+                    <div>
+                      <h2 className="font-display text-xl font-bold">
+                        Ticket Ledger &amp; Free Gifts
+                      </h2>
+                      <p className="mt-0.5 text-xs text-[#a8a49c]">
+                        Track purchased &amp; admin-gifted complimentary tickets across all draws.
+                      </p>
+                    </div>
                     <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => openGiftTicketModal()}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-950/40 px-3.5 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-950/60"
+                      >
+                        <Gift className="h-3.5 w-3.5" />
+                        <span>Gift Free Ticket to User</span>
+                      </button>
                       <input
                         type="text"
                         value={ticketSearch}
@@ -2575,22 +2963,38 @@ export default function SuperAdminPage() {
                           <th className="py-2.5 pr-4">Ticket ID</th>
                           <th className="py-2.5 pr-4">Participant</th>
                           <th className="py-2.5 pr-4">Draw ID</th>
+                          <th className="py-2.5 pr-4">Type</th>
                           <th className="py-2.5 pr-4">Status</th>
                           <th className="py-2.5">Result</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-white/10">
-                        {filteredTickets.map((t) => (
-                          <tr key={t.ticketId}>
-                            <td className="font-mono-tabular py-2.5 pr-4 text-[#f3d27a]">
-                              {t.ticketId}
-                            </td>
-                            <td className="py-2.5 pr-4">{t.displayName}</td>
-                            <td className="font-mono-tabular py-2.5 pr-4">{t.drawId}</td>
-                            <td className="py-2.5 pr-4">{t.ticketStatus}</td>
-                            <td className="py-2.5 text-[#e6c25a]">{t.resultStatus}</td>
-                          </tr>
-                        ))}
+                        {filteredTickets.map((t) => {
+                          const isGift = t.paymentMethod === 'ADMIN_GIFT';
+                          return (
+                            <tr key={t.ticketId}>
+                              <td className="font-mono-tabular py-2.5 pr-4 text-[#f3d27a]">
+                                {t.ticketId}
+                              </td>
+                              <td className="py-2.5 pr-4">{t.displayName}</td>
+                              <td className="font-mono-tabular py-2.5 pr-4">{t.drawId}</td>
+                              <td className="py-2.5 pr-4">
+                                {isGift ? (
+                                  <span className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-950/40 px-2 py-0.5 text-[10px] font-semibold text-emerald-200">
+                                    <Gift className="h-3 w-3" />
+                                    ADMIN GIFT (FREE)
+                                  </span>
+                                ) : (
+                                  <span className="rounded border border-white/15 bg-black/45 px-2 py-0.5 text-[10px] text-[#c9c5bc]">
+                                    {t.paymentStatus === 'FREE' ? 'FREE' : 'PAID'}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="py-2.5 pr-4">{t.ticketStatus}</td>
+                              <td className="py-2.5 text-[#e6c25a]">{t.resultStatus}</td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -3621,10 +4025,782 @@ export default function SuperAdminPage() {
                   </div>
                 </section>
               )}
+
+              {/* M. SYSTEM HEALTH & MONITORING */}
+              {activeModule === 'monitoring' && (
+                <section className="space-y-6">
+                  <div className="gold-border-surface rounded-2xl p-6">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <h2 className="font-display text-xl font-bold text-[#f3f1eb]">
+                          Live System Health &amp; Telemetry Monitor
+                        </h2>
+                        <p className="mt-1 text-xs text-[#a8a49c]">
+                          Real-time server compute, database latency, Razorpay gateway circuit
+                          states, auth metrics, and security feed.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setLiveMonitorPolling((prev) => !prev)}
+                          className={`rounded-xl border px-3.5 py-2 text-xs font-semibold transition-colors ${
+                            liveMonitorPolling
+                              ? 'border-emerald-500/45 bg-emerald-950/40 text-emerald-300'
+                              : 'border-white/15 bg-black/45 text-[#c9c5bc] hover:text-white'
+                          }`}
+                        >
+                          {liveMonitorPolling ? 'Auto-Refresh: ON (15s)' : 'Auto-Refresh: OFF'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={monitoringBusy}
+                          onClick={() => loadMonitoringSnapshot(true)}
+                          className="rounded-xl border border-[#d4af37]/45 bg-[#d4af37]/15 px-3.5 py-2 text-xs font-semibold text-[#f3d27a] transition-colors hover:bg-[#d4af37]/25 disabled:opacity-60"
+                        >
+                          Verify Razorpay API Key
+                        </button>
+                        <button
+                          type="button"
+                          disabled={monitoringBusy}
+                          onClick={() => loadMonitoringSnapshot(false)}
+                          className="gold-cta-btn inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-60"
+                        >
+                          <RefreshCw
+                            className={`h-3.5 w-3.5 ${monitoringBusy ? 'animate-spin' : ''}`}
+                          />
+                          <span>Refresh Metrics</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {!monitoringData ? (
+                      <div className="mt-5 rounded-xl border border-white/10 bg-black/45 p-8 text-center text-xs text-[#a8a49c]">
+                        {monitoringBusy
+                          ? 'Collecting live instance telemetry...'
+                          : 'Click Refresh Metrics to inspect server telemetry.'}
+                      </div>
+                    ) : (
+                      <div className="mt-6 space-y-6">
+                        {/* Primary Metric Tiles */}
+                        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                          <div className="rounded-xl border border-white/10 bg-black/45 p-4">
+                            <p className="text-[11px] text-[#a8a49c]">Active Users (5m)</p>
+                            <p className="font-mono-tabular mt-1 text-2xl font-bold text-[#f3d27a]">
+                              {monitoringData.activeUsers5m}
+                            </p>
+                            <p className="mt-1 text-[11px] text-[#8d8980]">
+                              Concurrent Req: {monitoringData.concurrentRequests}
+                            </p>
+                          </div>
+                          <div className="rounded-xl border border-white/10 bg-black/45 p-4">
+                            <p className="text-[11px] text-[#a8a49c]">API Avg / P95 / P99</p>
+                            <p className="font-mono-tabular mt-1 text-lg font-bold text-[#f3f1eb]">
+                              {monitoringData.latency.avgMs} / {monitoringData.latency.p95Ms} /{' '}
+                              {monitoringData.latency.p99Ms} ms
+                            </p>
+                            <p className="mt-1 text-[11px] text-[#8d8980]">
+                              Req: {monitoringData.totalRequests} · Err:{' '}
+                              {monitoringData.errorRatePercent}%
+                            </p>
+                          </div>
+                          <div className="rounded-xl border border-white/10 bg-black/45 p-4">
+                            <p className="text-[11px] text-[#a8a49c]">CPU &amp; Memory</p>
+                            <p className="font-mono-tabular mt-1 text-xl font-bold text-[#f3f1eb]">
+                              {monitoringData.system.cpuPercent}% CPU · {monitoringData.system.rssMb} MB
+                            </p>
+                            <p className="mt-1 text-[11px] text-[#8d8980]">
+                              Heap {monitoringData.system.heapUsedMb}/
+                              {monitoringData.system.heapTotalMb} MB · Cores{' '}
+                              {monitoringData.system.cpuCores}
+                            </p>
+                          </div>
+                          <div className="rounded-xl border border-white/10 bg-black/45 p-4">
+                            <p className="text-[11px] text-[#a8a49c]">Database Latency</p>
+                            <p
+                              className={`font-mono-tabular mt-1 text-xl font-bold ${
+                                monitoringData.database.reachable
+                                  ? 'text-emerald-400'
+                                  : 'text-red-400'
+                              }`}
+                            >
+                              {monitoringData.database.reachable
+                                ? `${monitoringData.database.latencyMs} ms`
+                                : 'UNREACHABLE'}
+                            </p>
+                            <p className="mt-1 text-[11px] text-[#8d8980]">
+                              Cache: {monitoringData.system.redisMode}
+                            </p>
+                          </div>
+                        </div>
+
+                        {/* Auth & Payment Counters + Circuits */}
+                        <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+                          <div className="rounded-xl border border-white/10 bg-black/45 p-4 text-xs">
+                            <p className="font-semibold text-[#f3d27a]">Authentication Activity</p>
+                            <div className="mt-2.5 space-y-1.5 text-[#c9c5bc]">
+                              <div className="flex justify-between">
+                                <span>Concurrent Login Checks</span>
+                                <span className="font-mono-tabular font-semibold text-white">
+                                  {monitoringData.concurrentLogins}
+                                </span>
+                              </div>
+                              <div className="flex justify-between">
+                                <span>Successful Logins</span>
+                                <span className="font-mono-tabular font-semibold text-emerald-300">
+                                  {monitoringData.auth.successfulLogins}
+                                </span>
+                              </div>
+                              <div className="flex justify-between">
+                                <span>Failed Password Attempts</span>
+                                <span className="font-mono-tabular font-semibold text-red-300">
+                                  {monitoringData.auth.failedLogins}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="rounded-xl border border-white/10 bg-black/45 p-4 text-xs">
+                            <p className="font-semibold text-[#f3d27a]">
+                              Payment &amp; Refund Telemetry
+                            </p>
+                            <div className="mt-2.5 space-y-1.5 text-[#c9c5bc]">
+                              <div className="flex justify-between">
+                                <span>Checkout Attempts / Success</span>
+                                <span className="font-mono-tabular font-semibold text-emerald-300">
+                                  {monitoringData.payments.attempts} /{' '}
+                                  {monitoringData.payments.successful}
+                                </span>
+                              </div>
+                              <div className="flex justify-between">
+                                <span>Gateway Failures</span>
+                                <span className="font-mono-tabular font-semibold text-red-300">
+                                  {monitoringData.payments.failed}
+                                </span>
+                              </div>
+                              <div className="flex justify-between">
+                                <span>Refunds (OK / Failed)</span>
+                                <span className="font-mono-tabular font-semibold text-sky-300">
+                                  {monitoringData.payments.refundSuccess} /{' '}
+                                  {monitoringData.payments.refundFailure}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="rounded-xl border border-white/10 bg-black/45 p-4 text-xs">
+                            <p className="font-semibold text-[#f3d27a]">
+                              Circuit Breakers &amp; Razorpay API Key
+                            </p>
+                            <div className="mt-2.5 space-y-1.5 text-[#c9c5bc]">
+                              <div className="flex justify-between gap-2">
+                                <span>Razorpay API Key</span>
+                                <span
+                                  className={`font-mono-tabular font-semibold ${
+                                    monitoringData.gateway.configured
+                                      ? 'text-emerald-300'
+                                      : 'text-amber-300'
+                                  }`}
+                                >
+                                  {monitoringData.gateway.configured
+                                    ? `${(monitoringData.gateway.mode || 'TEST').toUpperCase()} (${monitoringData.gateway.maskedKeyId || 'SET'})`
+                                    : 'MISSING'}
+                                </span>
+                              </div>
+                              <div className="flex justify-between gap-2">
+                                <span>Verification Mode</span>
+                                <span className="font-mono-tabular font-semibold text-[#f3d27a]">
+                                  {monitoringData.gateway.verificationMode === 'API_KEY_DIRECT'
+                                    ? 'API KEY DIRECT'
+                                    : monitoringData.gateway.verificationMode ===
+                                        'API_KEY_AND_WEBHOOK'
+                                      ? 'API KEY + WEBHOOK'
+                                      : 'UNCONFIGURED'}
+                                </span>
+                              </div>
+                              {monitoringData.gateway.lastVerification && (
+                                <div className="rounded-lg border border-white/10 bg-black/50 px-2.5 py-1.5 text-[11px]">
+                                  <span
+                                    className={
+                                      monitoringData.gateway.lastVerification.ok
+                                        ? 'font-semibold text-emerald-300'
+                                        : 'font-semibold text-red-300'
+                                    }
+                                  >
+                                    {monitoringData.gateway.lastVerification.ok
+                                      ? 'Live API Key Check Passed: '
+                                      : 'Live API Key Check Failed: '}
+                                  </span>
+                                  <span className="text-[#c9c5bc]">
+                                    {monitoringData.gateway.lastVerification.message}
+                                  </span>
+                                </div>
+                              )}
+                              {Object.entries(monitoringData.circuits).map(([name, c]) => (
+                                <div key={name} className="flex justify-between">
+                                  <span className="uppercase">{name}</span>
+                                  <span
+                                    className={`font-mono-tabular font-semibold ${
+                                      c.state === 'CLOSED'
+                                        ? 'text-emerald-300'
+                                        : c.state === 'HALF_OPEN'
+                                          ? 'text-amber-300'
+                                          : 'text-red-300'
+                                    }`}
+                                  >
+                                    {c.state} (fails: {c.failures})
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+
+                        {/* Security Alerts & Webhook Queue */}
+                        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                          <div className="rounded-xl border border-white/10 bg-black/45 p-4">
+                            <h3 className="text-xs font-semibold text-[#f3d27a]">
+                              Security Alerts ({monitoringData.securityAlerts.length})
+                            </h3>
+                            <div className="mt-3 max-h-60 space-y-2 overflow-y-auto text-[11px]">
+                              {monitoringData.securityAlerts.length === 0 ? (
+                                <p className="text-[#8d8980]">No security alerts recorded.</p>
+                              ) : (
+                                monitoringData.securityAlerts.map((a) => (
+                                  <div
+                                    key={a.id}
+                                    className="rounded-lg border border-red-500/25 bg-red-950/20 p-2.5"
+                                  >
+                                    <div className="flex justify-between text-red-200">
+                                      <span className="font-semibold">{a.category}</span>
+                                      <span className="font-mono-tabular">{a.ip}</span>
+                                    </div>
+                                    <p className="mt-1 text-[#d4d0c8]">{a.summary}</p>
+                                  </div>
+                                ))
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="rounded-xl border border-white/10 bg-black/45 p-4">
+                            <h3 className="text-xs font-semibold text-[#f3d27a]">
+                              Webhook Events &amp; Error Logs
+                            </h3>
+                            <div className="mt-3 max-h-60 space-y-2 overflow-y-auto text-[11px]">
+                              {monitoringData.webhookEvents.length === 0 &&
+                              monitoringData.errorLogs.length === 0 ? (
+                                <p className="text-[#8d8980]">
+                                  No webhook deliveries or runtime errors recorded on this
+                                  instance yet.
+                                </p>
+                              ) : (
+                                <>
+                                  {monitoringData.webhookEvents.map((w) => (
+                                    <div
+                                      key={w.eventId}
+                                      className="rounded-lg border border-[#d4af37]/25 bg-black/50 p-2.5"
+                                    >
+                                      <div className="flex justify-between text-[#f3d27a]">
+                                        <span className="font-semibold">{w.event}</span>
+                                        <span className="font-mono-tabular">{w.status}</span>
+                                      </div>
+                                      <p className="font-mono-tabular mt-0.5 text-[#a8a49c]">
+                                        Event: {w.eventId}
+                                        {w.orderId ? ` · Order: ${w.orderId}` : ''}
+                                      </p>
+                                    </div>
+                                  ))}
+                                  {monitoringData.errorLogs.map((e) => (
+                                    <div
+                                      key={e.id}
+                                      className="rounded-lg border border-amber-500/25 bg-amber-950/20 p-2.5"
+                                    >
+                                      <div className="flex items-center justify-between text-amber-200">
+                                        <span className="inline-flex items-center gap-1 font-semibold">
+                                          <ServerCrash className="h-3 w-3" />
+                                          {e.route}
+                                        </span>
+                                        <span>{e.severity}</span>
+                                      </div>
+                                      <p className="mt-1 text-[#d4d0c8]">{e.message}</p>
+                                    </div>
+                                  ))}
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </section>
+              )}
+
+              {/* N. PAYMENTS, RECONCILIATION & REFUNDS */}
+              {activeModule === 'payments' && (
+                <section className="space-y-6">
+                  <div className="gold-border-surface rounded-2xl p-6">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <h2 className="font-display text-xl font-bold text-[#f3f1eb]">
+                          Payments, Reconciliation &amp; Refund Ledger
+                        </h2>
+                        <p className="mt-1 text-xs text-[#a8a49c]">
+                          Inspect every Razorpay transaction, reconcile interrupted or long-pending
+                          orders, and process full or partial refunds with duplicate protection.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={reconcileBusy}
+                        onClick={() => handleAdminReconcile()}
+                        className="gold-cta-btn inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-60"
+                      >
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 ${reconcileBusy ? 'animate-spin' : ''}`}
+                        />
+                        <span>Reconcile All Pending with Razorpay</span>
+                      </button>
+                    </div>
+
+                    {/* Filter Bar */}
+                    <div className="mt-4 flex flex-wrap items-center gap-2">
+                      {(
+                        [
+                          'ALL',
+                          'PENDING',
+                          'ESCALATED',
+                          'SUCCESSFUL',
+                          'FAILED',
+                          'REFUNDS',
+                        ] as const
+                      ).map((tab) => (
+                        <button
+                          key={tab}
+                          type="button"
+                          onClick={() => setPaymentFilter(tab)}
+                          className={`rounded-lg px-3 py-1.5 text-[11px] font-semibold transition-colors ${
+                            paymentFilter === tab
+                              ? 'bg-[#d4af37] text-[#09090b]'
+                              : 'border border-white/15 bg-black/45 text-[#c9c5bc] hover:text-white'
+                          }`}
+                        >
+                          {tab}
+                        </button>
+                      ))}
+                      <input
+                        type="search"
+                        value={paymentSearch}
+                        onChange={(e) => setPaymentSearch(e.target.value)}
+                        placeholder="Search order ID, payment ID, user ID..."
+                        className="ml-auto w-full rounded-lg border border-white/15 bg-black/50 px-3 py-1.5 text-xs text-[#f3f1eb] sm:w-64"
+                      />
+                    </div>
+
+                    {/* Refund Dialog */}
+                    {refundDraft && (
+                      <form
+                        onSubmit={handleIssueRefund}
+                        className="mt-4 rounded-xl border border-amber-500/45 bg-amber-950/25 p-4 text-xs space-y-3"
+                      >
+                        <div className="flex items-center justify-between">
+                          <p className="font-semibold text-[#f3d27a]">
+                            Issue Refund for Order {refundDraft.tx.orderId} (
+                            {refundDraft.tx.razorpayPaymentId})
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => setRefundDraft(null)}
+                            className="text-[#a8a49c] hover:text-white"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                          <div>
+                            <label className="block text-[11px] text-[#a8a49c]">
+                              Refund Amount ({refundDraft.tx.currency}, max {refundDraft.tx.amount})
+                            </label>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min="1"
+                              max={refundDraft.tx.amount}
+                              required
+                              value={refundDraft.amount}
+                              onChange={(e) =>
+                                setRefundDraft({ ...refundDraft, amount: e.target.value })
+                              }
+                              className="mt-1 w-full rounded-lg border border-white/15 bg-black/60 px-3 py-2 text-xs text-white"
+                            />
+                          </div>
+                          <div className="sm:col-span-2">
+                            <label className="block text-[11px] text-[#a8a49c]">
+                              Refund Reason / Audit Note
+                            </label>
+                            <input
+                              type="text"
+                              required
+                              value={refundDraft.reason}
+                              onChange={(e) =>
+                                setRefundDraft({ ...refundDraft, reason: e.target.value })
+                              }
+                              placeholder="Reason recorded on Razorpay & transaction ledger"
+                              className="mt-1 w-full rounded-lg border border-white/15 bg-black/60 px-3 py-2 text-xs text-white"
+                            />
+                          </div>
+                        </div>
+                        <button
+                          type="submit"
+                          disabled={refundBusy}
+                          className="gold-cta-btn rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-60"
+                        >
+                          {refundBusy ? 'Processing Refund...' : 'Confirm & Submit Razorpay Refund'}
+                        </button>
+                      </form>
+                    )}
+
+                    {/* Transactions List */}
+                    <div className="mt-5 space-y-3">
+                      {paymentTransactions
+                        .filter((tx) => {
+                          if (
+                            paymentFilter === 'PENDING' &&
+                            tx.status !== 'PAYMENT_PENDING' &&
+                            tx.status !== 'PAYMENT_PROCESSING'
+                          ) {
+                            return false;
+                          }
+                          if (paymentFilter === 'ESCALATED' && !tx.escalatedToAdmin) return false;
+                          if (
+                            paymentFilter === 'SUCCESSFUL' &&
+                            tx.status !== 'PAYMENT_SUCCESSFUL'
+                          ) {
+                            return false;
+                          }
+                          if (paymentFilter === 'FAILED' && tx.status !== 'PAYMENT_FAILED') {
+                            return false;
+                          }
+                          if (
+                            paymentFilter === 'REFUNDS' &&
+                            !tx.status.startsWith('REFUND_')
+                          ) {
+                            return false;
+                          }
+                          const q = paymentSearch.trim().toLowerCase();
+                          if (!q) return true;
+                          return (
+                            tx.orderId.toLowerCase().includes(q) ||
+                            (tx.razorpayPaymentId || '').toLowerCase().includes(q) ||
+                            tx.userId.toLowerCase().includes(q) ||
+                            tx.drawName.toLowerCase().includes(q)
+                          );
+                        })
+                        .map((tx) => {
+                          const refundable =
+                            (tx.status === 'PAYMENT_SUCCESSFUL' || tx.status === 'REFUND_FAILED') &&
+                            Boolean(tx.razorpayPaymentId) &&
+                            !tx.refundId;
+                          return (
+                            <div
+                              key={tx.orderId}
+                              className="rounded-xl border border-white/10 bg-black/45 p-4 text-xs"
+                            >
+                              <div className="flex flex-wrap items-start justify-between gap-2">
+                                <div>
+                                  <p className="font-semibold text-[#f3f1eb]">
+                                    {tx.drawName} · {tx.quantity} Ticket(s) ·{' '}
+                                    <span className="font-mono-tabular text-[#f3d27a]">
+                                      {formatTicketPrice(tx.amount, tx.currency)}
+                                    </span>
+                                  </p>
+                                  <p className="font-mono-tabular mt-0.5 text-[11px] text-[#a8a49c]">
+                                    Order: {tx.orderId} · User: {tx.userId}
+                                    {tx.razorpayPaymentId ? ` · Pay: ${tx.razorpayPaymentId}` : ''}
+                                  </p>
+                                </div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  {tx.escalatedToAdmin && (
+                                    <span className="rounded border border-red-500/45 bg-red-950/50 px-2 py-0.5 text-[10px] font-bold text-red-200">
+                                      ESCALATED
+                                    </span>
+                                  )}
+                                  <span className="rounded border border-[#d4af37]/35 bg-[#d4af37]/10 px-2 py-0.5 text-[10px] font-semibold text-[#f3d27a]">
+                                    {tx.status}
+                                  </span>
+                                </div>
+                              </div>
+
+                              {tx.refundId && (
+                                <p className="mt-1.5 text-[11px] text-sky-300">
+                                  Refund: {tx.refundId} · {tx.refundStatus} ·{' '}
+                                  {formatTicketPrice(tx.refundAmount || tx.amount, tx.currency)}
+                                  {tx.refundReason ? ` (${tx.refundReason})` : ''}
+                                </p>
+                              )}
+                              {tx.failureReason && (
+                                <p className="mt-1.5 text-[11px] text-red-200">
+                                  Note: {tx.failureReason}
+                                </p>
+                              )}
+
+                              <div className="mt-3 flex flex-wrap gap-2">
+                                <button
+                                  type="button"
+                                  disabled={reconcileBusy}
+                                  onClick={() => handleAdminReconcile(tx.orderId)}
+                                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#d4af37]/40 bg-[#d4af37]/10 px-3 py-1.5 text-[11px] font-semibold text-[#f3d27a] hover:bg-[#d4af37]/20 disabled:opacity-50"
+                                >
+                                  <RefreshCw className="h-3 w-3" />
+                                  <span>Sync with Razorpay</span>
+                                </button>
+                                {refundable && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setRefundDraft({
+                                        tx,
+                                        amount: String(tx.amount),
+                                        reason: 'Admin-approved refund',
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-950/30 px-3 py-1.5 text-[11px] font-semibold text-sky-200 hover:bg-sky-950/50"
+                                  >
+                                    <RotateCcw className="h-3 w-3" />
+                                    <span>Issue Refund</span>
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      {paymentTransactions.length === 0 && (
+                        <p className="py-6 text-center text-xs text-[#a8a49c]">
+                          No payment transactions recorded yet.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                </section>
+              )}
             </div>
           </div>
         )}
       </main>
+
+      {/* Gift Free Ticket Modal */}
+      {giftModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/80 p-3 backdrop-blur-md sm:items-center sm:p-4">
+          <div className="gold-border-surface relative my-auto max-h-[92dvh] w-full max-w-lg overflow-y-auto overscroll-contain rounded-2xl p-5 shadow-2xl sm:p-6">
+            <button
+              type="button"
+              disabled={giftBusy}
+              onClick={() => setGiftModalOpen(false)}
+              aria-label="Close gift ticket modal"
+              className="absolute right-3.5 top-3.5 flex h-10 w-10 items-center justify-center rounded-lg text-[#a8a49c] hover:bg-white/5 hover:text-white disabled:opacity-40"
+            >
+              <X className="h-5 w-5" />
+            </button>
+
+            <div className="flex items-center gap-3 pr-9">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-emerald-500/45 bg-emerald-950/50">
+                <Gift className="h-5 w-5 text-emerald-300" />
+              </div>
+              <div>
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-emerald-300">
+                  Admin Complimentary Issue
+                </p>
+                <h3 className="font-display text-lg font-bold text-[#f3f1eb]">
+                  Gift Free Ticket to User
+                </h3>
+              </div>
+            </div>
+
+            {(() => {
+              const q = giftUserSearch.trim().toLowerCase();
+              const candidateUsers = usersList.filter((u) => {
+                if (!q) return true;
+                return (
+                  u.pub.displayName.toLowerCase().includes(q) ||
+                  u.pub.uid.toLowerCase().includes(q) ||
+                  (u.priv?.fullName || '').toLowerCase().includes(q) ||
+                  (u.priv?.email || '').toLowerCase().includes(q)
+                );
+              });
+              const selectedUser = usersList.find((u) => u.pub.uid === giftTargetUid);
+              const selectedDraw = draws.find((d) => d.drawId === giftDrawId);
+              const userTicketsInDraw = ticketsList.filter(
+                (t) => t.userId === giftTargetUid && t.drawId === giftDrawId,
+              ).length;
+              const userCapRemaining = Math.max(0, 10 - userTicketsInDraw);
+              const drawCapRemaining = selectedDraw
+                ? Math.max(0, selectedDraw.maxEntries - selectedDraw.currentEntries)
+                : 0;
+              const maxCanGift =
+                selectedDraw && selectedDraw.status === 'ACTIVE'
+                  ? Math.min(userCapRemaining, drawCapRemaining)
+                  : 0;
+
+              return (
+                <form onSubmit={handleGiftFreeTicketSubmit} className="mt-5 space-y-4">
+                  <div>
+                    <label className="block text-xs font-medium text-[#c9c5bc]">
+                      Search &amp; Select User
+                    </label>
+                    <input
+                      type="text"
+                      value={giftUserSearch}
+                      onChange={(e) => setGiftUserSearch(e.target.value)}
+                      placeholder="Filter by name, email, or UID..."
+                      className="mt-1.5 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-xs text-[#f3f1eb]"
+                    />
+                    <select
+                      value={giftTargetUid}
+                      onChange={(e) => setGiftTargetUid(e.target.value)}
+                      className="mt-2 w-full rounded-lg border border-white/15 bg-black/60 px-3 py-2.5 text-xs text-[#f3f1eb]"
+                      required
+                    >
+                      {candidateUsers.length === 0 ? (
+                        <option value="">No matching users found</option>
+                      ) : (
+                        candidateUsers.map((u) => (
+                          <option key={u.pub.uid} value={u.pub.uid}>
+                            {u.priv?.fullName || u.pub.displayName} ({u.priv?.email || u.pub.uid})
+                          </option>
+                        ))
+                      )}
+                    </select>
+                    {selectedUser && (
+                      <p className="mt-1 text-[11px] text-[#a8a49c]">
+                        Recipient:{' '}
+                        <span className="text-[#f3d27a]">
+                          {selectedUser.priv?.fullName || selectedUser.pub.displayName}
+                        </span>{' '}
+                        · Status: {selectedUser.pub.verifiedStatus}
+                      </p>
+                    )}
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-[#c9c5bc]">
+                      Select Active Draw
+                    </label>
+                    <select
+                      value={giftDrawId}
+                      onChange={(e) => setGiftDrawId(e.target.value)}
+                      className="mt-1.5 w-full rounded-lg border border-white/15 bg-black/60 px-3 py-2.5 text-xs text-[#f3f1eb]"
+                      required
+                    >
+                      {draws.map((d) => (
+                        <option key={d.drawId} value={d.drawId}>
+                          {d.name} ({d.status} · {d.currentEntries}/{d.maxEntries} sold)
+                        </option>
+                      ))}
+                    </select>
+                    {selectedDraw && (
+                      <p className="mt-1 text-[11px] text-[#a8a49c]">
+                        User holds{' '}
+                        <span className="font-mono-tabular font-semibold text-[#f3d27a]">
+                          {userTicketsInDraw} / 10
+                        </span>{' '}
+                        tickets in this draw · Draw slots left:{' '}
+                        <span className="font-mono-tabular font-semibold text-emerald-300">
+                          {drawCapRemaining}
+                        </span>
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="block text-xs font-medium text-[#c9c5bc]">
+                        Free Ticket Quantity (1–10)
+                      </label>
+                      <input
+                        type="number"
+                        min={1}
+                        max={Math.max(1, maxCanGift || 10)}
+                        value={giftQuantity}
+                        onChange={(e) =>
+                          setGiftQuantity(Math.max(1, Math.min(10, Number(e.target.value) || 1)))
+                        }
+                        className="mt-1.5 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm text-[#f3f1eb]"
+                        required
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-[#c9c5bc]">
+                        Gift Price
+                      </label>
+                      <div className="mt-1.5 flex h-[38px] items-center rounded-lg border border-emerald-500/35 bg-emerald-950/30 px-3 text-xs font-semibold text-emerald-200">
+                        ₹0 · FREE (Admin Gift)
+                      </div>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-[#c9c5bc]">
+                      Optional Gift Note / Reason
+                    </label>
+                    <input
+                      type="text"
+                      value={giftNote}
+                      onChange={(e) => setGiftNote(e.target.value)}
+                      maxLength={200}
+                      placeholder="e.g., VIP Giveaway, Loyalty Reward, Support Compensation"
+                      className="mt-1.5 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-xs text-[#f3f1eb]"
+                    />
+                  </div>
+
+                  {selectedDraw && selectedDraw.status !== 'ACTIVE' && (
+                    <div className="rounded-lg border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-xs text-amber-200">
+                      This draw is currently <strong>{selectedDraw.status}</strong>. Activate
+                      booking in <strong>D. Draws</strong> before gifting tickets.
+                    </div>
+                  )}
+
+                  {selectedDraw && selectedDraw.status === 'ACTIVE' && maxCanGift <= 0 && (
+                    <div className="rounded-lg border border-red-500/40 bg-red-950/40 px-3 py-2 text-xs text-red-200">
+                      {userCapRemaining <= 0
+                        ? 'This user already holds the maximum 10 tickets in this draw.'
+                        : 'This draw is full. Increase its max entries in D. Draws first.'}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      disabled={giftBusy}
+                      onClick={() => setGiftModalOpen(false)}
+                      className="rounded-xl border border-white/15 px-4 py-2 text-xs text-[#c9c5bc] hover:text-white"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={
+                        giftBusy ||
+                        !giftTargetUid ||
+                        !giftDrawId ||
+                        maxCanGift <= 0 ||
+                        giftQuantity > maxCanGift
+                      }
+                      className="gold-cta-btn inline-flex items-center gap-1.5 rounded-xl px-5 py-2 text-xs font-semibold disabled:opacity-50"
+                    >
+                      <Gift className="h-3.5 w-3.5" />
+                      <span>
+                        {giftBusy
+                          ? 'Gifting Ticket(s)...'
+                          : `Gift ${giftQuantity} Free Ticket${giftQuantity > 1 ? 's' : ''}`}
+                      </span>
+                    </button>
+                  </div>
+                </form>
+              );
+            })()}
+          </div>
+        </div>
+      )}
 
       <SiteFooter />
     </>

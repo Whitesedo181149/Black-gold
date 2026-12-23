@@ -241,6 +241,69 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["hash", "salt", "updatedBy", "updatedAt"]
+    },
+    "PaymentTransaction": {
+      "title": "PaymentTransaction",
+      "description": "Idempotent server-verified payment and refund lifecycle record per order.",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userEmail": { "type": "string", "maxLength": 200 },
+        "displayName": { "type": "string", "maxLength": 80 },
+        "drawId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "drawName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "quantity": { "type": "number", "minimum": 1, "maximum": 10 },
+        "unitPrice": { "type": "number" },
+        "amount": { "type": "number" },
+        "currency": { "type": "string", "maxLength": 10 },
+        "status": {
+          "type": "string",
+          "enum": [
+            "PAYMENT_PENDING",
+            "PAYMENT_PROCESSING",
+            "PAYMENT_SUCCESSFUL",
+            "PAYMENT_FAILED",
+            "REFUND_INITIATED",
+            "REFUND_PROCESSING",
+            "REFUND_COMPLETED",
+            "REFUND_FAILED"
+          ]
+        },
+        "gateway": { "type": "string", "enum": ["RAZORPAY", "FREE"] },
+        "paymentMethod": { "type": "string", "maxLength": 40 },
+        "razorpayPaymentId": { "type": "string", "maxLength": 80 },
+        "ticketsIssued": { "type": "boolean" },
+        "issuedTicketIds": { "type": "array", "maxItems": 10, "items": { "type": "string" } },
+        "failureReason": { "type": "string", "maxLength": 400 },
+        "refundId": { "type": "string", "maxLength": 80 },
+        "refundAmount": { "type": "number" },
+        "refundReason": { "type": "string", "maxLength": 300 },
+        "refundStatus": { "type": "string", "enum": ["NONE", "INITIATED", "PROCESSING", "COMPLETED", "FAILED"] },
+        "reconcileAttempts": { "type": "number" },
+        "escalatedToAdmin": { "type": "boolean" },
+        "lastReconciledAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orderId", "idempotencyKey", "userId", "drawId", "drawName", "quantity", "unitPrice", "amount", "currency", "status", "gateway", "ticketsIssued", "createdAt", "updatedAt"]
+    },
+    "UserSession": {
+      "title": "UserSession",
+      "description": "Multi-device session record allowing active device listing and remote revocation.",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "deviceLabel": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "userAgent": { "type": "string", "maxLength": 400 },
+        "ipAddress": { "type": "string", "maxLength": 64 },
+        "revoked": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "lastActiveAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["sessionId", "userId", "deviceLabel", "userAgent", "ipAddress", "revoked", "createdAt", "lastActiveAt"]
     }
   },
   "firestore": {
@@ -251,6 +314,10 @@
     "/users/{userId}/private/{docId}": {
       "schema": { "$ref": "#/entities/UserPrivateProfile" },
       "description": "Strictly isolated PII profile subcollection."
+    },
+    "/users/{userId}/sessions/{sessionId}": {
+      "schema": { "$ref": "#/entities/UserSession" },
+      "description": "Active and revoked multi-device login sessions per user."
     },
     "/admins/{adminUid}": {
       "schema": { "$ref": "#/entities/AdminUser" },
@@ -271,6 +338,10 @@
     "/tickets/{ticketId}": {
       "schema": { "$ref": "#/entities/Ticket" },
       "description": "Generated draw tickets."
+    },
+    "/paymentTransactions/{orderId}": {
+      "schema": { "$ref": "#/entities/PaymentTransaction" },
+      "description": "Server-verified Razorpay payment, disconnection reconciliation, and refund tracking records."
     },
     "/demonstrationWinners/{winnerId}": {
       "schema": { "$ref": "#/entities/DemonstrationWinner" },

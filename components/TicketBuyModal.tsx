@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
@@ -9,14 +9,21 @@ import {
   Lock,
   Minus,
   Plus,
+  RefreshCw,
   ShieldCheck,
   Smartphone,
   Ticket,
   Wallet,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { usePlatform } from '@/components/PlatformProvider';
-import { enterDemonstrationDraw, fetchUserTickets } from '@/lib/firestore-service';
+import {
+  enterDemonstrationDraw,
+  fetchUserPaymentTransactions,
+  fetchUserTickets,
+  markTransactionProcessing,
+} from '@/lib/firestore-service';
 import { formatDrawTiming, formatTicketPrice } from '@/lib/image-compress';
 import type { DemonstrationDraw, TicketRecord } from '@/lib/types';
 
@@ -97,14 +104,84 @@ function loadRazorpayCheckoutScript(): Promise<boolean> {
 
 const MAX_TICKETS_PER_USER_PER_DRAW = 10;
 
-export function TicketBuyModal({
-  draw,
-  uid,
-  displayName,
-  existingDrawTicketCount,
-  onClose,
-  onPurchased,
-}: {
+interface StoredPendingOrder {
+  orderId: string;
+  drawId: string;
+  quantity: number;
+  amount: number;
+  currency: string;
+  createdAtMs: number;
+  idempotencyKey?: string;
+}
+
+function getPendingOrderKey(uid: string): string {
+  return `bg_pending_order_${uid}`;
+}
+
+function readPendingOrderForDraw(uid: string, drawId: string): StoredPendingOrder | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(getPendingOrderKey(uid));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as StoredPendingOrder;
+    if (
+      parsed &&
+      parsed.drawId === drawId &&
+      typeof parsed.orderId === 'string' &&
+      Date.now() - Number(parsed.createdAtMs || 0) < 24 * 60 * 60 * 1000
+    ) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function savePendingOrderForDraw(uid: string, order: StoredPendingOrder): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(getPendingOrderKey(uid), JSON.stringify(order));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function clearPendingOrder(uid: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(getPendingOrderKey(uid));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function getOrCreateCheckoutIdempotencyKey(drawId: string): string {
+  if (typeof window === 'undefined') {
+    return `idem-${drawId}-${Date.now().toString(36)}`;
+  }
+  const storageKey = `bg_checkout_idem_${drawId}`;
+  try {
+    const existing = window.sessionStorage.getItem(storageKey);
+    if (existing && existing.length >= 8) return existing;
+    const fresh = `idem-${drawId.slice(0, 12)}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    window.sessionStorage.setItem(storageKey, fresh);
+    return fresh;
+  } catch {
+    return `idem-${drawId}-${Date.now().toString(36)}`;
+  }
+}
+
+function clearCheckoutIdempotencyKey(drawId: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.removeItem(`bg_checkout_idem_${drawId}`);
+  } catch {
+    // ignore
+  }
+}
+
+export function TicketBuyModal(props: {
   draw: DemonstrationDraw | null;
   uid: string | null;
   displayName: string;
@@ -116,21 +193,176 @@ export function TicketBuyModal({
     allTickets?: TicketRecord[],
   ) => void;
 }) {
-  const { user, privateProfile, settings } = usePlatform();
+  if (!props.draw || !props.uid) return null;
+  return (
+    <TicketBuyModalInner
+      key={`${props.uid}:${props.draw.drawId}`}
+      draw={props.draw}
+      uid={props.uid}
+      displayName={props.displayName}
+      existingDrawTicketCount={props.existingDrawTicketCount}
+      onClose={props.onClose}
+      onPurchased={props.onPurchased}
+    />
+  );
+}
+
+function TicketBuyModalInner({
+  draw,
+  uid,
+  displayName,
+  existingDrawTicketCount,
+  onClose,
+  onPurchased,
+}: {
+  draw: DemonstrationDraw;
+  uid: string;
+  displayName: string;
+  existingDrawTicketCount?: number;
+  onClose: () => void;
+  onPurchased: (
+    ticket: TicketRecord,
+    drawClosedAutomatically: boolean,
+    allTickets?: TicketRecord[],
+  ) => void;
+}) {
+  const { user, isOnline, privateProfile, settings } = usePlatform();
   const [agreedVoluntary, setAgreedVoluntary] = useState(true);
   const [quantity, setQuantity] = useState(1);
   const [fetchedExistingCount, setFetchedExistingCount] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [statusLabel, setStatusLabel] = useState('');
   const [error, setError] = useState('');
+  const [recoveryNotice, setRecoveryNotice] = useState('');
+  const [pendingReconcileOrder, setPendingReconcileOrder] = useState<StoredPendingOrder | null>(
+    () => readPendingOrderForDraw(uid, draw.drawId),
+  );
   const [gatewayState, setGatewayState] = useState<{
     checked: boolean;
     configured: boolean;
     mode: 'live' | 'test' | 'unconfigured';
   }>({ checked: false, configured: false, mode: 'unconfigured' });
 
+  const reconcileInFlightRef = useRef(false);
+
+  const reconcileOrderById = useCallback(
+    async (orderId: string, silentIfStillPending = false) => {
+      if (!user || !orderId || reconcileInFlightRef.current) return;
+      if (!isOnline) {
+        setRecoveryNotice(
+          'Internet disconnected. Your payment order is safely saved as Pending — reconnect to verify status automatically without paying again.',
+        );
+        return;
+      }
+
+      reconcileInFlightRef.current = true;
+      setBusy(true);
+      setError('');
+      setStatusLabel('Checking actual payment status with Razorpay...');
+
+      try {
+        const token = await user.getIdToken();
+        const res = await fetch('/api/razorpay/reconcile', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ orderId }),
+          signal: AbortSignal.timeout(10000),
+        });
+
+        const data = (await res.json()) as {
+          results?: Array<{
+            orderId: string;
+            drawId: string;
+            newStatus: string;
+            needsTicketIssuance: boolean;
+            razorpayPaymentId?: string;
+            paymentMethod?: string;
+            amountPaid?: number;
+            currency: string;
+            quantity: number;
+            escalatedToAdmin: boolean;
+            message: string;
+          }>;
+          error?: string;
+        };
+
+        if (!res.ok) {
+          throw new Error(data.error || 'Unable to verify payment status right now.');
+        }
+
+        const item = data.results?.[0];
+        if (!item) {
+          clearPendingOrder(uid);
+          setPendingReconcileOrder(null);
+          return;
+        }
+
+        if (item.newStatus === 'PAYMENT_SUCCESSFUL') {
+          if (item.needsTicketIssuance && item.razorpayPaymentId) {
+            setStatusLabel('Payment confirmed! Issuing your tickets safely...');
+            const outcome = await enterDemonstrationDraw(
+              uid,
+              draw.drawId,
+              displayName,
+              {
+                method: item.paymentMethod || 'RAZORPAY',
+                ref: item.razorpayPaymentId,
+                amount: item.amountPaid ?? (draw.ticketPrice || 0) * item.quantity,
+                currency: item.currency || draw.currency || 'INR',
+                razorpayOrderId: item.orderId,
+                razorpayPaymentId: item.razorpayPaymentId,
+              },
+              item.quantity || 1,
+            );
+            clearPendingOrder(uid);
+            clearCheckoutIdempotencyKey(draw.drawId);
+            setPendingReconcileOrder(null);
+            setStatusLabel('');
+            onPurchased(outcome.ticket, outcome.drawClosedAutomatically, outcome.tickets);
+            return;
+          }
+          clearPendingOrder(uid);
+          clearCheckoutIdempotencyKey(draw.drawId);
+          setPendingReconcileOrder(null);
+          setRecoveryNotice('Payment verified and tickets were already issued cleanly.');
+          return;
+        }
+
+        if (item.newStatus === 'PAYMENT_FAILED') {
+          clearPendingOrder(uid);
+          clearCheckoutIdempotencyKey(draw.drawId);
+          setPendingReconcileOrder(null);
+          setError(item.message || 'Previous payment attempt failed. You can safely retry.');
+          return;
+        }
+
+        if (!silentIfStillPending || item.escalatedToAdmin) {
+          setRecoveryNotice(
+            item.message ||
+              'Transaction is still pending confirmation with Razorpay. Please verify status before retrying payment.',
+          );
+        }
+      } catch (err) {
+        if (!silentIfStillPending) {
+          setError(
+            err instanceof Error
+              ? err.message
+              : 'Network interrupted while verifying payment. Please tap Verify Payment Status again.',
+          );
+        }
+      } finally {
+        reconcileInFlightRef.current = false;
+        setBusy(false);
+        setStatusLabel('');
+      }
+    },
+    [user, isOnline, uid, draw.drawId, draw.ticketPrice, draw.currency, displayName, onPurchased],
+  );
+
   useEffect(() => {
-    if (!draw || !uid) return;
     let cancelled = false;
     fetch('/api/razorpay/create-order', { cache: 'no-store' })
       .then((res) => res.json())
@@ -155,12 +387,61 @@ export function TicketBuyModal({
       })
       .catch(() => {});
 
+    // Check Firestore for any unresolved payment for this draw
+    fetchUserPaymentTransactions(uid)
+      .then((txs) => {
+        if (cancelled) return;
+        const unresolved = txs.find(
+          (t) =>
+            t.drawId === draw.drawId &&
+            t.gateway === 'RAZORPAY' &&
+            (t.status === 'PAYMENT_PENDING' ||
+              t.status === 'PAYMENT_PROCESSING' ||
+              (t.status === 'PAYMENT_SUCCESSFUL' && !t.ticketsIssued)),
+        );
+        if (unresolved) {
+          const pending: StoredPendingOrder = {
+            orderId: unresolved.orderId,
+            drawId: unresolved.drawId,
+            quantity: unresolved.quantity,
+            amount: unresolved.amount,
+            currency: unresolved.currency,
+            createdAtMs: Date.now(),
+            idempotencyKey: unresolved.idempotencyKey,
+          };
+          savePendingOrderForDraw(uid, pending);
+          setPendingReconcileOrder(pending);
+          reconcileOrderById(unresolved.orderId, true);
+        }
+      })
+      .catch(() => {});
+
     return () => {
       cancelled = true;
     };
-  }, [draw, uid]);
+  }, [draw.drawId, uid, reconcileOrderById]);
 
-  if (!draw || !uid) return null;
+  // Auto-reconcile pending payment immediately on reconnect AND poll directly via Razorpay API Key
+  useEffect(() => {
+    if (typeof window === 'undefined' || !pendingReconcileOrder) return;
+    const orderId = pendingReconcileOrder.orderId;
+    const onReconnect = () => {
+      reconcileOrderById(orderId, true);
+    };
+    window.addEventListener('online', onReconnect);
+
+    let pollCount = 0;
+    const pollTimer = window.setInterval(() => {
+      if (!isOnline || pollCount >= 12) return;
+      pollCount += 1;
+      reconcileOrderById(orderId, true);
+    }, 6000);
+
+    return () => {
+      window.removeEventListener('online', onReconnect);
+      window.clearInterval(pollTimer);
+    };
+  }, [pendingReconcileOrder, isOnline, reconcileOrderById]);
 
   const existingCount = Math.max(
     existingDrawTicketCount ?? 0,
@@ -179,8 +460,24 @@ export function TicketBuyModal({
 
   const handleConfirmPurchase = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setError('');
+    setRecoveryNotice('');
     setStatusLabel('');
+
+    if (!isOnline) {
+      setError(
+        pendingReconcileOrder
+          ? 'Internet connection is offline. Reconnect so we can verify your pending payment safely before retrying.'
+          : 'Internet connection is offline. Please reconnect before starting payment.',
+      );
+      return;
+    }
+
+    if (pendingReconcileOrder) {
+      await reconcileOrderById(pendingReconcileOrder.orderId, false);
+      return;
+    }
 
     if (userAllowanceLeft <= 0) {
       setError('Maximum limit reached: A user can purchase up to 10 tickets per draw.');
@@ -237,6 +534,7 @@ export function TicketBuyModal({
         throw new Error('Unable to load Razorpay Checkout. Please check your connection.');
       }
 
+      const idempotencyKey = getOrCreateCheckoutIdempotencyKey(draw.drawId);
       setStatusLabel('Creating secure Razorpay order...');
       const orderRes = await fetch('/api/razorpay/create-order', {
         method: 'POST',
@@ -244,21 +542,39 @@ export function TicketBuyModal({
           'Content-Type': 'application/json',
           Authorization: `Bearer ${idToken}`,
         },
-        body: JSON.stringify({ drawId: draw.drawId, quantity: effectiveQuantity }),
+        body: JSON.stringify({
+          drawId: draw.drawId,
+          quantity: effectiveQuantity,
+          idempotencyKey,
+        }),
+        signal: AbortSignal.timeout(10000),
       });
 
       const orderData = (await orderRes.json()) as {
         freeEntry?: boolean;
+        alreadyPaidPendingReconcile?: boolean;
+        existingOrderId?: string;
+        reusedPendingOrder?: boolean;
         keyId?: string;
         orderId?: string;
         amount?: number;
         currency?: string;
         quantity?: number;
+        message?: string;
         error?: string;
       };
 
       if (!orderRes.ok) {
         throw new Error(orderData.error || 'Unable to create Razorpay payment order.');
+      }
+
+      if (orderData.alreadyPaidPendingReconcile && orderData.existingOrderId) {
+        setRecoveryNotice(
+          orderData.message ||
+            'A completed payment from your previous session was found — verifying and issuing your tickets without charging you again.',
+        );
+        await reconcileOrderById(orderData.existingOrderId, false);
+        return;
       }
 
       const verifiedQty = orderData.quantity || effectiveQuantity;
@@ -285,6 +601,21 @@ export function TicketBuyModal({
         throw new Error('Incomplete Razorpay order response from server.');
       }
 
+      const activePending: StoredPendingOrder = {
+        orderId: orderData.orderId,
+        drawId: draw.drawId,
+        quantity: verifiedQty,
+        amount: orderData.amount / 100,
+        currency: orderData.currency || currency,
+        createdAtMs: Date.now(),
+        idempotencyKey,
+      };
+      savePendingOrderForDraw(uid, activePending);
+      setPendingReconcileOrder(activePending);
+
+      // Transition order to PAYMENT_PROCESSING right before opening gateway popup
+      void markTransactionProcessing(orderData.orderId);
+
       const razorpay = new window.Razorpay({
         key: orderData.keyId,
         amount: orderData.amount,
@@ -301,6 +632,7 @@ export function TicketBuyModal({
           drawId: draw.drawId,
           uid,
           quantity: String(verifiedQty),
+          idempotencyKey,
         },
         theme: {
           color: '#d4af37',
@@ -309,6 +641,9 @@ export function TicketBuyModal({
           ondismiss: () => {
             setBusy(false);
             setStatusLabel('');
+            setRecoveryNotice(
+              'Checkout window closed. If any money was debited, click Verify Payment Status before retrying so you are never charged twice.',
+            );
           },
         },
         handler: async (rzpResponse: RazorpayHandlerResponse) => {
@@ -328,6 +663,7 @@ export function TicketBuyModal({
                 razorpay_payment_id: rzpResponse.razorpay_payment_id,
                 razorpay_signature: rzpResponse.razorpay_signature,
               }),
+              signal: AbortSignal.timeout(10000),
             });
 
             const verifyData = (await verifyRes.json()) as {
@@ -366,13 +702,19 @@ export function TicketBuyModal({
               },
               confirmedQty,
             );
+            clearPendingOrder(uid);
+            clearCheckoutIdempotencyKey(draw.drawId);
+            setPendingReconcileOrder(null);
             setStatusLabel('');
             onPurchased(outcome.ticket, outcome.drawClosedAutomatically, outcome.tickets);
           } catch (verifyErr) {
+            setRecoveryNotice(
+              'Connection interrupted while confirming your payment. Your transaction is safely saved as Pending — click "Verify Payment Status" below instead of paying again.',
+            );
             setError(
               verifyErr instanceof Error
                 ? verifyErr.message
-                : 'Payment was received but ticket verification failed. Contact support with your payment ID.',
+                : 'Payment verification interrupted. Use Verify Payment Status below to sync cleanly.',
             );
           } finally {
             setBusy(false);
@@ -384,6 +726,9 @@ export function TicketBuyModal({
       razorpay.on('payment.failed', (failure) => {
         setBusy(false);
         setStatusLabel('');
+        setRecoveryNotice(
+          'Payment did not complete. Click "Verify Payment Status" to reconcile or retry safely.',
+        );
         setError(failure.error?.description || 'Razorpay payment failed or was cancelled.');
       });
 
@@ -422,6 +767,53 @@ export function TicketBuyModal({
             </h2>
           </div>
         </div>
+
+        {!isOnline && (
+          <div className="mt-4 flex items-start gap-2.5 rounded-xl border border-amber-500/40 bg-amber-950/40 p-3.5 text-xs text-amber-200">
+            <WifiOff className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+            <div>
+              <p className="font-semibold text-amber-100">Internet Disconnected</p>
+              <p className="mt-0.5 text-amber-100/90">
+                Any in-progress order is preserved in Pending state. Once back online, payment status
+                reconciles automatically with Razorpay before allowing another charge.
+              </p>
+            </div>
+          </div>
+        )}
+
+        {pendingReconcileOrder && (
+          <div className="mt-4 rounded-xl border border-[#d4af37]/45 bg-[#d4af37]/10 p-3.5 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="font-semibold text-[#f3d27a]">
+                Pending Payment Protection ({pendingReconcileOrder.orderId.slice(0, 18)}...)
+              </p>
+              <span className="rounded bg-black/50 px-2 py-0.5 text-[10px] font-semibold uppercase text-[#f8e59d]">
+                Status Verification Required
+              </span>
+            </div>
+            <p className="mt-1 text-[#d4d0c8]">
+              {recoveryNotice ||
+                'Your previous payment attempt is safely saved. Verify status with Razorpay first to claim paid tickets without paying twice.'}
+            </p>
+            <div className="mt-2.5 flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={busy || !isOnline}
+                onClick={() => reconcileOrderById(pendingReconcileOrder.orderId, false)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#d4af37]/50 bg-[#d4af37]/20 px-3 py-1.5 text-[11px] font-semibold text-[#f3d27a] hover:bg-[#d4af37]/30 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
+                <span>Verify Payment Status</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {!pendingReconcileOrder && recoveryNotice && (
+          <div className="mt-4 rounded-lg border border-[#d4af37]/40 bg-[#d4af37]/10 px-3.5 py-2.5 text-xs text-[#f8e59d]">
+            {recoveryNotice}
+          </div>
+        )}
 
         {/* Summary Card */}
         <div className="mt-4 rounded-xl border border-[#d4af37]/30 bg-black/55 p-3.5 sm:mt-5 sm:p-4">
@@ -558,6 +950,13 @@ export function TicketBuyModal({
                 </div>
               </div>
 
+              {gatewayState.checked && gatewayState.configured && (
+                <p className="mt-2.5 text-[11px] text-[#a8a49c]">
+                  Direct Razorpay API Key verification &amp; automatic pending-order recovery
+                  enabled.
+                </p>
+              )}
+
               {gatewayState.checked && !gatewayState.configured && (
                 <p className="mt-3 text-[11px] leading-relaxed text-amber-200">
                   Razorpay API keys are not configured yet. Add{' '}
@@ -603,6 +1002,7 @@ export function TicketBuyModal({
             type="submit"
             disabled={
               busy ||
+              !isOnline ||
               maxPurchasableNow <= 0 ||
               (ticketPrice > 0 && gatewayState.checked && !gatewayState.configured)
             }
@@ -612,13 +1012,15 @@ export function TicketBuyModal({
             <span>
               {busy
                 ? statusLabel || 'Processing Razorpay Payment...'
-                : maxPurchasableNow <= 0
-                  ? userAllowanceLeft <= 0
-                    ? 'Maximum 10 Tickets Reached for This Draw'
-                    : 'Draw Capacity Reached'
-                  : ticketPrice > 0
-                    ? `Pay ${totalPriceLabel} (${effectiveQuantity} Ticket${effectiveQuantity > 1 ? 's' : ''}) with Razorpay`
-                    : `Confirm & Generate ${effectiveQuantity} Ticket${effectiveQuantity > 1 ? 's' : ''}`}
+                : pendingReconcileOrder
+                  ? 'Verify Pending Payment Status First'
+                  : maxPurchasableNow <= 0
+                    ? userAllowanceLeft <= 0
+                      ? 'Maximum 10 Tickets Reached for This Draw'
+                      : 'Draw Capacity Reached'
+                    : ticketPrice > 0
+                      ? `Pay ${totalPriceLabel} (${effectiveQuantity} Ticket${effectiveQuantity > 1 ? 's' : ''}) with Razorpay`
+                      : `Confirm & Generate ${effectiveQuantity} Ticket${effectiveQuantity > 1 ? 's' : ''}`}
             </span>
           </button>
         </form>

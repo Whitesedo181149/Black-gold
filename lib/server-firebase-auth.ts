@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { NextRequest } from 'next/server';
 import firebaseConfig from '../firebase-applet-config.json';
+import { fetchWithResilience, touchActiveUser } from './enterprise-resilience';
 
 const GOOGLE_CERTS_URL =
   'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
@@ -34,7 +35,12 @@ async function fetchGooglePublicCerts(): Promise<Record<string, string>> {
     return cached.certs;
   }
 
-  const res = await fetch(GOOGLE_CERTS_URL, { cache: 'no-store' });
+  const res = await fetchWithResilience(
+    'google_certs',
+    GOOGLE_CERTS_URL,
+    {},
+    { timeoutMs: 5000, maxRetries: 2, idempotent: true },
+  );
   if (!res.ok) {
     throw new Error('Unable to retrieve Firebase verification certificates.');
   }
@@ -134,6 +140,8 @@ export async function verifyFirebaseBearerToken(
       403,
     );
   }
+
+  touchActiveUser(sub);
 
   return {
     uid: sub,

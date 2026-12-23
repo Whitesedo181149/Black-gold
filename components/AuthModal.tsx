@@ -1,7 +1,7 @@
 'use client';
 
 import Link from 'next/link';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowLeft,
@@ -17,6 +17,7 @@ import {
   ShieldCheck,
   Trash2,
   UserCheck,
+  WifiOff,
   X,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
@@ -79,9 +80,44 @@ export function AuthModal() {
   return <AuthModalContent />;
 }
 
+function readTransientSessionValue(key: string): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    return window.sessionStorage.getItem(key) || '';
+  } catch {
+    return '';
+  }
+}
+
+function writeTransientSessionValue(key: string, val: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (val) {
+      window.sessionStorage.setItem(key, val);
+    } else {
+      window.sessionStorage.removeItem(key);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function formatResilientAuthError(err: unknown): string {
+  if (err && typeof err === 'object' && 'name' in err && (err as { name?: string }).name === 'TimeoutError') {
+    return 'Authentication request timed out. Check your internet connection and click retry safely — no duplicate account or session was created.';
+  }
+  const code =
+    err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code || '') : '';
+  if (code === 'auth/network-request-failed') {
+    return 'Internet connection lost during authentication. Reconnect to the internet and try again safely.';
+  }
+  return formatFirebaseAuthError(err);
+}
+
 function AuthModalContent() {
   const {
     user,
+    isOnline,
     isEmailVerified,
     publicUser,
     privateProfile,
@@ -103,9 +139,10 @@ function AuthModalContent() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [info, setInfo] = useState('');
+  const inFlightSubmitRef = useRef(false);
 
-  // Sign-In / Registration / Reset fields
-  const [loginEmail, setLoginEmail] = useState('');
+  // Sign-In / Registration / Reset fields (survive browser refresh safely via sessionStorage)
+  const [loginEmail, setLoginEmail] = useState(() => readTransientSessionValue('bg_auth_login_email'));
   const [loginPassword, setLoginPassword] = useState('');
   const [loginLockout, setLoginLockout] = useState<{
     locked: boolean;
@@ -114,8 +151,8 @@ function AuthModalContent() {
     lockedUntilMs: number;
   } | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const [regFullName, setRegFullName] = useState('');
-  const [regEmail, setRegEmail] = useState('');
+  const [regFullName, setRegFullName] = useState(() => readTransientSessionValue('bg_auth_reg_name'));
+  const [regEmail, setRegEmail] = useState(() => readTransientSessionValue('bg_auth_reg_email'));
   const [regPassword, setRegPassword] = useState('');
   const [regConfirmPassword, setRegConfirmPassword] = useState('');
   const [resetEmail, setResetEmail] = useState('');
@@ -282,6 +319,12 @@ function AuthModalContent() {
   };
 
   const onGoogleClick = async () => {
+    if (inFlightSubmitRef.current) return;
+    if (!isOnline) {
+      setError('You appear to be offline. Reconnect to the internet and try again safely.');
+      return;
+    }
+    inFlightSubmitRef.current = true;
     setBusy(true);
     setError('');
     setInfo('');
@@ -304,15 +347,23 @@ function AuthModalContent() {
         setScreenOverride('verify');
       }
     } catch (err) {
-      setError(formatFirebaseAuthError(err));
+      setError(formatResilientAuthError(err));
     } finally {
+      inFlightSubmitRef.current = false;
       setBusy(false);
     }
   };
 
   const onEmailLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (inFlightSubmitRef.current) return;
+    if (!isOnline) {
+      setError('Internet connection is offline. Reconnect first — your login form stays preserved safely.');
+      return;
+    }
+    inFlightSubmitRef.current = true;
     const emailNormalized = loginEmail.trim().toLowerCase();
+    writeTransientSessionValue('bg_auth_login_email', loginEmail.trim());
     setBusy(true);
     setError('');
     setInfo('');
@@ -321,7 +372,11 @@ function AuthModalContent() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'check', email: emailNormalized, scope: 'user' }),
+        signal: AbortSignal.timeout(8000),
       });
+      if (checkRes.status === 503) {
+        throw new Error('Authentication verification service is temporarily busy. Please retry in a few seconds.');
+      }
       const checkData = (await checkRes.json()) as {
         locked?: boolean;
         attempts?: number;
@@ -350,8 +405,10 @@ function AuthModalContent() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'success', email: emailNormalized, scope: 'user' }),
+        signal: AbortSignal.timeout(5000),
       }).catch(() => {});
       setLoginLockout(null);
+      writeTransientSessionValue('bg_auth_login_email', '');
 
       if (!signedIn.emailVerified) {
         setInfo(
@@ -389,6 +446,7 @@ function AuthModalContent() {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ action: 'failure', email: emailNormalized, scope: 'user' }),
+            signal: AbortSignal.timeout(5000),
           });
           const failData = (await failRes.json()) as {
             locked?: boolean;
@@ -429,16 +487,22 @@ function AuthModalContent() {
           // Fall back to standard Firebase formatting if rate-limit request fails
         }
       }
-      setError(formatFirebaseAuthError(err));
+      setError(formatResilientAuthError(err));
     } finally {
+      inFlightSubmitRef.current = false;
       setBusy(false);
     }
   };
 
   const onRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (inFlightSubmitRef.current) return;
     setError('');
     setInfo('');
+    if (!isOnline) {
+      setError('Internet connection is offline. Reconnect first before creating your account.');
+      return;
+    }
     if (!acceptedTerms) {
       setError('You must agree to the Terms & Conditions before creating an account.');
       return;
@@ -456,17 +520,21 @@ function AuthModalContent() {
       return;
     }
 
+    inFlightSubmitRef.current = true;
     setBusy(true);
     try {
       const created = await handleEmailRegister(regFullName, regEmail, regPassword);
+      writeTransientSessionValue('bg_auth_reg_name', '');
+      writeTransientSessionValue('bg_auth_reg_email', '');
       setCooldownLeft(60);
       setInfo(
         `Account created. A verification link has been sent to ${created.email || regEmail}.`,
       );
       setScreenOverride('verify');
     } catch (err) {
-      setError(formatFirebaseAuthError(err));
+      setError(formatResilientAuthError(err));
     } finally {
+      inFlightSubmitRef.current = false;
       setBusy(false);
     }
   };
@@ -714,6 +782,16 @@ function AuthModalContent() {
             </div>
           </div>
 
+          {!isOnline && (
+            <div className="mt-4 flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-950/40 px-3.5 py-2.5 text-xs text-amber-200">
+              <WifiOff className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+              <span>
+                Internet disconnected. Your entered email is preserved — reconnect to sign in or
+                register safely without duplicate sessions.
+              </span>
+            </div>
+          )}
+
           {error && (
             <div className="mt-4 flex items-start gap-2 rounded-lg border border-red-500/35 bg-red-950/40 px-3.5 py-2.5 text-xs text-red-200">
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
@@ -775,7 +853,10 @@ function AuthModalContent() {
                     type="email"
                     required
                     value={loginEmail}
-                    onChange={(e) => setLoginEmail(e.target.value)}
+                    onChange={(e) => {
+                      setLoginEmail(e.target.value);
+                      writeTransientSessionValue('bg_auth_login_email', e.target.value);
+                    }}
                     placeholder="you@example.com"
                     className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2.5 text-base text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none sm:text-sm"
                   />
@@ -913,7 +994,10 @@ function AuthModalContent() {
                     type="text"
                     required
                     value={regFullName}
-                    onChange={(e) => setRegFullName(e.target.value)}
+                    onChange={(e) => {
+                      setRegFullName(e.target.value);
+                      writeTransientSessionValue('bg_auth_reg_name', e.target.value);
+                    }}
                     placeholder="Your full legal name"
                     className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2 text-base text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none sm:text-sm"
                   />
@@ -926,7 +1010,10 @@ function AuthModalContent() {
                     type="email"
                     required
                     value={regEmail}
-                    onChange={(e) => setRegEmail(e.target.value)}
+                    onChange={(e) => {
+                      setRegEmail(e.target.value);
+                      writeTransientSessionValue('bg_auth_reg_email', e.target.value);
+                    }}
                     placeholder="you@example.com"
                     className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3.5 py-2 text-base text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none sm:text-sm"
                   />

@@ -18,6 +18,57 @@ export type ResultStatus =
   | 'WINNER_3RD'
   | 'NOT_SELECTED';
 
+export type PaymentLifecycleStatus =
+  | 'PAYMENT_PENDING'
+  | 'PAYMENT_PROCESSING'
+  | 'PAYMENT_SUCCESSFUL'
+  | 'PAYMENT_FAILED'
+  | 'REFUND_INITIATED'
+  | 'REFUND_PROCESSING'
+  | 'REFUND_COMPLETED'
+  | 'REFUND_FAILED';
+
+export interface PaymentTransactionRecord {
+  orderId: string;
+  idempotencyKey: string;
+  userId: string;
+  userEmail?: string;
+  displayName?: string;
+  drawId: string;
+  drawName: string;
+  quantity: number;
+  unitPrice: number;
+  amount: number;
+  currency: string;
+  status: PaymentLifecycleStatus;
+  gateway: 'RAZORPAY' | 'FREE';
+  paymentMethod?: string;
+  razorpayPaymentId?: string;
+  ticketsIssued: boolean;
+  issuedTicketIds?: string[];
+  failureReason?: string;
+  refundId?: string;
+  refundAmount?: number;
+  refundReason?: string;
+  refundStatus?: 'NONE' | 'INITIATED' | 'PROCESSING' | 'COMPLETED' | 'FAILED';
+  reconcileAttempts?: number;
+  escalatedToAdmin?: boolean;
+  lastReconciledAt?: unknown;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
+export interface UserSessionRecord {
+  sessionId: string;
+  userId: string;
+  deviceLabel: string;
+  userAgent: string;
+  ipAddress: string;
+  revoked: boolean;
+  createdAt?: unknown;
+  lastActiveAt?: unknown;
+}
+
 export interface UserPublic {
   uid: string;
   displayName: string;

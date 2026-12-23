@@ -30,10 +30,12 @@ import type {
   AppNotification,
   DemonstrationDraw,
   DemonstrationWinner,
+  PaymentTransactionRecord,
   SupportRequest,
   TicketRecord,
   UserPrivateProfile,
   UserPublic,
+  UserSessionRecord,
   WebsiteSettings,
 } from './types';
 
@@ -518,14 +520,43 @@ export async function enterDemonstrationDraw(
   const entryId = `${drawId}_${uid}`;
   const entryRef = doc(db, 'demonstrationEntries', entryId);
   const counterRef = doc(db, 'counters', 'tickets');
+  const orderIdForTx = payment?.razorpayOrderId?.trim().slice(0, 128) || '';
+  const txRef = orderIdForTx ? doc(db, 'paymentTransactions', orderIdForTx) : null;
 
   try {
     const outcome = await runTransaction(db, async (tx) => {
-      const [drawSnap, existingEntrySnap, counterSnap] = await Promise.all([
+      const [drawSnap, existingEntrySnap, counterSnap, paymentTxSnap] = await Promise.all([
         tx.get(drawRef),
         tx.get(entryRef),
         tx.get(counterRef),
+        txRef ? tx.get(txRef) : Promise.resolve(null),
       ]);
+
+      // Idempotency guard: if tickets were already issued for this Razorpay order, do NOT duplicate!
+      if (paymentTxSnap && paymentTxSnap.exists()) {
+        const existingTx = paymentTxSnap.data() as PaymentTransactionRecord;
+        if (
+          existingTx.ticketsIssued &&
+          Array.isArray(existingTx.issuedTicketIds) &&
+          existingTx.issuedTicketIds.length > 0
+        ) {
+          const restoredTickets = await Promise.all(
+            existingTx.issuedTicketIds.map(async (tid) => {
+              const tSnap = await tx.get(doc(db, 'tickets', tid));
+              return tSnap.exists() ? (tSnap.data() as TicketRecord) : null;
+            }),
+          );
+          const validRestored = restoredTickets.filter((t): t is TicketRecord => Boolean(t));
+          if (validRestored.length > 0) {
+            return {
+              ticket: validRestored[0],
+              tickets: validRestored,
+              drawClosedAutomatically: false,
+              idempotentReplay: true,
+            };
+          }
+        }
+      }
 
       if (!drawSnap.exists()) {
         throw new Error('Draw not found. Ask an Admin to initialize live draws.');
@@ -666,35 +697,54 @@ export async function enterDemonstrationDraw(
         });
       }
 
+      if (txRef && paymentTxSnap && paymentTxSnap.exists()) {
+        tx.update(txRef, {
+          status: 'PAYMENT_SUCCESSFUL',
+          paymentMethod,
+          ...(razorpayPaymentId ? { razorpayPaymentId } : {}),
+          ticketsIssued: true,
+          issuedTicketIds: batchTicketIds,
+          lastReconciledAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
       return {
         ticket: createdTickets[0],
         tickets: createdTickets,
         drawClosedAutomatically: reachedLimit,
+        idempotentReplay: false,
       };
     });
 
-    // Best-effort user notification
-    const notifId = `ntf-${Date.now()}-${uid.slice(0, 8)}`;
-    const ticketSummary =
-      outcome.tickets.length > 1
-        ? `${outcome.tickets.length} tickets (${outcome.tickets[0].ticketId} – ${outcome.tickets[outcome.tickets.length - 1].ticketId})`
-        : `Ticket ${outcome.ticket.ticketId}`;
+    if (!outcome.idempotentReplay) {
+      // Best-effort user notification
+      const notifId = `ntf-${Date.now()}-${uid.slice(0, 8)}`;
+      const ticketSummary =
+        outcome.tickets.length > 1
+          ? `${outcome.tickets.length} tickets (${outcome.tickets[0].ticketId} – ${outcome.tickets[outcome.tickets.length - 1].ticketId})`
+          : `Ticket ${outcome.ticket.ticketId}`;
 
-    await setDoc(doc(db, 'notifications', notifId), {
-      notificationId: notifId,
-      userId: uid,
-      title: outcome.drawClosedAutomatically
-        ? `${ticketSummary} Purchased & Draw Capacity Reached`
-        : `${ticketSummary} Purchased & Confirmed`,
-      message: outcome.drawClosedAutomatically
-        ? `${ticketSummary} generated. Draw ${drawId} reached 100% capacity and entered the 2-hour verification countdown.`
-        : `${ticketSummary} for ${outcome.ticket.drawName} confirmed.`,
-      type: 'DRAW_UPDATE',
-      read: false,
-      createdAt: serverTimestamp(),
-    });
+      await setDoc(doc(db, 'notifications', notifId), {
+        notificationId: notifId,
+        userId: uid,
+        title: outcome.drawClosedAutomatically
+          ? `${ticketSummary} Purchased & Draw Capacity Reached`
+          : `${ticketSummary} Purchased & Confirmed`,
+        message: outcome.drawClosedAutomatically
+          ? `${ticketSummary} generated. Draw ${drawId} reached 100% capacity and entered the 2-hour verification countdown.`
+          : `${ticketSummary} for ${outcome.ticket.drawName} confirmed.`,
+        type: 'DRAW_UPDATE',
+        read: false,
+        createdAt: serverTimestamp(),
+      });
+    }
 
-    return outcome;
+    return {
+      ticket: outcome.ticket,
+      tickets: outcome.tickets,
+      drawClosedAutomatically: outcome.drawClosedAutomatically,
+    };
   } catch (error) {
     if (
       error instanceof Error &&
@@ -1021,6 +1071,220 @@ export async function adminFetchAllTickets(): Promise<TicketRecord[]> {
   }
 }
 
+export async function adminGiftFreeTickets(params: {
+  targetUid: string;
+  targetDisplayName: string;
+  drawId: string;
+  quantity: number;
+  giftNote?: string;
+  actorUid: string;
+  actorEmail: string;
+}): Promise<{ tickets: TicketRecord[]; drawClosedAutomatically: boolean }> {
+  const { targetUid, targetDisplayName, drawId, quantity, giftNote, actorUid, actorEmail } = params;
+  const safeDisplayName = (targetDisplayName || 'Participant').trim().slice(0, 80);
+  const safeQty = Number.isFinite(quantity) ? Math.floor(quantity) : 1;
+  const safeNote = (giftNote || '').trim().slice(0, 200);
+
+  if (!targetUid) {
+    throw new Error('Please select a recipient user first.');
+  }
+  if (!drawId) {
+    throw new Error('Please select an active draw first.');
+  }
+  if (safeQty < 1 || safeQty > 10) {
+    throw new Error('You can gift between 1 and 10 tickets per user per draw.');
+  }
+
+  const drawRef = doc(db, 'demonstrationDraws', drawId);
+  const entryId = `${drawId}_${targetUid}`;
+  const entryRef = doc(db, 'demonstrationEntries', entryId);
+  const counterRef = doc(db, 'counters', 'tickets');
+
+  try {
+    const outcome = await runTransaction(db, async (tx) => {
+      const [drawSnap, existingEntrySnap, counterSnap] = await Promise.all([
+        tx.get(drawRef),
+        tx.get(entryRef),
+        tx.get(counterRef),
+      ]);
+
+      if (!drawSnap.exists()) {
+        throw new Error('Selected draw does not exist in Firestore yet.');
+      }
+
+      const draw = drawSnap.data() as DemonstrationDraw;
+      if (draw.status !== 'ACTIVE') {
+        throw new Error(
+          `Draw "${draw.name}" is currently ${draw.status}. Activate booking first before gifting tickets.`,
+        );
+      }
+
+      const prevUserCount = existingEntrySnap.exists()
+        ? Math.max(1, Number(existingEntrySnap.data().ticketCount || 1))
+        : 0;
+
+      if (prevUserCount >= 10) {
+        throw new Error(`${safeDisplayName} already has the maximum 10 tickets in this draw.`);
+      }
+      if (prevUserCount + safeQty > 10) {
+        throw new Error(
+          `${safeDisplayName} already owns ${prevUserCount} ticket(s) in this draw. You can gift at most ${10 - prevUserCount} more.`,
+        );
+      }
+      if (draw.currentEntries + safeQty > draw.maxEntries) {
+        const slotsLeft = Math.max(0, draw.maxEntries - draw.currentEntries);
+        throw new Error(
+          slotsLeft === 0
+            ? 'This draw has reached maximum capacity. Increase max entries first.'
+            : `Only ${slotsLeft} ticket slot(s) remaining in this draw.`,
+        );
+      }
+
+      const prevCount = counterSnap.exists() ? Number(counterSnap.data().count || 0) : 0;
+      const nextCount = prevCount + safeQty;
+      const newEntries = draw.currentEntries + safeQty;
+      const reachedLimit = newEntries >= draw.maxEntries;
+      const countdownEndsAtMs = reachedLimit
+        ? Date.now() + 2 * 60 * 60 * 1000
+        : draw.countdownEndsAtMs;
+
+      if (counterSnap.exists()) {
+        tx.update(counterRef, { count: nextCount });
+      } else {
+        tx.set(counterRef, { count: nextCount });
+      }
+
+      const drawUpdate: Record<string, unknown> = {
+        currentEntries: newEntries,
+        status: reachedLimit ? 'RESULT_PENDING' : 'ACTIVE',
+        updatedAt: serverTimestamp(),
+      };
+      if (reachedLimit) {
+        drawUpdate.lockedAt = serverTimestamp();
+        drawUpdate.countdownEndsAtMs = countdownEndsAtMs;
+      }
+      tx.update(drawRef, drawUpdate);
+
+      const expectedCurrency = draw.currency || 'INR';
+      const batchTicketIds: string[] = [];
+      const createdTickets: TicketRecord[] = [];
+      const giftRef = `GIFT-${Date.now().toString(36).toUpperCase()}`.slice(0, 40);
+
+      for (let i = 1; i <= safeQty; i++) {
+        const seqNum = prevCount + i;
+        const ticketId = `BG-DEMO-${String(seqNum).padStart(6, '0')}`;
+        batchTicketIds.push(ticketId);
+
+        const qrPayload = JSON.stringify({
+          platform: 'BLACK_GOLD',
+          ticketId,
+          drawId,
+          amount: 0,
+          currency: expectedCurrency,
+          gift: 'ADMIN_GIFT',
+          issuedAt: new Date().toISOString(),
+        }).slice(0, 400);
+
+        const ticketRecord: TicketRecord = {
+          ticketId,
+          userId: targetUid,
+          drawId,
+          drawName: draw.name,
+          displayName: safeDisplayName,
+          ticketStatus: 'ACTIVE',
+          resultStatus: 'PENDING',
+          qrPayload,
+          ticketPrice: 0,
+          currency: expectedCurrency,
+          paymentMethod: 'ADMIN_GIFT',
+          paymentRef: `${giftRef}-${i}`.slice(0, 80),
+          paymentStatus: 'FREE',
+        };
+
+        createdTickets.push(ticketRecord);
+        tx.set(doc(db, 'tickets', ticketId), {
+          ...ticketRecord,
+          entryDate: serverTimestamp(),
+        });
+      }
+
+      const newUserTotalCount = prevUserCount + safeQty;
+      if (existingEntrySnap.exists()) {
+        tx.update(entryRef, {
+          ticketId: batchTicketIds[0],
+          displayName: safeDisplayName,
+          ticketCount: newUserTotalCount,
+          lastBatchTickets: batchTicketIds,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        tx.set(entryRef, {
+          entryId,
+          userId: targetUid,
+          drawId,
+          ticketId: batchTicketIds[0],
+          displayName: safeDisplayName,
+          ticketCount: newUserTotalCount,
+          lastBatchTickets: batchTicketIds,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      return {
+        tickets: createdTickets,
+        drawName: draw.name,
+        drawClosedAutomatically: reachedLimit,
+      };
+    });
+
+    const ticketSummary =
+      outcome.tickets.length > 1
+        ? `${outcome.tickets.length} complimentary tickets (${outcome.tickets[0].ticketId} – ${outcome.tickets[outcome.tickets.length - 1].ticketId})`
+        : `Complimentary ticket ${outcome.tickets[0].ticketId}`;
+
+    const notifId = `ntf-gift-${Date.now()}-${targetUid.slice(0, 6)}`;
+    await setDoc(doc(db, 'notifications', notifId), {
+      notificationId: notifId,
+      userId: targetUid,
+      title: 'Free Ticket Gifted by Admin!',
+      message: `${ticketSummary} added for free to your account for "${outcome.drawName}".${safeNote ? ` Note: ${safeNote}` : ''}`,
+      type: 'ADMIN',
+      read: false,
+      createdAt: serverTimestamp(),
+    });
+
+    await logAdminAction(
+      actorUid,
+      actorEmail,
+      'GIFT_FREE_TICKET',
+      'tickets',
+      targetUid,
+      `Gifted ${safeQty} free ticket(s) (${outcome.tickets.map((t) => t.ticketId).join(', ')}) to ${safeDisplayName} (${targetUid}) for draw ${drawId}.${safeNote ? ` Reason: ${safeNote}` : ''}`,
+    );
+
+    return {
+      tickets: outcome.tickets,
+      drawClosedAutomatically: outcome.drawClosedAutomatically,
+    };
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message.includes('Maximum') ||
+        error.message.includes('already owns') ||
+        error.message.includes('already has') ||
+        error.message.includes('remaining') ||
+        error.message.includes('capacity') ||
+        error.message.includes('currently') ||
+        error.message.includes('select') ||
+        error.message.includes('exist'))
+    ) {
+      throw error;
+    }
+    return handleFirestoreError(error, OperationType.WRITE, `tickets`);
+  }
+}
+
 export async function adminFetchDrawTickets(drawId: string): Promise<TicketRecord[]> {
   try {
     const q = query(collection(db, 'tickets'), where('drawId', '==', drawId), limit(500));
@@ -1334,5 +1598,129 @@ export async function adminSaveAdminRole(
     );
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `admins/${safeUid}`);
+  }
+}
+
+export async function fetchUserPaymentTransactions(
+  uid: string,
+): Promise<PaymentTransactionRecord[]> {
+  try {
+    const q = query(
+      collection(db, 'paymentTransactions'),
+      where('userId', '==', uid),
+      limit(100),
+    );
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as PaymentTransactionRecord);
+  } catch (error) {
+    return handleFirestoreError(error, OperationType.LIST, 'paymentTransactions');
+  }
+}
+
+export async function adminFetchAllPaymentTransactions(): Promise<PaymentTransactionRecord[]> {
+  try {
+    const q = query(collection(db, 'paymentTransactions'), limit(500));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as PaymentTransactionRecord);
+  } catch (error) {
+    return handleFirestoreError(error, OperationType.LIST, 'paymentTransactions');
+  }
+}
+
+export async function markTransactionProcessing(orderId: string): Promise<void> {
+  if (!orderId) return;
+  try {
+    await updateDoc(doc(db, 'paymentTransactions', orderId), {
+      status: 'PAYMENT_PROCESSING',
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Non-blocking best-effort status transition before gateway popup opens
+  }
+}
+
+export async function fetchUserSessions(uid: string): Promise<UserSessionRecord[]> {
+  try {
+    const q = query(collection(db, 'users', uid, 'sessions'), limit(30));
+    const snap = await getDocs(q);
+    return snap.docs.map((d) => d.data() as UserSessionRecord);
+  } catch (error) {
+    return handleFirestoreError(error, OperationType.LIST, `users/${uid}/sessions`);
+  }
+}
+
+export async function registerOrTouchUserSession(
+  uid: string,
+  sessionId: string,
+  deviceLabel: string,
+  userAgent: string,
+): Promise<UserSessionRecord | null> {
+  const safeSessionId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+  if (!safeSessionId || !uid) return null;
+  try {
+    const ipAddress = (await fetchClientIpAddress()) || 'unknown';
+    const ref = doc(db, 'users', uid, 'sessions', safeSessionId);
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      const record: UserSessionRecord = {
+        sessionId: safeSessionId,
+        userId: uid,
+        deviceLabel: deviceLabel.slice(0, 120) || 'Web Browser',
+        userAgent: userAgent.slice(0, 400),
+        ipAddress: ipAddress.slice(0, 64),
+        revoked: false,
+      };
+      await setDoc(ref, {
+        ...record,
+        createdAt: serverTimestamp(),
+        lastActiveAt: serverTimestamp(),
+      });
+      return record;
+    }
+    const existing = snap.data() as UserSessionRecord;
+    if (existing.revoked) {
+      return existing;
+    }
+    await updateDoc(ref, {
+      ipAddress: ipAddress.slice(0, 64),
+      deviceLabel: deviceLabel.slice(0, 120) || existing.deviceLabel,
+      lastActiveAt: serverTimestamp(),
+    });
+    return { ...existing, ipAddress };
+  } catch {
+    return null;
+  }
+}
+
+export async function revokeUserSession(uid: string, sessionId: string): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'users', uid, 'sessions', sessionId), {
+      revoked: true,
+      lastActiveAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}/sessions/${sessionId}`);
+  }
+}
+
+export async function revokeOtherUserSessions(
+  uid: string,
+  currentSessionId: string,
+): Promise<number> {
+  try {
+    const sessions = await fetchUserSessions(uid);
+    const targets = sessions.filter((s) => s.sessionId !== currentSessionId && !s.revoked);
+    if (targets.length === 0) return 0;
+    const batch = writeBatch(db);
+    for (const s of targets) {
+      batch.update(doc(db, 'users', uid, 'sessions', s.sessionId), {
+        revoked: true,
+        lastActiveAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+    return targets.length;
+  } catch (error) {
+    return handleFirestoreError(error, OperationType.UPDATE, `users/${uid}/sessions`);
   }
 }
