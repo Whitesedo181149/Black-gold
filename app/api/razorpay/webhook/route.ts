@@ -10,7 +10,14 @@ import {
   recordWebhookEvent,
 } from '@/lib/enterprise-resilience';
 import { extractClientIp } from '@/lib/login-rate-limit';
-import { getRazorpayBasicAuthHeader, getRazorpayConfig } from '@/lib/razorpay-config';
+import {
+  getRazorpayBasicAuthHeader,
+  getRazorpayConfig,
+  verifyRazorpayWebhookBodySignature,
+} from '@/lib/razorpay-config';
+
+export const dynamic = 'force-dynamic';
+export const revalidate = 0;
 
 interface RazorpayWebhookPayload {
   event?: string;
@@ -116,13 +123,20 @@ async function verifyEventViaRazorpayApiKey(params: {
 
 export async function GET() {
   const cfg = getRazorpayConfig();
-  return NextResponse.json({
-    ok: cfg.configured,
-    provider: 'Razorpay',
-    configured: cfg.configured,
-    mode: cfg.mode,
-    verificationMode: cfg.verificationMode,
-  });
+  return NextResponse.json(
+    {
+      ok: cfg.configured,
+      provider: 'Razorpay',
+      configured: cfg.configured,
+      mode: cfg.mode,
+      verificationMode: cfg.verificationMode,
+    },
+    {
+      headers: {
+        'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+      },
+    },
+  );
 }
 
 export async function POST(req: NextRequest) {
@@ -160,7 +174,8 @@ export async function POST(req: NextRequest) {
 
       const sigBuf = Buffer.from(signature.toLowerCase(), 'hex');
       const expBuf = Buffer.from(expectedSig.toLowerCase(), 'hex');
-      if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      const sdkValid = verifyRazorpayWebhookBodySignature(rawBody, signature, cfg.webhookSecret);
+      if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf) || !sdkValid) {
         recordSecurityAlert(
           'WEBHOOK_SIGNATURE',
           ip,

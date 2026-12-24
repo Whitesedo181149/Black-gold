@@ -18,7 +18,13 @@ import {
   updatePaymentTransactionDoc,
   type FirestoreValue,
 } from '@/lib/firestore-rest';
-import { getRazorpayBasicAuthHeader, getRazorpayConfig } from '@/lib/razorpay-config';
+import {
+  createRazorpaySdk,
+  getRazorpayConfig,
+  verifyRazorpayCheckoutSignature,
+} from '@/lib/razorpay-config';
+
+export const dynamic = 'force-dynamic';
 
 const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 const VALID_ORDER_RE = /^order_[A-Za-z0-9]{6,64}$/;
@@ -33,7 +39,10 @@ export async function POST(req: NextRequest) {
   const finish = (body: unknown, status = 200) => {
     recordRouteMetric('/api/razorpay/verify-payment', performance.now() - start, status);
     done();
-    return NextResponse.json(body, { status });
+    return NextResponse.json(body, {
+      status,
+      headers: { 'Cache-Control': 'no-store' },
+    });
   };
 
   try {
@@ -41,7 +50,8 @@ export async function POST(req: NextRequest) {
     const bearerToken = req.headers.get('authorization')?.slice(7).trim() || '';
 
     const cfg = getRazorpayConfig();
-    if (!cfg.configured) {
+    const sdk = createRazorpaySdk(cfg);
+    if (!cfg.configured || !sdk) {
       return finish({ error: 'Razorpay API keys are not configured on the server.' }, 503);
     }
 
@@ -68,7 +78,7 @@ export async function POST(req: NextRequest) {
       return finish({ error: 'Invalid Razorpay payment verification payload.' }, 400);
     }
 
-    // 1. Constant-time HMAC-SHA256 signature verification using API Key Secret
+    // 1. Constant-time + Official Razorpay SDK signature verification
     const expectedHex = crypto
       .createHmac('sha256', cfg.keySecret)
       .update(`${orderId}|${paymentId}`)
@@ -76,7 +86,16 @@ export async function POST(req: NextRequest) {
 
     const sigBuf = Buffer.from(signature.toLowerCase(), 'hex');
     const expBuf = Buffer.from(expectedHex.toLowerCase(), 'hex');
-    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    const sdkVerified = verifyRazorpayCheckoutSignature({
+      orderId,
+      paymentId,
+      signature,
+      keySecret: cfg.keySecret,
+    });
+    const timingSafeMatch =
+      sigBuf.length === expBuf.length && crypto.timingSafeEqual(sigBuf, expBuf);
+
+    if (!timingSafeMatch || !sdkVerified) {
       recordPaymentTelemetry('failure');
       recordSecurityAlert(
         'PAYMENT_MISMATCH',
@@ -90,33 +109,22 @@ export async function POST(req: NextRequest) {
       return finish({ error: 'Razorpay payment signature verification failed.' }, 400);
     }
 
-    // 2. Verify authoritative draw price and Razorpay order/payment records server-side using API Key
-    const authHeader = getRazorpayBasicAuthHeader(cfg);
-    const [drawRes, rzpOrderRes, rzpPayRes] = await Promise.all([
+    // 2. Verify authoritative draw price and Razorpay order/payment records server-side via SDK
+    const [drawRes, rzpOrder, rzpPayment] = await Promise.all([
       fetchWithResilience(
         'firestore',
         getFirestoreDocUrl('demonstrationDraws', drawId),
         { headers: { Authorization: `Bearer ${bearerToken}` } },
         { timeoutMs: 5000, maxRetries: 1, idempotent: true },
       ),
-      fetchWithResilience(
-        'razorpay',
-        `https://api.razorpay.com/v1/orders/${encodeURIComponent(orderId)}`,
-        { headers: { Authorization: authHeader } },
-        { timeoutMs: 6000, maxRetries: 2, idempotent: true },
-      ),
-      fetchWithResilience(
-        'razorpay',
-        `https://api.razorpay.com/v1/payments/${encodeURIComponent(paymentId)}`,
-        { headers: { Authorization: authHeader } },
-        { timeoutMs: 6000, maxRetries: 2, idempotent: true },
-      ),
+      sdk.orders.fetch(orderId).catch(() => null),
+      sdk.payments.fetch(paymentId).catch(() => null),
     ]);
 
     if (!drawRes.ok) {
       return finish({ error: 'Unable to verify draw details.' }, 404);
     }
-    if (!rzpOrderRes.ok || !rzpPayRes.ok) {
+    if (!rzpOrder || !rzpPayment) {
       return finish({ error: 'Unable to confirm payment status with Razorpay.' }, 502);
     }
 
@@ -126,32 +134,27 @@ export async function POST(req: NextRequest) {
     const expectedPrice = readNum(drawJson.fields?.ticketPrice);
     const expectedCurrency = (readStr(drawJson.fields?.currency) || 'INR').trim().toUpperCase();
 
-    const rzpOrder = (await rzpOrderRes.json()) as {
-      id?: string;
-      amount?: number;
-      currency?: string;
-      notes?: Record<string, string>;
-    };
-    const rzpPayment = (await rzpPayRes.json()) as {
+    const orderNotes = (rzpOrder as { notes?: Record<string, string> }).notes || {};
+    const paymentObj = rzpPayment as {
       id?: string;
       order_id?: string;
       status?: string;
-      amount?: number;
+      amount?: number | string;
       currency?: string;
       method?: string;
-      error_description?: string;
+      error_description?: string | null;
     };
 
     const orderQuantity = Math.max(
       1,
-      Math.min(10, Math.floor(Number(rzpOrder.notes?.quantity || 1))),
+      Math.min(10, Math.floor(Number(orderNotes.quantity || 1))),
     );
     const expectedAmountSubunits = Math.round(expectedPrice * orderQuantity * 100);
 
     if (
-      rzpOrder.notes?.drawId !== drawId ||
-      rzpOrder.notes?.uid !== authUser.uid ||
-      rzpPayment.order_id !== orderId
+      orderNotes.drawId !== drawId ||
+      orderNotes.uid !== authUser.uid ||
+      paymentObj.order_id !== orderId
     ) {
       recordPaymentTelemetry('failure');
       recordSecurityAlert(
@@ -162,19 +165,20 @@ export async function POST(req: NextRequest) {
       return finish({ error: 'Payment record does not match the current user or draw.' }, 403);
     }
 
-    if (rzpPayment.status !== 'captured' && rzpPayment.status !== 'authorized') {
-      const reason = rzpPayment.error_description || `Razorpay payment is ${rzpPayment.status || 'incomplete'}.`;
+    if (paymentObj.status !== 'captured' && paymentObj.status !== 'authorized') {
+      const reason =
+        paymentObj.error_description || `Razorpay payment is ${paymentObj.status || 'incomplete'}.`;
       recordPaymentTelemetry('failure');
       await updatePaymentTransactionDoc(bearerToken, orderId, {
-        status: { stringValue: rzpPayment.status === 'failed' ? 'PAYMENT_FAILED' : 'PAYMENT_PROCESSING' },
+        status: { stringValue: paymentObj.status === 'failed' ? 'PAYMENT_FAILED' : 'PAYMENT_PROCESSING' },
         razorpayPaymentId: { stringValue: paymentId },
         failureReason: { stringValue: reason.slice(0, 400) },
       }).catch(() => {});
       return finish({ error: reason }, 402);
     }
 
-    const paidSubunits = Number(rzpPayment.amount || 0);
-    const paidCurrency = (rzpPayment.currency || 'INR').toUpperCase();
+    const paidSubunits = Number(paymentObj.amount || 0);
+    const paidCurrency = (paymentObj.currency || 'INR').toUpperCase();
     if (paidSubunits < expectedAmountSubunits || paidCurrency !== expectedCurrency) {
       recordPaymentTelemetry('failure');
       recordSecurityAlert(
@@ -185,7 +189,7 @@ export async function POST(req: NextRequest) {
       return finish({ error: 'Paid amount or currency does not match the ticket total.' }, 400);
     }
 
-    const rawMethod = (rzpPayment.method || 'gateway').toUpperCase().replace(/[^A-Z0-9_]/g, '');
+    const rawMethod = (paymentObj.method || 'gateway').toUpperCase().replace(/[^A-Z0-9_]/g, '');
     const methodLabel = `RAZORPAY_${rawMethod}`.slice(0, 40);
 
     await updatePaymentTransactionDoc(

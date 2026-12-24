@@ -16,6 +16,8 @@ import {
 } from '@/lib/firestore-rest';
 import { getRazorpayBasicAuthHeader, getRazorpayConfig } from '@/lib/razorpay-config';
 
+export const dynamic = 'force-dynamic';
+
 export async function POST(req: NextRequest) {
   const start = performance.now();
   const done = beginTrackedRequest();

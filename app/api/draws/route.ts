@@ -9,6 +9,8 @@ import {
 import { getProjectDbBaseUrl } from '@/lib/firestore-rest';
 import { PREVIEW_DRAWS } from '@/lib/default-cms';
 
+export const dynamic = 'force-dynamic';
+
 export async function GET() {
   const start = performance.now();
   const done = beginTrackedRequest();

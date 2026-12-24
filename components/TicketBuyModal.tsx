@@ -240,8 +240,19 @@ function TicketBuyModalInner({
   const [gatewayState, setGatewayState] = useState<{
     checked: boolean;
     configured: boolean;
+    sdkInitialized: boolean;
+    liveReachable: boolean | null;
+    liveMessage?: string;
+    checkFailed: boolean;
     mode: 'live' | 'test' | 'unconfigured';
-  }>({ checked: false, configured: false, mode: 'unconfigured' });
+  }>({
+    checked: false,
+    configured: false,
+    sdkInitialized: false,
+    liveReachable: null,
+    checkFailed: false,
+    mode: 'unconfigured',
+  });
 
   const reconcileInFlightRef = useRef(false);
 
@@ -362,21 +373,93 @@ function TicketBuyModalInner({
     [user, isOnline, uid, draw.drawId, draw.ticketPrice, draw.currency, displayName, onPurchased],
   );
 
-  useEffect(() => {
-    let cancelled = false;
-    fetch('/api/razorpay/create-order', { cache: 'no-store' })
-      .then((res) => res.json())
-      .then((data: { configured?: boolean; mode?: 'live' | 'test' | 'unconfigured' }) => {
-        if (cancelled) return;
+  const checkGatewayStatus = useCallback(async (startAttempt = 0) => {
+    let lastErrorMessage = 'Unable to verify gateway status right now. Check connection and retry.';
+    for (let attempt = startAttempt; attempt < 2; attempt++) {
+      try {
+        const res = await fetch(`/api/razorpay/create-order?verify=1&_t=${Date.now()}`, {
+          cache: 'no-store',
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!res.ok) {
+          lastErrorMessage = `Gateway status check returned HTTP ${res.status}. You can retry below or click Pay to test directly.`;
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, 700));
+            continue;
+          }
+          break;
+        }
+        const data = (await res.json()) as {
+          configured?: boolean;
+          sdkInitialized?: boolean;
+          liveReachable?: boolean | null;
+          liveMessage?: string;
+          mode?: 'live' | 'test' | 'unconfigured';
+        };
         setGatewayState({
           checked: true,
           configured: Boolean(data.configured),
+          sdkInitialized: Boolean(data.sdkInitialized),
+          liveReachable: typeof data.liveReachable === 'boolean' ? data.liveReachable : null,
+          liveMessage: data.liveMessage,
+          checkFailed: false,
           mode: data.mode || 'unconfigured',
         });
+        return;
+      } catch {
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 700));
+          continue;
+        }
+      }
+    }
+
+    setGatewayState({
+      checked: true,
+      configured: false,
+      sdkInitialized: false,
+      liveReachable: null,
+      checkFailed: true,
+      liveMessage: lastErrorMessage,
+      mode: 'unconfigured',
+    });
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch(`/api/razorpay/create-order?verify=1&_t=${Date.now()}`, {
+      cache: 'no-store',
+      signal: AbortSignal.timeout(8000),
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        return res.json();
       })
+      .then(
+        (data: {
+          configured?: boolean;
+          sdkInitialized?: boolean;
+          liveReachable?: boolean | null;
+          liveMessage?: string;
+          mode?: 'live' | 'test' | 'unconfigured';
+        }) => {
+          if (cancelled) return;
+          setGatewayState({
+            checked: true,
+            configured: Boolean(data.configured),
+            sdkInitialized: Boolean(data.sdkInitialized),
+            liveReachable: typeof data.liveReachable === 'boolean' ? data.liveReachable : null,
+            liveMessage: data.liveMessage,
+            checkFailed: false,
+            mode: data.mode || 'unconfigured',
+          });
+        },
+      )
       .catch(() => {
         if (cancelled) return;
-        setGatewayState({ checked: true, configured: false, mode: 'unconfigured' });
+        void checkGatewayStatus(1);
       });
 
     fetchUserTickets(uid)
@@ -419,7 +502,7 @@ function TicketBuyModalInner({
     return () => {
       cancelled = true;
     };
-  }, [draw.drawId, uid, reconcileOrderById]);
+  }, [draw.drawId, uid, reconcileOrderById, checkGatewayStatus]);
 
   // Auto-reconcile pending payment immediately on reconnect AND poll directly via Razorpay API Key
   useEffect(() => {
@@ -914,19 +997,31 @@ function TicketBuyModalInner({
                   <Lock className="h-3.5 w-3.5 shrink-0" />
                   <span>Powered by Razorpay Secure Checkout</span>
                 </div>
-                {gatewayState.checked && (
+                {gatewayState.checked ? (
                   <span
                     className={`rounded-md px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
-                      gatewayState.configured
-                        ? 'border border-emerald-500/40 bg-emerald-950/40 text-emerald-300'
-                        : 'border border-amber-500/40 bg-amber-950/40 text-amber-200'
+                      gatewayState.checkFailed
+                        ? 'border border-amber-500/40 bg-amber-950/40 text-amber-200'
+                        : gatewayState.configured && gatewayState.liveReachable === false
+                          ? 'border border-red-500/40 bg-red-950/40 text-red-200'
+                          : gatewayState.configured
+                            ? 'border border-emerald-500/40 bg-emerald-950/40 text-emerald-300'
+                            : 'border border-amber-500/40 bg-amber-950/40 text-amber-200'
                     }`}
                   >
-                    {gatewayState.configured
-                      ? gatewayState.mode === 'live'
-                        ? 'Live Ready'
-                        : 'Test Ready'
-                      : 'Keys Required'}
+                    {gatewayState.checkFailed
+                      ? 'Retry Check'
+                      : gatewayState.configured && gatewayState.liveReachable === false
+                        ? 'Auth Error'
+                        : gatewayState.configured
+                          ? gatewayState.mode === 'live'
+                            ? 'Live Ready'
+                            : 'Test Mode Ready'
+                          : 'Keys Required'}
+                  </span>
+                ) : (
+                  <span className="rounded-md border border-white/15 bg-black/40 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-[#c9c5bc]">
+                    Checking...
                   </span>
                 )}
               </div>
@@ -950,20 +1045,59 @@ function TicketBuyModalInner({
                 </div>
               </div>
 
-              {gatewayState.checked && gatewayState.configured && (
+              {gatewayState.checked && gatewayState.configured && gatewayState.liveReachable !== false && (
                 <p className="mt-2.5 text-[11px] text-[#a8a49c]">
                   Direct Razorpay API Key verification &amp; automatic pending-order recovery
                   enabled.
                 </p>
               )}
 
-              {gatewayState.checked && !gatewayState.configured && (
-                <p className="mt-3 text-[11px] leading-relaxed text-amber-200">
-                  Razorpay API keys are not configured yet. Add{' '}
-                  <span className="font-mono-tabular font-semibold">RAZORPAY_KEY_ID</span> and{' '}
-                  <span className="font-mono-tabular font-semibold">RAZORPAY_KEY_SECRET</span> in
-                  AI Studio Settings &rarr; Secrets to accept payments.
-                </p>
+              {gatewayState.checked && gatewayState.configured && gatewayState.liveReachable === false && (
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] leading-relaxed text-red-200">
+                  <span>
+                    {gatewayState.liveMessage ||
+                      'Razorpay rejected the configured API credentials. Verify key_id & key_secret in Settings -> Secrets.'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void checkGatewayStatus(0)}
+                    className="rounded border border-red-400/40 px-2 py-0.5 text-[10px] font-semibold text-red-100 hover:bg-red-950/50"
+                  >
+                    Recheck
+                  </button>
+                </div>
+              )}
+
+              {gatewayState.checked && gatewayState.checkFailed && (
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] leading-relaxed text-amber-200">
+                  <span>{gatewayState.liveMessage}</span>
+                  <button
+                    type="button"
+                    onClick={() => void checkGatewayStatus(0)}
+                    className="rounded border border-amber-400/40 px-2 py-0.5 text-[10px] font-semibold text-amber-100 hover:bg-amber-950/50"
+                  >
+                    Recheck Gateway
+                  </button>
+                </div>
+              )}
+
+              {gatewayState.checked && !gatewayState.checkFailed && !gatewayState.configured && (
+                <div className="mt-3 space-y-1.5 text-[11px] leading-relaxed text-amber-200">
+                  <p>
+                    Razorpay API keys are not detected by the running server yet. Verify{' '}
+                    <span className="font-mono-tabular font-semibold">RAZORPAY_KEY_ID</span> and{' '}
+                    <span className="font-mono-tabular font-semibold">RAZORPAY_KEY_SECRET</span> in
+                    AI Studio Settings &rarr; Secrets (and redeploy/publish if you added them after
+                    the last publish).
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void checkGatewayStatus(0)}
+                    className="rounded border border-amber-400/40 px-2 py-0.5 text-[10px] font-semibold text-amber-100 hover:bg-amber-950/50"
+                  >
+                    Recheck Status
+                  </button>
+                </div>
               )}
             </div>
           )}
@@ -1004,7 +1138,10 @@ function TicketBuyModalInner({
               busy ||
               !isOnline ||
               maxPurchasableNow <= 0 ||
-              (ticketPrice > 0 && gatewayState.checked && !gatewayState.configured)
+              (ticketPrice > 0 &&
+                gatewayState.checked &&
+                !gatewayState.checkFailed &&
+                !gatewayState.configured)
             }
             className="gold-cta-btn flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-60"
           >

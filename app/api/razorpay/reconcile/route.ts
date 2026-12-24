@@ -19,6 +19,8 @@ import {
 import { getRazorpayBasicAuthHeader, getRazorpayConfig } from '@/lib/razorpay-config';
 import type { PaymentLifecycleStatus, PaymentTransactionRecord } from '@/lib/types';
 
+export const dynamic = 'force-dynamic';
+
 interface ReconciledResult {
   orderId: string;
   drawId: string;

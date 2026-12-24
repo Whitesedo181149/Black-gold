@@ -5,9 +5,11 @@ import {
   beginTrackedRequest,
   CircuitOpenError,
   fetchWithResilience,
+  getCachedValue,
   recordPaymentTelemetry,
   recordRouteMetric,
   recordSystemError,
+  setCachedValue,
 } from '@/lib/enterprise-resilience';
 import {
   createPaymentTransactionDoc,
@@ -17,22 +19,66 @@ import {
   readStr,
   type FirestoreValue,
 } from '@/lib/firestore-rest';
+import {
+  createRazorpaySdk,
+  extractRazorpaySdkError,
+  getRazorpayConfig,
+  verifyRazorpayGatewayCredentials,
+  type RazorpayCredentialCheckResult,
+} from '@/lib/razorpay-config';
 
-import { getRazorpayBasicAuthHeader, getRazorpayConfig } from '@/lib/razorpay-config';
+export const dynamic = 'force-dynamic';
+export const revalidate = 0;
 
 const VALID_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
 
-export async function GET() {
+export async function GET(req: NextRequest) {
   const start = performance.now();
   const done = beginTrackedRequest();
   try {
     const cfg = getRazorpayConfig();
+    const shouldVerify = req.nextUrl.searchParams.get('verify') === '1';
+
+    let sdkInitialized = false;
+    let liveReachable: boolean | null = null;
+    let liveMessage: string | undefined;
+
+    if (cfg.configured) {
+      const sdk = createRazorpaySdk(cfg);
+      sdkInitialized = Boolean(sdk);
+
+      if (shouldVerify && sdkInitialized) {
+        const cacheKey = `rzp_live_probe_${cfg.mode}_${cfg.maskedKeyId}`;
+        let probe = await getCachedValue<RazorpayCredentialCheckResult>(cacheKey);
+        if (!probe) {
+          probe = await verifyRazorpayGatewayCredentials();
+          await setCachedValue(cacheKey, probe, probe.ok ? 60_000 : 10_000);
+        }
+        liveReachable = probe.ok;
+        liveMessage = probe.ok ? undefined : probe.message;
+      }
+    }
+
     recordRouteMetric('/api/razorpay/create-order', performance.now() - start, 200);
-    return NextResponse.json({
-      configured: cfg.configured,
-      mode: cfg.mode,
-      verificationMode: cfg.verificationMode,
-    });
+    return NextResponse.json(
+      {
+        configured: cfg.configured,
+        sdkInitialized,
+        liveReachable,
+        ...(liveMessage ? { liveMessage } : {}),
+        mode: cfg.mode,
+        maskedKeyId: cfg.maskedKeyId,
+        keyIdSource: cfg.keyIdEnvName,
+        keySecretSource: cfg.keySecretEnvName,
+        verificationMode: cfg.verificationMode,
+      },
+      {
+        headers: {
+          'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+          Pragma: 'no-cache',
+        },
+      },
+    );
   } finally {
     done();
   }
@@ -47,7 +93,12 @@ export async function POST(req: NextRequest) {
     finalStatus = status;
     recordRouteMetric('/api/razorpay/create-order', performance.now() - start, finalStatus);
     done();
-    return NextResponse.json(body, { status });
+    return NextResponse.json(body, {
+      status,
+      headers: {
+        'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
+      },
+    });
   };
 
   try {
@@ -174,18 +225,17 @@ export async function POST(req: NextRequest) {
     }
 
     const cfg = getRazorpayConfig();
-    if (!cfg.configured) {
+    const sdk = createRazorpaySdk(cfg);
+    if (!cfg.configured || !sdk) {
       return finish(
         {
           configured: false,
           error:
-            'Razorpay gateway keys are not configured yet. Please add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in Settings -> Secrets.',
+            'Razorpay gateway keys are not configured yet. Please add RAZORPAY_KEY_ID and RAZORPAY_KEY_SECRET in Settings -> Secrets and redeploy if needed.',
         },
         503,
       );
     }
-
-    const authHeader = getRazorpayBasicAuthHeader(cfg);
 
     // Guard against duplicate charges / interrupted payments:
     // Check if there is an existing unresolved or un-issued transaction for this user + draw!
@@ -199,41 +249,31 @@ export async function POST(req: NextRequest) {
     );
 
     for (const pendingTx of existingForDraw) {
-      // Query Razorpay order payments directly to ensure we NEVER ask user to pay again if already paid!
       try {
-        const payListRes = await fetchWithResilience(
-          'razorpay',
-          `https://api.razorpay.com/v1/orders/${encodeURIComponent(pendingTx.orderId)}/payments`,
-          { headers: { Authorization: authHeader } },
-          { timeoutMs: 6000, maxRetries: 1, idempotent: true },
+        const payList = (await sdk.orders.fetchPayments(pendingTx.orderId)) as {
+          items?: Array<{ id?: string; status?: string; method?: string; amount?: number }>;
+        };
+        const captured = (payList.items || []).find(
+          (p) => p.status === 'captured' || p.status === 'authorized',
         );
-        if (payListRes.ok) {
-          const payList = (await payListRes.json()) as {
-            items?: Array<{ id?: string; status?: string; method?: string; amount?: number }>;
-          };
-          const captured = (payList.items || []).find(
-            (p) => p.status === 'captured' || p.status === 'authorized',
+        if (captured && captured.id) {
+          return finish(
+            {
+              configured: true,
+              alreadyPaidPendingReconcile: true,
+              existingOrderId: pendingTx.orderId,
+              existingPaymentId: captured.id,
+              quantity: pendingTx.quantity,
+              message:
+                'A completed payment from your previous attempt was detected. Reconciling and issuing your tickets automatically without charging you again.',
+            },
+            200,
           );
-          if (captured && captured.id) {
-            return finish(
-              {
-                configured: true,
-                alreadyPaidPendingReconcile: true,
-                existingOrderId: pendingTx.orderId,
-                existingPaymentId: captured.id,
-                quantity: pendingTx.quantity,
-                message:
-                  'A completed payment from your previous attempt was detected. Reconciling and issuing your tickets automatically without charging you again.',
-              },
-              200,
-            );
-          }
         }
       } catch {
         // Proceed to safe order reuse / creation check below
       }
 
-      // Reuse active pending order with same idempotencyKey or same quantity within last 20 minutes
       const createdAtMs =
         typeof pendingTx.createdAt === 'string' ? Date.parse(pendingTx.createdAt) : 0;
       const isFreshPending = createdAtMs > 0 && Date.now() - createdAtMs < 20 * 60 * 1000;
@@ -272,66 +312,52 @@ export async function POST(req: NextRequest) {
       40,
     );
 
-    // Order creation uses X-Razorpay-Idempotency? Note Razorpay Orders API doesn't fail on normal POST,
-    // and our server already checks/reuses existing fresh pending orders above.
-    const rzpRes = await fetchWithResilience(
-      'razorpay',
-      'https://api.razorpay.com/v1/orders',
-      {
-        method: 'POST',
-        headers: {
-          Authorization: authHeader,
-          'Content-Type': 'application/json',
+    let createdOrder: { id?: string; amount?: number | string; currency?: string };
+    try {
+      createdOrder = (await sdk.orders.create({
+        amount: amountSubunits,
+        currency,
+        receipt,
+        notes: {
+          drawId,
+          uid: authUser.uid,
+          quantity: String(quantity),
+          drawName: drawName.slice(0, 80),
+          idempotencyKey: clientIdem,
         },
-        body: JSON.stringify({
-          amount: amountSubunits,
-          currency,
-          receipt,
-          notes: {
-            drawId,
-            uid: authUser.uid,
-            quantity: String(quantity),
-            drawName: drawName.slice(0, 80),
-            idempotencyKey: clientIdem,
-          },
-        }),
-      },
-      { timeoutMs: 8000, idempotent: false },
-    );
-
-    const rzpBody = (await rzpRes.json()) as {
-      id?: string;
-      amount?: number;
-      currency?: string;
-      error?: { description?: string; reason?: string };
-    };
-
-    if (!rzpRes.ok || !rzpBody.id) {
+      })) as { id?: string; amount?: number | string; currency?: string };
+    } catch (sdkErr) {
+      const parsedErr = extractRazorpaySdkError(sdkErr);
       recordPaymentTelemetry('failure');
       recordSystemError(
         '/api/razorpay/create-order',
         'ERROR',
-        'Razorpay order creation rejected by gateway',
-        rzpBody.error?.description,
+        'Razorpay SDK order creation rejected',
+        parsedErr.description,
       );
       return finish(
         {
-          error:
-            rzpBody.error?.description ||
-            'Unable to create Razorpay payment order. Please check your Razorpay API keys.',
+          error: parsedErr.description || 'Unable to create Razorpay payment order.',
         },
-        502,
+        parsedErr.statusCode >= 400 && parsedErr.statusCode < 500 ? parsedErr.statusCode : 502,
       );
     }
 
-    // Persist safe PAYMENT_PENDING transaction BEFORE sending orderId to browser
+    if (!createdOrder.id) {
+      recordPaymentTelemetry('failure');
+      return finish({ error: 'Razorpay returned an incomplete order response.' }, 502);
+    }
+
+    const finalAmountSubunits = Number(createdOrder.amount ?? amountSubunits);
+    const finalCurrency = (createdOrder.currency || currency).toUpperCase();
+
     const safeDisplayName =
       typeof body.displayName === 'string' && body.displayName.trim()
         ? body.displayName.trim().slice(0, 80)
         : undefined;
 
     await createPaymentTransactionDoc(bearerToken, {
-      orderId: rzpBody.id,
+      orderId: createdOrder.id,
       idempotencyKey: clientIdem,
       userId: authUser.uid,
       userEmail: authUser.email || undefined,
@@ -340,8 +366,8 @@ export async function POST(req: NextRequest) {
       drawName,
       quantity,
       unitPrice: ticketPrice,
-      amount: (rzpBody.amount ?? amountSubunits) / 100,
-      currency: rzpBody.currency ?? currency,
+      amount: finalAmountSubunits / 100,
+      currency: finalCurrency,
       status: 'PAYMENT_PENDING',
       gateway: 'RAZORPAY',
       ticketsIssued: false,
@@ -352,10 +378,11 @@ export async function POST(req: NextRequest) {
     return finish({
       configured: true,
       freeEntry: false,
+      mode: cfg.mode,
       keyId: cfg.keyId,
-      orderId: rzpBody.id,
-      amount: rzpBody.amount ?? amountSubunits,
-      currency: rzpBody.currency ?? currency,
+      orderId: createdOrder.id,
+      amount: finalAmountSubunits,
+      currency: finalCurrency,
       quantity,
       drawId,
       drawName,
