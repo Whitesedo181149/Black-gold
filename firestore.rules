@@ -144,7 +144,7 @@ service cloud.firestore {
 
     function isValidTicket(data) {
       return data.keys().hasAll(['ticketId', 'userId', 'drawId', 'drawName', 'displayName', 'ticketStatus', 'resultStatus', 'qrPayload', 'entryDate'])
-        && data.keys().hasOnly(['ticketId', 'userId', 'drawId', 'drawName', 'displayName', 'ticketStatus', 'resultStatus', 'qrPayload', 'ticketPrice', 'currency', 'paymentMethod', 'paymentRef', 'paymentStatus', 'razorpayOrderId', 'razorpayPaymentId', 'entryDate'])
+        && data.keys().hasOnly(['ticketId', 'userId', 'drawId', 'drawName', 'displayName', 'ticketStatus', 'resultStatus', 'qrPayload', 'ticketPrice', 'currency', 'paymentMethod', 'paymentRef', 'paymentStatus', 'youpiOrderId', 'youpiPaymentId', 'utrNumber', 'entryDate'])
         && isValidId(data.ticketId)
         && isValidId(data.userId)
         && isValidId(data.drawId)
@@ -158,8 +158,9 @@ service cloud.firestore {
         && (!('paymentMethod' in data) || (data.paymentMethod is string && data.paymentMethod.size() <= 40))
         && (!('paymentRef' in data) || (data.paymentRef is string && data.paymentRef.size() <= 80))
         && (!('paymentStatus' in data) || data.paymentStatus in ['PAID', 'FREE'])
-        && (!('razorpayOrderId' in data) || (data.razorpayOrderId is string && data.razorpayOrderId.size() <= 80))
-        && (!('razorpayPaymentId' in data) || (data.razorpayPaymentId is string && data.razorpayPaymentId.size() <= 80))
+        && (!('youpiOrderId' in data) || (data.youpiOrderId is string && data.youpiOrderId.size() <= 80))
+        && (!('youpiPaymentId' in data) || (data.youpiPaymentId is string && data.youpiPaymentId.size() <= 80))
+        && (!('utrNumber' in data) || (data.utrNumber is string && data.utrNumber.size() <= 40))
         && data.entryDate is timestamp;
     }
 
@@ -201,6 +202,7 @@ service cloud.firestore {
           'aboutTitle', 'aboutBody', 'howItWorksSteps', 'faqs',
           'contactEmail', 'contactPhone', 'contactAddress',
           'footerNote', 'seoTitle', 'seoDescription', 'themeAccent',
+          'youpiPayeeVpa', 'youpiPayeeName',
           'socialLinks', 'otpExpirationMinutes', 'otpCooldownSeconds', 'updatedAt'
         ])
         && data.siteName is string && data.siteName.size() >= 1 && data.siteName.size() <= 80
@@ -221,6 +223,8 @@ service cloud.firestore {
         && (!('seoTitle' in data) || (data.seoTitle is string && data.seoTitle.size() <= 120))
         && (!('seoDescription' in data) || (data.seoDescription is string && data.seoDescription.size() <= 300))
         && (!('themeAccent' in data) || (data.themeAccent is string && data.themeAccent.size() <= 40))
+        && (!('youpiPayeeVpa' in data) || (data.youpiPayeeVpa is string && data.youpiPayeeVpa.size() <= 160))
+        && (!('youpiPayeeName' in data) || (data.youpiPayeeName is string && data.youpiPayeeName.size() <= 80))
         && (!('socialLinks' in data) || (data.socialLinks is list && data.socialLinks.size() <= 10))
         && (!('otpExpirationMinutes' in data) || (data.otpExpirationMinutes is int && data.otpExpirationMinutes >= 1 && data.otpExpirationMinutes <= 60))
         && (!('otpCooldownSeconds' in data) || (data.otpCooldownSeconds is int && data.otpCooldownSeconds >= 10 && data.otpCooldownSeconds <= 600))
@@ -288,7 +292,7 @@ service cloud.firestore {
         && data.keys().hasOnly([
           'orderId', 'idempotencyKey', 'userId', 'userEmail', 'displayName',
           'drawId', 'drawName', 'quantity', 'unitPrice', 'amount', 'currency',
-          'status', 'gateway', 'paymentMethod', 'razorpayPaymentId',
+          'status', 'gateway', 'paymentMethod', 'youpiPaymentId', 'utrNumber', 'upiApp', 'checkoutUrl',
           'ticketsIssued', 'issuedTicketIds', 'failureReason',
           'refundId', 'refundAmount', 'refundReason', 'refundStatus',
           'reconcileAttempts', 'escalatedToAdmin', 'lastReconciledAt',
@@ -309,9 +313,12 @@ service cloud.firestore {
           'PAYMENT_PENDING', 'PAYMENT_PROCESSING', 'PAYMENT_SUCCESSFUL', 'PAYMENT_FAILED',
           'REFUND_INITIATED', 'REFUND_PROCESSING', 'REFUND_COMPLETED', 'REFUND_FAILED'
         ]
-        && data.gateway in ['RAZORPAY', 'FREE']
+        && data.gateway in ['YOUPI_PG', 'FREE']
         && (!('paymentMethod' in data) || (data.paymentMethod is string && data.paymentMethod.size() <= 40))
-        && (!('razorpayPaymentId' in data) || (data.razorpayPaymentId is string && data.razorpayPaymentId.size() <= 80))
+        && (!('youpiPaymentId' in data) || (data.youpiPaymentId is string && data.youpiPaymentId.size() <= 80))
+        && (!('utrNumber' in data) || (data.utrNumber is string && data.utrNumber.size() <= 40))
+        && (!('upiApp' in data) || (data.upiApp is string && data.upiApp.size() <= 40))
+        && (!('checkoutUrl' in data) || (data.checkoutUrl is string && data.checkoutUrl.size() <= 500))
         && data.ticketsIssued is bool
         && (!('issuedTicketIds' in data) || (data.issuedTicketIds is list && data.issuedTicketIds.size() <= 10 && (data.issuedTicketIds.size() == 0 || data.issuedTicketIds[0] is string)))
         && (!('failureReason' in data) || (data.failureReason is string && data.failureReason.size() <= 400))
@@ -624,7 +631,7 @@ service cloud.firestore {
             && (!('issuedTicketIds' in incoming()) || incoming().issuedTicketIds.size() == 0 || existsAfter(/databases/$(database)/documents/tickets/$(incoming().issuedTicketIds[0])))
             && (!incoming().ticketsIssued || ('issuedTicketIds' in incoming() && incoming().issuedTicketIds.size() >= 1))
             && incoming().diff(existing()).affectedKeys().hasOnly([
-              'status', 'paymentMethod', 'razorpayPaymentId', 'ticketsIssued', 'issuedTicketIds',
+              'status', 'paymentMethod', 'youpiPaymentId', 'utrNumber', 'upiApp', 'checkoutUrl', 'ticketsIssued', 'issuedTicketIds',
               'failureReason', 'reconcileAttempts', 'escalatedToAdmin', 'lastReconciledAt', 'updatedAt'
             ])
           )

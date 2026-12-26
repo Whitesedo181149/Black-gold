@@ -41,9 +41,12 @@ export interface PaymentTransactionRecord {
   amount: number;
   currency: string;
   status: PaymentLifecycleStatus;
-  gateway: 'RAZORPAY' | 'FREE';
+  gateway: 'YOUPI_PG' | 'FREE';
   paymentMethod?: string;
-  razorpayPaymentId?: string;
+  youpiPaymentId?: string;
+  utrNumber?: string;
+  upiApp?: string;
+  checkoutUrl?: string;
   ticketsIssued: boolean;
   issuedTicketIds?: string[];
   failureReason?: string;
@@ -144,8 +147,9 @@ export interface TicketRecord {
   paymentMethod?: string;
   paymentRef?: string;
   paymentStatus?: 'PAID' | 'FREE';
-  razorpayOrderId?: string;
-  razorpayPaymentId?: string;
+  youpiOrderId?: string;
+  youpiPaymentId?: string;
+  utrNumber?: string;
   entryDate?: unknown;
 }
 
@@ -213,6 +217,8 @@ export interface WebsiteSettings {
   seoTitle: string;
   seoDescription: string;
   themeAccent: string;
+  youpiPayeeVpa?: string;
+  youpiPayeeName?: string;
   socialLinks: SocialLinkItem[];
   updatedAt?: unknown;
 }

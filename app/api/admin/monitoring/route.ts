@@ -6,10 +6,7 @@ import {
   recordRouteMetric,
 } from '@/lib/enterprise-resilience';
 import { checkFirestoreHealth, isVerifiedAdminFromToken } from '@/lib/firestore-rest';
-import {
-  getRazorpayConfig,
-  verifyRazorpayGatewayCredentials,
-} from '@/lib/razorpay-config';
+import { getRuntimeYoupiPgConfig, verifyYoupiGatewayHealth } from '@/lib/youpi-pg';
 
 export const dynamic = 'force-dynamic';
 
@@ -33,13 +30,13 @@ export async function GET(req: NextRequest) {
 
     const verifyGateway = req.nextUrl.searchParams.get('verifyGateway') === '1';
 
-    const [dbHealth, gatewayVerification] = await Promise.all([
+    const [dbHealth, ypCfg, gatewayVerification] = await Promise.all([
       checkFirestoreHealth(),
-      verifyGateway ? verifyRazorpayGatewayCredentials() : Promise.resolve(null),
+      getRuntimeYoupiPgConfig(),
+      verifyGateway ? verifyYoupiGatewayHealth() : Promise.resolve(null),
     ]);
 
     const telemetry = getTelemetrySnapshot();
-    const rzpCfg = getRazorpayConfig();
 
     return finish({
       generatedAtIso: new Date().toISOString(),
@@ -49,13 +46,13 @@ export async function GET(req: NextRequest) {
         latencyMs: dbHealth.latencyMs,
       },
       gateway: {
-        provider: 'Razorpay',
-        configured: rzpCfg.configured,
-        mode: rzpCfg.mode,
-        maskedKeyId: rzpCfg.maskedKeyId,
-        verificationMode: rzpCfg.verificationMode,
-        webhookSecretConfigured: rzpCfg.webhookSecretConfigured,
-        circuitState: telemetry.circuits.razorpay?.state || 'CLOSED',
+        provider: 'Youpi PG',
+        configured: ypCfg.configured,
+        mode: ypCfg.mode,
+        maskedIdentifier: ypCfg.maskedIdentifier,
+        verificationMode: ypCfg.verificationMode,
+        webhookSecretConfigured: ypCfg.webhookSecretConfigured,
+        circuitState: telemetry.circuits.youpi_pg?.state || 'CLOSED',
         ...(gatewayVerification ? { lastVerification: gatewayVerification } : {}),
       },
       ...telemetry,

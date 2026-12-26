@@ -12,7 +12,7 @@ This document describes the production architecture implemented in the codebase 
 - Automatically switches to shared distributed rate limiting across multiple instances whenever `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` are configured.
 
 ### 1.2 Resilience, Circuit Breakers & Caching (`/lib/enterprise-resilience.ts`)
-- `fetchWithResilience`: wraps upstream calls (`razorpay`, `firestore`, `google_certs`) with `AbortController` timeouts, exponential backoff + jitter on transient failures (`429`/`5xx`/network timeouts) for idempotent requests, and automatic circuit breakers (`CLOSED` -> `OPEN` -> `HALF_OPEN`) to prevent cascading failures.
+- `fetchWithResilience`: wraps upstream calls (`youpi_pg`, `firestore`, `google_certs`) with `AbortController` timeouts, exponential backoff + jitter on transient failures (`429`/`5xx`/network timeouts) for idempotent requests, and automatic circuit breakers (`CLOSED` -> `OPEN` -> `HALF_OPEN`) to prevent cascading failures.
 - `getCachedValue` / `setCachedValue`: LRU in-memory cache with optional Upstash Redis REST backing (`GET /api/draws` caches for 10s + `s-maxage=10, stale-while-revalidate=30`).
 - Live instance telemetry: tracks concurrent requests, active 5-minute user window, route Avg/P95/P99 latency, CPU/RSS/heap usage, auth lockouts, payment metrics, security alerts, error logs, and verified webhook delivery logs.
 
@@ -22,12 +22,12 @@ This document describes the production architecture implemented in the codebase 
 - Periodic 40-minute & reconnect-triggered Firebase ID token renewal.
 - Multi-device session registry (`/users/{uid}/sessions/{sessionId}`) allowing users to view active devices and revoke other sessions.
 
-### 1.4 Payment Safety, Disconnection Recovery & Refunds
-- **Pre-checkout ledger**: `POST /api/razorpay/create-order` checks Razorpay for any already-captured payment on unresolved orders for `(uid, drawId)` before creating a new order, reuses fresh pending orders via `idempotencyKey`, and records `paymentTransactions/{orderId}` (`PAYMENT_PENDING`) in Firestore.
-- **Disconnection recovery**: Client stores active pending order state, transitions to `PAYMENT_PROCESSING`, auto-reconciles when connectivity returns, and exposes **"Verify Payment Status"** (`POST /api/razorpay/reconcile`).
-- **Atomic idempotent ticket issuance**: `enterDemonstrationDraw` checks `paymentTransactions/{orderId}` inside `runTransaction` and enforces atomic creation (`ticketsIssued == true` bound in `/firestore.rules`), guaranteeing no duplicate tickets or double charges.
-- **API-Key Verified Callbacks & Optional Signed Webhooks**: `POST /api/razorpay/webhook` verifies incoming payment/order/refund notifications directly with Razorpay's API using `RAZORPAY_KEY_ID` & `RAZORPAY_KEY_SECRET` (or `X-Razorpay-Signature` HMAC-SHA256 if `RAZORPAY_WEBHOOK_SECRET` is also set) and deduplicates repeated deliveries.
-- **Refund management**: `POST /api/razorpay/refund` (Admin-only) supports full & partial Razorpay refunds with duplicate-refund blocking (`409 Conflict`), distinct lifecycle tracking (`REFUND_INITIATED`, `REFUND_PROCESSING`, `REFUND_COMPLETED`, `REFUND_FAILED`), and gateway reconciliation.
+### 1.4 Youpi PG UPI Safety, UTR Verification & Refunds
+- **Pre-checkout ledger**: `POST /api/youpi-pg/create-order` checks unresolved orders for `(uid, drawId)` before creating a new order, reuses fresh pending orders via `idempotencyKey`, computes minor-unit INR amounts using `bigint` arithmetic (`toPaise`), and records `paymentTransactions/{orderId}` (`PAYMENT_PENDING`) in Firestore.
+- **Disconnection & UTR recovery**: Users submit their 12-digit NPCI UTR (`POST /api/youpi-pg/submit-utr`) transitioning the order to `PAYMENT_PROCESSING`, auto-reconcile via `POST /api/youpi-pg/reconcile`, and never issue paid tickets until verified.
+- **Atomic ticket issuance**: Super Admin bank-statement verification (`POST /api/youpi-pg/admin-verify` + `adminIssuePaidTicketsForOrder`) or verified external Youpi PG portal callbacks atomically bind issued tickets to `paymentTransactions/{orderId}`.
+- **Signed Webhooks**: `POST /api/youpi-pg/webhook` verifies `X-Gateway-Signature: sha256=...`, `X-Gateway-Timestamp`, and `X-Gateway-Delivery` HMAC-SHA256 payloads with replay window protection.
+- **Refund management**: `POST /api/youpi-pg/refund` (Admin-only) records full or partial UPI refunds with duplicate-refund blocking (`409 Conflict`) and optional return UTR tracking.
 
 ---
 
@@ -61,18 +61,17 @@ This document describes the production architecture implemented in the codebase 
   - Enable **Firestore Point-in-Time Recovery (PITR)** and daily scheduled exports to a multi-region Cloud Storage bucket (`gs://.../firestore-backups`).
   - Maintain multi-region Firestore (`nam5` or `eur3` / `asia-south1` replica strategy per compliance region).
 
-### 2.4 Razorpay API Key Verification & Reconciliation Cron
-1. Set `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET` in production secrets (`RAZORPAY_WEBHOOK_SECRET` is optional because `/api/razorpay/webhook` and `/api/razorpay/reconcile` verify transactions directly against Razorpay using your API Key & Secret).
-2. In Razorpay Dashboard -> Webhooks (optional), configure endpoint:
-   `https://<your-domain>/api/razorpay/webhook`
-   Events: `payment.captured`, `payment.failed`, `order.paid`, `refund.created`, `refund.processed`, `refund.failed`.
-3. Schedule a Cloud Scheduler job every 5 minutes calling `POST /api/razorpay/reconcile` with an authorized admin service account or review escalated orders (>15 minutes pending) inside Admin Panel -> `N. Payments & Refunds`.
+### 2.4 Youpi PG Configuration & Bank Reconciliation Cron
+1. Configure `YOUPI_PG_VPA` (or set Merchant UPI VPA in Admin Panel -> `K. Site Settings`) for zero-fee Direct NPCI UPI QR + UTR verification, OR set `YOUPI_PG_API_URL`, `YOUPI_PG_MERCHANT_ID`, `YOUPI_PG_API_KEY`, and `YOUPI_PG_WEBHOOK_SECRET` for an external Youpi PG Core Portal.
+2. In your external Youpi PG Merchant Portal (optional), configure webhook endpoint:
+   `https://<your-domain>/api/youpi-pg/webhook`
+3. Use Admin Panel -> `N. Payments & Refunds` (including the built-in Bank Statement CSV/SMS UTR Quick-Matcher) or schedule `POST /api/youpi-pg/reconcile` every 5 minutes for escalated orders.
 
 ---
 
 ## 3. Running Safe Local Load Benchmarks
 
-Use the included script to benchmark the local Next.js instance safely (never targets Razorpay or Google APIs):
+Use the included script to benchmark the local Next.js instance safely (never targets external payment gateways or Google APIs):
 
 ```bash
 node scripts/load-test.mjs

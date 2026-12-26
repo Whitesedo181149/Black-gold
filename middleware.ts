@@ -119,10 +119,10 @@ export async function middleware(req: NextRequest) {
       : `req-${Date.now().toString(36)}`);
   const pathname = req.nextUrl.pathname;
 
-  if (pathname.startsWith('/api/') && !pathname.startsWith('/api/razorpay/webhook')) {
+  if (pathname.startsWith('/api/') && !pathname.startsWith('/api/youpi-pg/webhook')) {
     const ip = getClientIp(req);
     const isAuthMutation = pathname.startsWith('/api/auth/') && req.method === 'POST';
-    const isPaymentMutation = pathname.startsWith('/api/razorpay/') && req.method === 'POST';
+    const isPaymentMutation = pathname.startsWith('/api/youpi-pg/') && req.method === 'POST';
 
     const bucket = isAuthMutation
       ? `mw:auth:${ip}`

@@ -331,7 +331,7 @@ export default function UserDashboardPage() {
       if (!isOnline) {
         setFeedback({
           type: 'err',
-          text: 'You are currently offline. Reconnect to the internet to verify payment status with Razorpay.',
+          text: 'You are currently offline. Reconnect to the internet to verify payment status with Youpi PG.',
         });
         return;
       }
@@ -339,7 +339,7 @@ export default function UserDashboardPage() {
       setFeedback(null);
       try {
         const token = await user.getIdToken();
-        const res = await fetch('/api/razorpay/reconcile', {
+        const res = await fetch('/api/youpi-pg/reconcile', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -354,7 +354,8 @@ export default function UserDashboardPage() {
             drawId: string;
             newStatus: PaymentLifecycleStatus;
             needsTicketIssuance: boolean;
-            razorpayPaymentId?: string;
+            youpiPaymentId?: string;
+            utrNumber?: string;
             paymentMethod?: string;
             amountPaid?: number;
             currency: string;
@@ -370,18 +371,20 @@ export default function UserDashboardPage() {
         const results = data.results || [];
         let issuedCount = 0;
         for (const item of results) {
-          if (item.newStatus === 'PAYMENT_SUCCESSFUL' && item.needsTicketIssuance && item.razorpayPaymentId) {
+          const paymentRef = item.utrNumber || item.youpiPaymentId || item.orderId;
+          if (item.newStatus === 'PAYMENT_SUCCESSFUL' && item.needsTicketIssuance) {
             await enterDemonstrationDraw(
               user.uid,
               item.drawId,
               publicUser?.displayName || user.displayName || 'Participant',
               {
-                method: item.paymentMethod || 'RAZORPAY',
-                ref: item.razorpayPaymentId,
+                method: item.paymentMethod || 'YOUPI_UPI',
+                ref: paymentRef,
                 amount: item.amountPaid ?? 0,
                 currency: item.currency || 'INR',
-                razorpayOrderId: item.orderId,
-                razorpayPaymentId: item.razorpayPaymentId,
+                youpiOrderId: item.orderId,
+                youpiPaymentId: item.youpiPaymentId || paymentRef,
+                utrNumber: item.utrNumber,
               },
               item.quantity || 1,
             );
@@ -393,7 +396,7 @@ export default function UserDashboardPage() {
         if (issuedCount > 0) {
           setFeedback({
             type: 'ok',
-            text: `Verified payment with Razorpay and safely issued ${issuedCount} ticket(s) without charging you again.`,
+            text: `Verified payment with Youpi PG and safely issued ${issuedCount} ticket(s) without charging you again.`,
           });
         } else if (results.length > 0) {
           setFeedback({
@@ -977,7 +980,7 @@ export default function UserDashboardPage() {
                   <div>
                     <p className="font-semibold text-amber-100">Internet Connection Lost</p>
                     <p className="mt-0.5">
-                      Offline mode active. Any pending Razorpay order will stay safe until your
+                      Offline mode active. Any pending Youpi PG UPI order will stay safe until your
                       connection returns.
                     </p>
                   </div>
@@ -996,8 +999,8 @@ export default function UserDashboardPage() {
                       Pending Payment Verification Detected
                     </p>
                     <p className="mt-0.5 text-[#d4d0c8]">
-                      You have an unresolved or interrupted payment order. Check its status with
-                      Razorpay before making a new purchase.
+                      You have an unresolved or UTR-submitted payment order. Check its verification
+                      status with Youpi PG before making a new purchase.
                     </p>
                   </div>
                   <button
@@ -1395,7 +1398,7 @@ export default function UserDashboardPage() {
 
                     {paymentTransactions.length === 0 ? (
                       <p className="mt-4 py-6 text-center text-xs text-[#a8a49c]">
-                        No Razorpay payment transactions recorded yet.
+                        No Youpi PG UPI transactions recorded yet.
                       </p>
                     ) : (
                       <div className="mt-4 space-y-3">
@@ -1420,7 +1423,9 @@ export default function UserDashboardPage() {
                                   </p>
                                   <p className="font-mono-tabular mt-0.5 text-[11px] text-[#a8a49c]">
                                     Order: {tx.orderId}
-                                    {tx.razorpayPaymentId ? ` · Pay ID: ${tx.razorpayPaymentId}` : ''}
+                                    {tx.utrNumber ? ` · UTR: ${tx.utrNumber}` : ''}
+                                    {tx.upiApp ? ` · ${tx.upiApp}` : ''}
+                                    {tx.youpiPaymentId ? ` · Pay ID: ${tx.youpiPaymentId}` : ''}
                                   </p>
                                 </div>
                                 <div className="flex flex-wrap items-center gap-2">

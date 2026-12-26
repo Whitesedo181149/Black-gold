@@ -1,19 +1,29 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import Image from 'next/image';
+import QRCode from 'qrcode';
+import { motion } from 'motion/react';
 import {
   AlertCircle,
+  AlertTriangle,
+  ArrowLeft,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
-  CreditCard,
+  Copy,
+  ExternalLink,
   Lock,
   Minus,
   Plus,
+  QrCode,
   RefreshCw,
   ShieldCheck,
+  ShoppingCart,
   Smartphone,
-  Ticket,
-  Wallet,
+  User as UserIcon,
   WifiOff,
   X,
 } from 'lucide-react';
@@ -22,85 +32,17 @@ import {
   enterDemonstrationDraw,
   fetchUserPaymentTransactions,
   fetchUserTickets,
-  markTransactionProcessing,
 } from '@/lib/firestore-service';
 import { formatDrawTiming, formatTicketPrice } from '@/lib/image-compress';
+import {
+  YOUPI_CHECKOUT_EVENTS,
+  YOUPI_UPI_PROVIDERS,
+  buildUpiIntentUri,
+  isValidUtr,
+  normalizeUtr,
+  sanitizeYoupiCheckoutUrl,
+} from '@/lib/youpi-pg-shared';
 import type { DemonstrationDraw, TicketRecord } from '@/lib/types';
-
-interface RazorpayHandlerResponse {
-  razorpay_payment_id: string;
-  razorpay_order_id: string;
-  razorpay_signature: string;
-}
-
-interface RazorpayOptions {
-  key: string;
-  amount: number;
-  currency: string;
-  name: string;
-  description: string;
-  order_id: string;
-  prefill?: {
-    name?: string;
-    email?: string;
-    contact?: string;
-  };
-  notes?: Record<string, string>;
-  theme?: { color?: string };
-  modal?: {
-    ondismiss?: () => void;
-  };
-  handler: (response: RazorpayHandlerResponse) => void;
-}
-
-interface RazorpayInstance {
-  open: () => void;
-  on: (event: string, cb: (resp: { error?: { description?: string } }) => void) => void;
-}
-
-declare global {
-  interface Window {
-    Razorpay?: new (options: RazorpayOptions) => RazorpayInstance;
-  }
-}
-
-let razorpayScriptPromise: Promise<boolean> | null = null;
-
-function loadRazorpayCheckoutScript(): Promise<boolean> {
-  if (typeof window === 'undefined') return Promise.resolve(false);
-  if (window.Razorpay) return Promise.resolve(true);
-  if (razorpayScriptPromise) return razorpayScriptPromise;
-
-  razorpayScriptPromise = new Promise<boolean>((resolve) => {
-    const existing = document.querySelector<HTMLScriptElement>(
-      'script[src="https://checkout.razorpay.com/v1/checkout.js"]',
-    );
-    if (existing) {
-      existing.addEventListener('load', () => resolve(Boolean(window.Razorpay)), { once: true });
-      existing.addEventListener(
-        'error',
-        () => {
-          razorpayScriptPromise = null;
-          resolve(false);
-        },
-        { once: true },
-      );
-      return;
-    }
-
-    const script = document.createElement('script');
-    script.src = 'https://checkout.razorpay.com/v1/checkout.js';
-    script.async = true;
-    script.onload = () => resolve(Boolean(window.Razorpay));
-    script.onerror = () => {
-      razorpayScriptPromise = null;
-      resolve(false);
-    };
-    document.body.appendChild(script);
-  });
-
-  return razorpayScriptPromise;
-}
 
 const MAX_TICKETS_PER_USER_PER_DRAW = 10;
 
@@ -112,10 +54,32 @@ interface StoredPendingOrder {
   currency: string;
   createdAtMs: number;
   idempotencyKey?: string;
+  mode?: 'external_portal' | 'direct_upi' | 'unconfigured';
+  upiUri?: string | null;
+  checkoutUrl?: string | null;
+  payeeVpa?: string | null;
+  payeeName?: string;
+  utrSubmitted?: string | null;
+}
+
+interface ActiveUpiSession {
+  orderId: string;
+  paymentId: string | null;
+  mode: 'external_portal' | 'direct_upi' | 'unconfigured';
+  upiUri: string | null;
+  checkoutUrl: string | null;
+  payeeVpa: string | null;
+  payeeName: string;
+  amountRupees: string;
+  amountPaise: string;
+  currency: string;
+  quantity: number;
+  expiresAtMs: number;
+  utrSubmitted: string | null;
 }
 
 function getPendingOrderKey(uid: string): string {
-  return `bg_pending_order_${uid}`;
+  return `bg_youpi_pending_order_${uid}`;
 }
 
 function readPendingOrderForDraw(uid: string, drawId: string): StoredPendingOrder | null {
@@ -160,7 +124,7 @@ function getOrCreateCheckoutIdempotencyKey(drawId: string): string {
   if (typeof window === 'undefined') {
     return `idem-${drawId}-${Date.now().toString(36)}`;
   }
-  const storageKey = `bg_checkout_idem_${drawId}`;
+  const storageKey = `bg_youpi_idem_${drawId}`;
   try {
     const existing = window.sessionStorage.getItem(storageKey);
     if (existing && existing.length >= 8) return existing;
@@ -175,10 +139,57 @@ function getOrCreateCheckoutIdempotencyKey(drawId: string): string {
 function clearCheckoutIdempotencyKey(drawId: string): void {
   if (typeof window === 'undefined') return;
   try {
-    window.sessionStorage.removeItem(`bg_checkout_idem_${drawId}`);
+    window.sessionStorage.removeItem(`bg_youpi_idem_${drawId}`);
   } catch {
     // ignore
   }
+}
+
+function YoupiQrBox({ uri }: { uri: string }) {
+  const matrix = useMemo(() => {
+    try {
+      const qr = QRCode.create(uri, { errorCorrectionLevel: 'M' });
+      const size = qr.modules.size;
+      const cells: Array<{ x: number; y: number }> = [];
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          if (qr.modules.get(y, x)) {
+            cells.push({ x, y });
+          }
+        }
+      }
+      return { size, cells };
+    } catch {
+      return null;
+    }
+  }, [uri]);
+
+  if (!matrix) {
+    return (
+      <div className="flex h-[132px] w-[132px] shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white p-2 text-center text-[11px] font-medium text-slate-600 shadow-sm">
+        UPI QR unavailable — use UPI ID.
+      </div>
+    );
+  }
+
+  const quiet = 2;
+  const viewSize = matrix.size + quiet * 2;
+  const pathData = matrix.cells.map((c) => `M${c.x + quiet},${c.y + quiet}h1v1h-1z`).join('');
+
+  return (
+    <div className="flex h-[136px] w-[136px] shrink-0 items-center justify-center rounded-xl border border-slate-200 bg-white p-1.5 shadow-sm">
+      <svg
+        viewBox={`0 0 ${viewSize} ${viewSize}`}
+        className="h-full w-full"
+        shapeRendering="crispEdges"
+        role="img"
+        aria-label="YouPI PG Dynamic NPCI UPI QR Code"
+      >
+        <rect width={viewSize} height={viewSize} fill="#ffffff" />
+        <path d={pathData} fill="#0f172a" />
+      </svg>
+    </div>
+  );
 }
 
 export function TicketBuyModal(props: {
@@ -226,7 +237,7 @@ function TicketBuyModalInner({
     allTickets?: TicketRecord[],
   ) => void;
 }) {
-  const { user, isOnline, privateProfile, settings } = usePlatform();
+  const { user, isOnline, settings } = usePlatform();
   const [agreedVoluntary, setAgreedVoluntary] = useState(true);
   const [quantity, setQuantity] = useState(1);
   const [fetchedExistingCount, setFetchedExistingCount] = useState<number | null>(null);
@@ -234,34 +245,65 @@ function TicketBuyModalInner({
   const [statusLabel, setStatusLabel] = useState('');
   const [error, setError] = useState('');
   const [recoveryNotice, setRecoveryNotice] = useState('');
+  const [detailsDrawerOpen, setDetailsDrawerOpen] = useState(false);
+  const [useEmbeddedPortalView, setUseEmbeddedPortalView] = useState(false);
   const [pendingReconcileOrder, setPendingReconcileOrder] = useState<StoredPendingOrder | null>(
     () => readPendingOrderForDraw(uid, draw.drawId),
   );
+  const [activeSession, setActiveSession] = useState<ActiveUpiSession | null>(() => {
+    const saved = readPendingOrderForDraw(uid, draw.drawId);
+    if (!saved || (!saved.upiUri && !saved.checkoutUrl)) return null;
+    return {
+      orderId: saved.orderId,
+      paymentId: null,
+      mode: saved.mode || 'direct_upi',
+      upiUri: saved.upiUri || null,
+      checkoutUrl: saved.checkoutUrl || null,
+      payeeVpa: saved.payeeVpa || null,
+      payeeName: saved.payeeName || 'BLACK GOLD',
+      amountRupees: saved.amount.toFixed(2),
+      amountPaise: String(Math.round(saved.amount * 100)),
+      currency: saved.currency || 'INR',
+      quantity: saved.quantity,
+      expiresAtMs: saved.createdAtMs + 5 * 60 * 1000,
+      utrSubmitted: saved.utrSubmitted || null,
+    };
+  });
+  const [utrInput, setUtrInput] = useState('');
+  const [selectedUpiApp, setSelectedUpiApp] = useState('');
+  const [utrBusy, setUtrBusy] = useState(false);
+  const [copiedField, setCopiedField] = useState<'vpa' | 'order' | null>(null);
+  const [secondsLeft, setSecondsLeft] = useState(300);
+
   const [gatewayState, setGatewayState] = useState<{
     checked: boolean;
     configured: boolean;
-    sdkInitialized: boolean;
     liveReachable: boolean | null;
     liveMessage?: string;
     checkFailed: boolean;
-    mode: 'live' | 'test' | 'unconfigured';
+    mode: 'external_portal' | 'direct_upi' | 'unconfigured';
+    payeeVpa?: string | null;
+    payeeName?: string;
   }>({
     checked: false,
     configured: false,
-    sdkInitialized: false,
     liveReachable: null,
     checkFailed: false,
     mode: 'unconfigured',
   });
 
   const reconcileInFlightRef = useRef(false);
+  const activeQuantityRef = useRef(activeSession?.quantity ?? 1);
+  useEffect(() => {
+    activeQuantityRef.current = activeSession?.quantity ?? 1;
+  }, [activeSession]);
 
   const reconcileOrderById = useCallback(
     async (orderId: string, silentIfStillPending = false) => {
       if (!user || !orderId || reconcileInFlightRef.current) return;
       if (!isOnline) {
         setRecoveryNotice(
-          'Internet disconnected. Your payment order is safely saved as Pending — reconnect to verify status automatically without paying again.',
+          'Internet disconnected. Your YouPI PG UPI order is safely saved — reconnect to sync without paying again.',
         );
         return;
       }
@@ -269,11 +311,11 @@ function TicketBuyModalInner({
       reconcileInFlightRef.current = true;
       setBusy(true);
       setError('');
-      setStatusLabel('Checking actual payment status with Razorpay...');
+      setStatusLabel('Checking payment status with YouPI PG...');
 
       try {
         const token = await user.getIdToken();
-        const res = await fetch('/api/razorpay/reconcile', {
+        const res = await fetch('/api/youpi-pg/reconcile', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -286,16 +328,12 @@ function TicketBuyModalInner({
         const data = (await res.json()) as {
           results?: Array<{
             orderId: string;
-            drawId: string;
             newStatus: string;
             needsTicketIssuance: boolean;
-            razorpayPaymentId?: string;
-            paymentMethod?: string;
-            amountPaid?: number;
-            currency: string;
-            quantity: number;
             escalatedToAdmin: boolean;
-            message: string;
+            youpiPaymentId?: string;
+            utrNumber?: string;
+            message?: string;
           }>;
           error?: string;
         };
@@ -312,25 +350,31 @@ function TicketBuyModalInner({
         }
 
         if (item.newStatus === 'PAYMENT_SUCCESSFUL') {
-          if (item.needsTicketIssuance && item.razorpayPaymentId) {
-            setStatusLabel('Payment confirmed! Issuing your tickets safely...');
+          const paymentRef = item.utrNumber || item.youpiPaymentId || item.orderId;
+          if (item.needsTicketIssuance) {
+            setStatusLabel('Payment reconciled! Issuing your verified tickets...');
+            const savedOrder = readPendingOrderForDraw(uid, draw.drawId);
+            const qty = savedOrder?.quantity || activeQuantityRef.current || 1;
+            const amt = savedOrder?.amount ?? (draw.ticketPrice || 0) * qty;
             const outcome = await enterDemonstrationDraw(
               uid,
               draw.drawId,
               displayName,
               {
-                method: item.paymentMethod || 'RAZORPAY',
-                ref: item.razorpayPaymentId,
-                amount: item.amountPaid ?? (draw.ticketPrice || 0) * item.quantity,
-                currency: item.currency || draw.currency || 'INR',
-                razorpayOrderId: item.orderId,
-                razorpayPaymentId: item.razorpayPaymentId,
+                method: 'YOUPI_UPI',
+                ref: paymentRef,
+                amount: amt,
+                currency: draw.currency || 'INR',
+                youpiOrderId: item.orderId,
+                youpiPaymentId: item.youpiPaymentId || paymentRef,
+                utrNumber: item.utrNumber,
               },
-              item.quantity || 1,
+              qty,
             );
             clearPendingOrder(uid);
             clearCheckoutIdempotencyKey(draw.drawId);
             setPendingReconcileOrder(null);
+            setActiveSession(null);
             setStatusLabel('');
             onPurchased(outcome.ticket, outcome.drawClosedAutomatically, outcome.tickets);
             return;
@@ -338,7 +382,8 @@ function TicketBuyModalInner({
           clearPendingOrder(uid);
           clearCheckoutIdempotencyKey(draw.drawId);
           setPendingReconcileOrder(null);
-          setRecoveryNotice('Payment verified and tickets were already issued cleanly.');
+          setActiveSession(null);
+          setRecoveryNotice('Payment verified and tickets are already issued in your dashboard.');
           return;
         }
 
@@ -346,14 +391,18 @@ function TicketBuyModalInner({
           clearPendingOrder(uid);
           clearCheckoutIdempotencyKey(draw.drawId);
           setPendingReconcileOrder(null);
-          setError(item.message || 'Previous payment attempt failed. You can safely retry.');
+          setActiveSession(null);
+          setError(
+            'Previous payment session expired or could not be verified. You can start a fresh YouPI PG payment safely.',
+          );
           return;
         }
 
         if (!silentIfStillPending || item.escalatedToAdmin) {
           setRecoveryNotice(
-            item.message ||
-              'Transaction is still pending confirmation with Razorpay. Please verify status before retrying payment.',
+            item.utrNumber
+              ? `UTR ${item.utrNumber} is recorded and awaiting bank-statement verification.`
+              : item.message || 'Order is awaiting UPI payment & UTR confirmation.',
           );
         }
       } catch (err) {
@@ -361,7 +410,7 @@ function TicketBuyModalInner({
           setError(
             err instanceof Error
               ? err.message
-              : 'Network interrupted while verifying payment. Please tap Verify Payment Status again.',
+              : 'Network interrupted while verifying payment status.',
           );
         }
       } finally {
@@ -374,41 +423,44 @@ function TicketBuyModalInner({
   );
 
   const checkGatewayStatus = useCallback(async (startAttempt = 0) => {
-    let lastErrorMessage = 'Unable to verify gateway status right now. Check connection and retry.';
+    let lastErrorMessage =
+      'Unable to verify YouPI PG status right now. Check connection and retry.';
     for (let attempt = startAttempt; attempt < 2; attempt++) {
       try {
-        const res = await fetch(`/api/razorpay/create-order?verify=1&_t=${Date.now()}`, {
+        const res = await fetch(`/api/youpi-pg/create-order?verify=1&_t=${Date.now()}`, {
           cache: 'no-store',
           signal: AbortSignal.timeout(8000),
         });
         if (!res.ok) {
-          lastErrorMessage = `Gateway status check returned HTTP ${res.status}. You can retry below or click Pay to test directly.`;
+          lastErrorMessage = `Gateway check returned HTTP ${res.status}.`;
           if (attempt === 0) {
-            await new Promise((r) => setTimeout(r, 700));
+            await new Promise((r) => setTimeout(r, 600));
             continue;
           }
           break;
         }
         const data = (await res.json()) as {
           configured?: boolean;
-          sdkInitialized?: boolean;
           liveReachable?: boolean | null;
           liveMessage?: string;
-          mode?: 'live' | 'test' | 'unconfigured';
+          mode?: 'external_portal' | 'direct_upi' | 'unconfigured';
+          payeeVpa?: string | null;
+          payeeName?: string;
         };
         setGatewayState({
           checked: true,
           configured: Boolean(data.configured),
-          sdkInitialized: Boolean(data.sdkInitialized),
           liveReachable: typeof data.liveReachable === 'boolean' ? data.liveReachable : null,
           liveMessage: data.liveMessage,
           checkFailed: false,
           mode: data.mode || 'unconfigured',
+          payeeVpa: data.payeeVpa || null,
+          payeeName: data.payeeName,
         });
         return;
       } catch {
         if (attempt === 0) {
-          await new Promise((r) => setTimeout(r, 700));
+          await new Promise((r) => setTimeout(r, 600));
           continue;
         }
       }
@@ -417,7 +469,6 @@ function TicketBuyModalInner({
     setGatewayState({
       checked: true,
       configured: false,
-      sdkInitialized: false,
       liveReachable: null,
       checkFailed: true,
       liveMessage: lastErrorMessage,
@@ -427,33 +478,33 @@ function TicketBuyModalInner({
 
   useEffect(() => {
     let cancelled = false;
-    fetch(`/api/razorpay/create-order?verify=1&_t=${Date.now()}`, {
+    fetch(`/api/youpi-pg/create-order?verify=1&_t=${Date.now()}`, {
       cache: 'no-store',
       signal: AbortSignal.timeout(8000),
     })
       .then(async (res) => {
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
-        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return res.json();
       })
       .then(
         (data: {
           configured?: boolean;
-          sdkInitialized?: boolean;
           liveReachable?: boolean | null;
           liveMessage?: string;
-          mode?: 'live' | 'test' | 'unconfigured';
+          mode?: 'external_portal' | 'direct_upi' | 'unconfigured';
+          payeeVpa?: string | null;
+          payeeName?: string;
         }) => {
           if (cancelled) return;
           setGatewayState({
             checked: true,
             configured: Boolean(data.configured),
-            sdkInitialized: Boolean(data.sdkInitialized),
             liveReachable: typeof data.liveReachable === 'boolean' ? data.liveReachable : null,
             liveMessage: data.liveMessage,
             checkFailed: false,
             mode: data.mode || 'unconfigured',
+            payeeVpa: data.payeeVpa || null,
+            payeeName: data.payeeName,
           });
         },
       )
@@ -470,14 +521,13 @@ function TicketBuyModalInner({
       })
       .catch(() => {});
 
-    // Check Firestore for any unresolved payment for this draw
     fetchUserPaymentTransactions(uid)
       .then((txs) => {
         if (cancelled) return;
         const unresolved = txs.find(
           (t) =>
             t.drawId === draw.drawId &&
-            t.gateway === 'RAZORPAY' &&
+            t.gateway === 'YOUPI_PG' &&
             (t.status === 'PAYMENT_PENDING' ||
               t.status === 'PAYMENT_PROCESSING' ||
               (t.status === 'PAYMENT_SUCCESSFUL' && !t.ticketsIssued)),
@@ -491,10 +541,11 @@ function TicketBuyModalInner({
             currency: unresolved.currency,
             createdAtMs: Date.now(),
             idempotencyKey: unresolved.idempotencyKey,
+            utrSubmitted: unresolved.utrNumber || null,
           };
           savePendingOrderForDraw(uid, pending);
           setPendingReconcileOrder(pending);
-          reconcileOrderById(unresolved.orderId, true);
+          void reconcileOrderById(unresolved.orderId, true);
         }
       })
       .catch(() => {});
@@ -504,12 +555,59 @@ function TicketBuyModalInner({
     };
   }, [draw.drawId, uid, reconcileOrderById, checkGatewayStatus]);
 
-  // Auto-reconcile pending payment immediately on reconnect AND poll directly via Razorpay API Key
+  // Listen to official @youpi/merchant-sdk postMessage events when hosted checkout portal iframe is active
+  useEffect(() => {
+    if (!activeSession?.checkoutUrl) return;
+    const safeUrl = sanitizeYoupiCheckoutUrl(activeSession.checkoutUrl);
+    if (!safeUrl) return;
+    let portalOrigin = '';
+    try {
+      portalOrigin = new URL(safeUrl).origin;
+    } catch {
+      return;
+    }
+    const currentOrderId = activeSession.orderId;
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== portalOrigin) return;
+      const msg = event.data as { event?: string } | null;
+      if (!msg || typeof msg.event !== 'string') return;
+      if (
+        msg.event === YOUPI_CHECKOUT_EVENTS.PAYMENT_SUCCESS ||
+        msg.event === YOUPI_CHECKOUT_EVENTS.PAYMENT_RECONCILED
+      ) {
+        void reconcileOrderById(currentOrderId, false);
+      } else if (msg.event === YOUPI_CHECKOUT_EVENTS.PAYMENT_OBSERVED_SUCCESS) {
+        setRecoveryNotice('UPI alert observed by YouPI PG! Verifying bank settlement...');
+        void reconcileOrderById(currentOrderId, true);
+      } else if (
+        msg.event === YOUPI_CHECKOUT_EVENTS.PAYMENT_FAILED ||
+        msg.event === YOUPI_CHECKOUT_EVENTS.PAYMENT_EXPIRED ||
+        msg.event === YOUPI_CHECKOUT_EVENTS.PAYMENT_CANCELLED
+      ) {
+        void reconcileOrderById(currentOrderId, false);
+      } else if (msg.event === YOUPI_CHECKOUT_EVENTS.MODAL_CLOSED) {
+        setUseEmbeddedPortalView(false);
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [activeSession?.checkoutUrl, activeSession?.orderId, reconcileOrderById]);
+
+  useEffect(() => {
+    if (!activeSession) return;
+    const expiresAtMs = activeSession.expiresAtMs;
+    const timer = window.setInterval(() => {
+      const rem = Math.max(0, Math.floor((expiresAtMs - Date.now()) / 1000));
+      setSecondsLeft(rem);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [activeSession]);
+
   useEffect(() => {
     if (typeof window === 'undefined' || !pendingReconcileOrder) return;
     const orderId = pendingReconcileOrder.orderId;
     const onReconnect = () => {
-      reconcileOrderById(orderId, true);
+      void reconcileOrderById(orderId, true);
     };
     window.addEventListener('online', onReconnect);
 
@@ -517,7 +615,7 @@ function TicketBuyModalInner({
     const pollTimer = window.setInterval(() => {
       if (!isOnline || pollCount >= 12) return;
       pollCount += 1;
-      reconcileOrderById(orderId, true);
+      void reconcileOrderById(orderId, true);
     }, 6000);
 
     return () => {
@@ -541,7 +639,20 @@ function TicketBuyModalInner({
   const totalAmount = ticketPrice * Math.max(1, effectiveQuantity);
   const totalPriceLabel = formatTicketPrice(totalAmount, currency);
 
-  const handleConfirmPurchase = async (e: React.FormEvent) => {
+  const merchantDisplayName = settings.siteName || 'BLACK GOLD';
+  const merchantInitial = (merchantDisplayName.trim()[0] || 'B').toUpperCase();
+
+  const handleCopyText = async (val: string, field: 'vpa' | 'order') => {
+    try {
+      await navigator.clipboard.writeText(val);
+      setCopiedField(field);
+      window.setTimeout(() => setCopiedField(null), 1800);
+    } catch {
+      // ignore clipboard restrictions
+    }
+  };
+
+  const handleStartPaymentOrFree = async (e: React.FormEvent) => {
     e.preventDefault();
     if (busy) return;
     setError('');
@@ -549,26 +660,16 @@ function TicketBuyModalInner({
     setStatusLabel('');
 
     if (!isOnline) {
-      setError(
-        pendingReconcileOrder
-          ? 'Internet connection is offline. Reconnect so we can verify your pending payment safely before retrying.'
-          : 'Internet connection is offline. Please reconnect before starting payment.',
-      );
+      setError('Internet connection is offline. Please reconnect before initiating YouPI PG payment.');
       return;
     }
-
-    if (pendingReconcileOrder) {
-      await reconcileOrderById(pendingReconcileOrder.orderId, false);
-      return;
-    }
-
     if (userAllowanceLeft <= 0) {
       setError('Maximum limit reached: A user can purchase up to 10 tickets per draw.');
       return;
     }
     if (effectiveQuantity < 1 || effectiveQuantity > maxPurchasableNow) {
       setError(
-        `You can purchase between 1 and ${maxPurchasableNow} ticket(s) for this draw (maximum 10 per user).`,
+        `You can purchase between 1 and ${maxPurchasableNow} ticket(s) for this draw (max 10 per user).`,
       );
       return;
     }
@@ -579,7 +680,6 @@ function TicketBuyModalInner({
 
     setBusy(true);
     try {
-      // Free entry draws skip Razorpay checkout cleanly
       if (ticketPrice <= 0) {
         setStatusLabel(
           effectiveQuantity > 1
@@ -607,19 +707,11 @@ function TicketBuyModalInner({
         throw new Error('Please sign in with your verified account before completing payment.');
       }
 
-      setStatusLabel('Loading Razorpay checkout...');
-      const [scriptLoaded, idToken] = await Promise.all([
-        loadRazorpayCheckoutScript(),
-        user.getIdToken(),
-      ]);
-
-      if (!scriptLoaded || !window.Razorpay) {
-        throw new Error('Unable to load Razorpay Checkout. Please check your connection.');
-      }
-
+      const idToken = await user.getIdToken();
       const idempotencyKey = getOrCreateCheckoutIdempotencyKey(draw.drawId);
-      setStatusLabel('Creating secure Razorpay order...');
-      const orderRes = await fetch('/api/razorpay/create-order', {
+      setStatusLabel('Creating YouPI PG V2 payment session...');
+
+      const orderRes = await fetch('/api/youpi-pg/create-order', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -630,39 +722,49 @@ function TicketBuyModalInner({
           quantity: effectiveQuantity,
           idempotencyKey,
         }),
-        signal: AbortSignal.timeout(10000),
+        signal: AbortSignal.timeout(12000),
       });
 
-      const orderData = (await orderRes.json()) as {
+      const data = (await orderRes.json()) as {
         freeEntry?: boolean;
-        alreadyPaidPendingReconcile?: boolean;
-        existingOrderId?: string;
-        reusedPendingOrder?: boolean;
-        keyId?: string;
+        alreadyCompleted?: boolean;
+        reconciledCompleted?: boolean;
         orderId?: string;
-        amount?: number;
+        paymentId?: string | null;
+        mode?: 'external_portal' | 'direct_upi' | 'unconfigured';
+        upiUri?: string | null;
+        checkoutUrl?: string | null;
+        payeeVpa?: string | null;
+        payeeName?: string;
+        amountRupees?: string;
+        amountPaise?: string;
         currency?: string;
         quantity?: number;
-        message?: string;
+        existingUtr?: string | null;
+        expiresInSec?: number;
         error?: string;
       };
 
       if (!orderRes.ok) {
-        throw new Error(orderData.error || 'Unable to create Razorpay payment order.');
+        throw new Error(data.error || 'Unable to create YouPI PG payment order.');
       }
 
-      if (orderData.alreadyPaidPendingReconcile && orderData.existingOrderId) {
-        setRecoveryNotice(
-          orderData.message ||
-            'A completed payment from your previous session was found — verifying and issuing your tickets without charging you again.',
-        );
-        await reconcileOrderById(orderData.existingOrderId, false);
+      if (data.reconciledCompleted && data.orderId) {
+        await reconcileOrderById(data.orderId, false);
         return;
       }
 
-      const verifiedQty = orderData.quantity || effectiveQuantity;
+      if (data.alreadyCompleted) {
+        clearPendingOrder(uid);
+        clearCheckoutIdempotencyKey(draw.drawId);
+        setRecoveryNotice('Tickets for this order have already been issued in your dashboard.');
+        setBusy(false);
+        setStatusLabel('');
+        return;
+      }
 
-      if (orderData.freeEntry) {
+      if (data.freeEntry) {
+        const verifiedQty = data.quantity || effectiveQuantity;
         const outcome = await enterDemonstrationDraw(
           uid,
           draw.drawId,
@@ -680,488 +782,918 @@ function TicketBuyModalInner({
         return;
       }
 
-      if (!orderData.keyId || !orderData.orderId || !orderData.amount) {
-        throw new Error('Incomplete Razorpay order response from server.');
+      if (!data.orderId) {
+        throw new Error('Incomplete YouPI PG order response.');
       }
 
-      const activePending: StoredPendingOrder = {
-        orderId: orderData.orderId,
+      const verifiedQty = data.quantity || effectiveQuantity;
+      const amtNum = Number(data.amountRupees || totalAmount);
+      const safeCheckoutUrl = sanitizeYoupiCheckoutUrl(data.checkoutUrl);
+      const pending: StoredPendingOrder = {
+        orderId: data.orderId,
         drawId: draw.drawId,
         quantity: verifiedQty,
-        amount: orderData.amount / 100,
-        currency: orderData.currency || currency,
+        amount: amtNum,
+        currency: data.currency || currency,
         createdAtMs: Date.now(),
         idempotencyKey,
+        mode: data.mode || 'direct_upi',
+        upiUri: data.upiUri || null,
+        checkoutUrl: safeCheckoutUrl,
+        payeeVpa: data.payeeVpa || null,
+        payeeName: data.payeeName || merchantDisplayName,
+        utrSubmitted: data.existingUtr || null,
       };
-      savePendingOrderForDraw(uid, activePending);
-      setPendingReconcileOrder(activePending);
-
-      // Transition order to PAYMENT_PROCESSING right before opening gateway popup
-      void markTransactionProcessing(orderData.orderId);
-
-      const razorpay = new window.Razorpay({
-        key: orderData.keyId,
-        amount: orderData.amount,
-        currency: orderData.currency || currency,
-        name: settings.siteName || 'BLACK GOLD',
-        description: `${draw.name} · ${verifiedQty} Ticket${verifiedQty > 1 ? 's' : ''}`,
-        order_id: orderData.orderId,
-        prefill: {
-          name: displayName,
-          email: privateProfile?.email || user.email || '',
-          contact: privateProfile?.mobileNumber || '',
-        },
-        notes: {
-          drawId: draw.drawId,
-          uid,
-          quantity: String(verifiedQty),
-          idempotencyKey,
-        },
-        theme: {
-          color: '#d4af37',
-        },
-        modal: {
-          ondismiss: () => {
-            setBusy(false);
-            setStatusLabel('');
-            setRecoveryNotice(
-              'Checkout window closed. If any money was debited, click Verify Payment Status before retrying so you are never charged twice.',
-            );
-          },
-        },
-        handler: async (rzpResponse: RazorpayHandlerResponse) => {
-          setBusy(true);
-          setStatusLabel('Verifying Razorpay payment signature...');
-          try {
-            const freshToken = await user.getIdToken();
-            const verifyRes = await fetch('/api/razorpay/verify-payment', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${freshToken}`,
-              },
-              body: JSON.stringify({
-                drawId: draw.drawId,
-                razorpay_order_id: rzpResponse.razorpay_order_id,
-                razorpay_payment_id: rzpResponse.razorpay_payment_id,
-                razorpay_signature: rzpResponse.razorpay_signature,
-              }),
-              signal: AbortSignal.timeout(10000),
-            });
-
-            const verifyData = (await verifyRes.json()) as {
-              verified?: boolean;
-              orderId?: string;
-              paymentId?: string;
-              method?: string;
-              quantity?: number;
-              amountPaid?: number;
-              error?: string;
-            };
-
-            if (!verifyRes.ok || !verifyData.verified || !verifyData.paymentId) {
-              throw new Error(
-                verifyData.error || 'Razorpay payment verification failed on the server.',
-              );
-            }
-
-            const confirmedQty = verifyData.quantity || verifiedQty;
-            setStatusLabel(
-              confirmedQty > 1
-                ? `Issuing ${confirmedQty} verified tickets...`
-                : 'Issuing your verified ticket...',
-            );
-            const outcome = await enterDemonstrationDraw(
-              uid,
-              draw.drawId,
-              displayName,
-              {
-                method: verifyData.method || 'RAZORPAY',
-                ref: verifyData.paymentId,
-                amount: verifyData.amountPaid ?? ticketPrice * confirmedQty,
-                currency,
-                razorpayOrderId: verifyData.orderId || rzpResponse.razorpay_order_id,
-                razorpayPaymentId: verifyData.paymentId,
-              },
-              confirmedQty,
-            );
-            clearPendingOrder(uid);
-            clearCheckoutIdempotencyKey(draw.drawId);
-            setPendingReconcileOrder(null);
-            setStatusLabel('');
-            onPurchased(outcome.ticket, outcome.drawClosedAutomatically, outcome.tickets);
-          } catch (verifyErr) {
-            setRecoveryNotice(
-              'Connection interrupted while confirming your payment. Your transaction is safely saved as Pending — click "Verify Payment Status" below instead of paying again.',
-            );
-            setError(
-              verifyErr instanceof Error
-                ? verifyErr.message
-                : 'Payment verification interrupted. Use Verify Payment Status below to sync cleanly.',
-            );
-          } finally {
-            setBusy(false);
-            setStatusLabel('');
-          }
-        },
+      savePendingOrderForDraw(uid, pending);
+      setPendingReconcileOrder(pending);
+      setSecondsLeft(data.expiresInSec || 300);
+      setUseEmbeddedPortalView(Boolean(safeCheckoutUrl && data.mode === 'external_portal'));
+      setActiveSession({
+        orderId: data.orderId,
+        paymentId: data.paymentId || null,
+        mode: data.mode || 'direct_upi',
+        upiUri: data.upiUri || null,
+        checkoutUrl: safeCheckoutUrl,
+        payeeVpa: data.payeeVpa || null,
+        payeeName: data.payeeName || merchantDisplayName,
+        amountRupees: data.amountRupees || amtNum.toFixed(2),
+        amountPaise: data.amountPaise || String(Math.round(amtNum * 100)),
+        currency: data.currency || currency,
+        quantity: verifiedQty,
+        expiresAtMs: Date.now() + (data.expiresInSec || 300) * 1000,
+        utrSubmitted: data.existingUtr || null,
       });
-
-      razorpay.on('payment.failed', (failure) => {
-        setBusy(false);
-        setStatusLabel('');
-        setRecoveryNotice(
-          'Payment did not complete. Click "Verify Payment Status" to reconcile or retry safely.',
-        );
-        setError(failure.error?.description || 'Razorpay payment failed or was cancelled.');
-      });
-
-      setStatusLabel('Complete payment in the Razorpay window...');
-      razorpay.open();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to start Razorpay checkout.');
+      setError(err instanceof Error ? err.message : 'Unable to start YouPI PG checkout.');
+    } finally {
       setBusy(false);
       setStatusLabel('');
     }
   };
 
+  const handleSubmitUtr = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !activeSession || utrBusy) return;
+    setError('');
+    const cleanUtr = normalizeUtr(utrInput);
+    if (!isValidUtr(cleanUtr)) {
+      setError(
+        'Enter a valid 12-digit UPI UTR / Reference number (e.g. 435812345678) from your UPI app receipt.',
+      );
+      return;
+    }
+
+    setUtrBusy(true);
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch('/api/youpi-pg/submit-utr', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          orderId: activeSession.orderId,
+          utrNumber: cleanUtr,
+          upiApp: selectedUpiApp || undefined,
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+
+      const data = (await res.json()) as {
+        alreadyConfirmed?: boolean;
+        utrNumber?: string;
+        message?: string;
+        error?: string;
+      };
+
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to submit UTR.');
+      }
+
+      if (data.alreadyConfirmed) {
+        await reconcileOrderById(activeSession.orderId, false);
+        return;
+      }
+
+      const finalUtr = data.utrNumber || cleanUtr;
+      setActiveSession((prev) => (prev ? { ...prev, utrSubmitted: finalUtr } : prev));
+      const saved = readPendingOrderForDraw(uid, draw.drawId);
+      if (saved) {
+        savePendingOrderForDraw(uid, { ...saved, utrSubmitted: finalUtr });
+        setPendingReconcileOrder({ ...saved, utrSubmitted: finalUtr });
+      }
+      setRecoveryNotice(
+        data.message ||
+          `UTR ${finalUtr} recorded. Awaiting bank statement reconciliation to issue your tickets.`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to submit UTR right now.');
+    } finally {
+      setUtrBusy(false);
+    }
+  };
+
+  const timerLabel = `${String(Math.floor(secondsLeft / 60)).padStart(2, '0')}:${String(
+    secondsLeft % 60,
+  ).padStart(2, '0')}`;
+
+  const activeAmountDisplay = activeSession
+    ? `₹${activeSession.amountRupees}`
+    : totalPriceLabel;
+  const activeQtyDisplay = activeSession ? activeSession.quantity : effectiveQuantity;
+  const activeOrderRef = activeSession?.orderId || pendingReconcileOrder?.orderId || 'NEW-ORDER';
+
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/80 p-2.5 backdrop-blur-md sm:items-center sm:p-4">
-      <div className="gold-border-surface relative my-auto max-h-[92dvh] w-full max-w-lg overflow-y-auto overscroll-contain rounded-2xl p-5 shadow-2xl sm:p-7">
-        <button
-          type="button"
-          onClick={onClose}
-          disabled={busy}
-          aria-label="Close ticket checkout"
-          className="absolute right-3.5 top-3.5 flex h-10 w-10 items-center justify-center rounded-lg text-[#a8a49c] hover:bg-white/5 hover:text-white disabled:opacity-40"
-        >
-          <X className="h-5 w-5" />
-        </button>
+    <div className="fixed inset-0 z-50 flex items-end justify-center bg-[#0b0f19]/75 backdrop-blur-sm sm:items-center sm:p-4">
+      <motion.div
+        initial={{ opacity: 0, y: 24, scale: 0.98 }}
+        animate={{ opacity: 1, y: 0, scale: 1 }}
+        transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+        className="relative flex max-h-[94dvh] w-full flex-col overflow-hidden rounded-t-[20px] bg-white text-slate-900 shadow-[0_30px_80px_rgba(0,0,0,0.48)] sm:max-h-[92dvh] sm:max-w-[440px] sm:rounded-2xl md:h-[620px] md:max-w-[860px] md:flex-row"
+      >
+        {/* YOUPI PG V2 DESKTOP LEFT SIDEBAR (Exact apps/checkout-portal 2-column layout) */}
+        <aside className="hidden w-[290px] shrink-0 flex-col justify-between bg-gradient-to-b from-[#0b63e5] to-[#0957cb] p-5 text-white md:flex">
+          <div className="space-y-4">
+            {/* Merchant Brand Header */}
+            <div className="flex items-center gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[10px] border border-white/80 bg-[#14b8a6] text-lg font-extrabold text-white shadow-sm">
+                {merchantInitial}
+              </div>
+              <div className="min-w-0">
+                <p className="truncate text-base font-bold leading-tight text-white">
+                  {merchantDisplayName}
+                </p>
+                <div className="mt-0.5 flex items-center gap-1 text-[11.5px] font-semibold text-white/95">
+                  <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-300" />
+                  <span>YouPI PG Trusted Business</span>
+                </div>
+              </div>
+            </div>
 
-        <div className="flex items-center gap-3 pr-9">
-          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[#d4af37]/50 bg-[#d4af37]/15 sm:h-11 sm:w-11">
-            <Ticket className="h-5 w-5 text-[#f3d27a]" />
-          </div>
-          <div className="min-w-0">
-            <p className="text-[11px] font-semibold uppercase tracking-wider text-[#e6c25a]">
-              Official Ticket Checkout
-            </p>
-            <h2 className="font-display truncate text-lg font-bold text-[#f3f1eb] sm:text-xl">
-              {draw.name}
-            </h2>
-          </div>
-        </div>
+            {/* Social Proof Strip */}
+            <div className="flex items-center gap-2 rounded-lg bg-black/15 px-3 py-2 text-[11.5px] font-medium text-white/95">
+              <ShoppingCart className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">Verified NPCI UPI Gateway</span>
+            </div>
 
-        {!isOnline && (
-          <div className="mt-4 flex items-start gap-2.5 rounded-xl border border-amber-500/40 bg-amber-950/40 p-3.5 text-xs text-amber-200">
-            <WifiOff className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-            <div>
-              <p className="font-semibold text-amber-100">Internet Disconnected</p>
-              <p className="mt-0.5 text-amber-100/90">
-                Any in-progress order is preserved in Pending state. Once back online, payment status
-                reconciles automatically with Razorpay before allowing another charge.
+            {/* Price Summary Card (No UPI ID exposed in sidebar per YouPI PG contract) */}
+            <div className="rounded-xl bg-white p-4 text-slate-900 shadow-sm">
+              <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                Price Summary
               </p>
+              <p className="font-mono-tabular mt-1 text-2xl font-extrabold text-slate-900">
+                {activeAmountDisplay}
+              </p>
+              <div className="mt-3 space-y-1 border-t border-slate-100 pt-2.5 text-[11.5px] text-slate-600">
+                <p className="truncate font-semibold text-slate-800">{draw.name}</p>
+                <p className="truncate text-slate-500">Prize: {draw.prizeTitle}</p>
+                <p className="font-mono-tabular text-slate-600">
+                  Tickets: {activeQtyDisplay} &times; {unitPriceLabel}
+                </p>
+              </div>
+            </div>
+
+            {/* User Identity Pill */}
+            <div className="flex items-center justify-between rounded-xl bg-white/15 px-3.5 py-2.5 text-xs font-semibold text-white">
+              <div className="flex min-w-0 items-center gap-2">
+                <UserIcon className="h-4 w-4 shrink-0" />
+                <span className="truncate">Using as {displayName}</span>
+              </div>
             </div>
           </div>
-        )}
 
-        {pendingReconcileOrder && (
-          <div className="mt-4 rounded-xl border border-[#d4af37]/45 bg-[#d4af37]/10 p-3.5 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="font-semibold text-[#f3d27a]">
-                Pending Payment Protection ({pendingReconcileOrder.orderId.slice(0, 18)}...)
-              </p>
-              <span className="rounded bg-black/50 px-2 py-0.5 text-[10px] font-semibold uppercase text-[#f8e59d]">
-                Status Verification Required
-              </span>
+          <div className="space-y-2 border-t border-white/15 pt-4 text-[11px] text-white/85">
+            <div className="flex items-center gap-1.5 font-semibold text-white">
+              <Lock className="h-3.5 w-3.5 text-emerald-300" />
+              <span>Secured by YouPI PG V2</span>
             </div>
-            <p className="mt-1 text-[#d4d0c8]">
-              {recoveryNotice ||
-                'Your previous payment attempt is safely saved. Verify status with Razorpay first to claim paid tickets without paying twice.'}
+            <p className="leading-relaxed text-white/75">
+              Zero platform convenience fee. Direct NPCI UPI &amp; bank-verified ticket issuance.
             </p>
-            <div className="mt-2.5 flex flex-wrap gap-2">
+          </div>
+        </aside>
+
+        {/* RIGHT / MAIN CHECKOUT COLUMN */}
+        <div className="flex min-h-0 flex-1 flex-col bg-white">
+          {/* MOBILE YOUPI BLUE HEADER */}
+          <header className="shrink-0 bg-gradient-to-b from-[#0b63e5] to-[#0957cb] text-white md:hidden">
+            <div className="mx-auto mt-2 h-1 w-9 rounded-full bg-white/45" />
+            <div className="flex items-center justify-between gap-2 px-4 py-2.5">
+              <div className="flex min-w-0 items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={activeSession ? () => setActiveSession(null) : onClose}
+                  disabled={busy || utrBusy}
+                  aria-label="Back"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-white hover:bg-white/15 disabled:opacity-40"
+                >
+                  <ArrowLeft className="h-5 w-5" />
+                </button>
+                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] border border-white/80 bg-[#14b8a6] text-base font-extrabold text-white">
+                  {merchantInitial}
+                </div>
+                <div className="min-w-0">
+                  <p className="truncate text-sm font-bold leading-tight">{merchantDisplayName}</p>
+                  <p className="mt-0.5 flex items-center gap-1 text-[11px] font-semibold text-white/95">
+                    <ShieldCheck className="h-3 w-3 text-emerald-300" />
+                    <span>YouPI PG Trusted</span>
+                  </p>
+                </div>
+              </div>
               <button
                 type="button"
-                disabled={busy || !isOnline}
-                onClick={() => reconcileOrderById(pendingReconcileOrder.orderId, false)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#d4af37]/50 bg-[#d4af37]/20 px-3 py-1.5 text-[11px] font-semibold text-[#f3d27a] hover:bg-[#d4af37]/30 disabled:opacity-50"
+                onClick={onClose}
+                disabled={busy || utrBusy}
+                aria-label="Close YouPI checkout"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/20 text-white hover:bg-white/30 disabled:opacity-40"
               >
-                <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
-                <span>Verify Payment Status</span>
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex items-center justify-between bg-black/15 px-4 py-1.5 text-[11px] font-medium">
+              <span className="truncate">{draw.name}</span>
+              <span className="font-mono-tabular shrink-0 font-bold">{activeAmountDisplay}</span>
+            </div>
+          </header>
+
+          {/* DESKTOP TOP BAR */}
+          <div className="hidden shrink-0 items-center justify-between border-b border-slate-100 px-6 py-3.5 md:flex">
+            <div className="flex items-center gap-2.5">
+              {activeSession && (
+                <button
+                  type="button"
+                  onClick={() => setActiveSession(null)}
+                  disabled={busy || utrBusy}
+                  className="flex h-7 w-7 items-center justify-center rounded-md border border-slate-200 text-slate-600 hover:bg-slate-100"
+                  aria-label="Back to quantity"
+                >
+                  <ArrowLeft className="h-4 w-4" />
+                </button>
+              )}
+              <h2 className="text-[17px] font-bold tracking-tight text-slate-900">
+                {activeSession ? 'UPI QR Payment' : 'Payment Options'}
+              </h2>
+            </div>
+            <div className="flex items-center gap-2.5">
+              {activeSession && (
+                <div className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-slate-100 px-3 py-1 text-xs font-bold text-slate-700">
+                  <Clock className="h-3.5 w-3.5 text-[#0b63e5]" />
+                  <span className="font-mono-tabular">{timerLabel}</span>
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={onClose}
+                disabled={busy || utrBusy}
+                aria-label="Close YouPI checkout"
+                className="flex h-8 w-8 items-center justify-center rounded-full border border-slate-200 text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-40"
+              >
+                <X className="h-4 w-4" />
               </button>
             </div>
           </div>
-        )}
 
-        {!pendingReconcileOrder && recoveryNotice && (
-          <div className="mt-4 rounded-lg border border-[#d4af37]/40 bg-[#d4af37]/10 px-3.5 py-2.5 text-xs text-[#f8e59d]">
-            {recoveryNotice}
-          </div>
-        )}
+          {/* SCROLLABLE CHECKOUT BODY (WHITE SURFACE) */}
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain bg-white px-4 py-4 sm:px-6">
+            {!isOnline && (
+              <div className="mb-3.5 flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+                <WifiOff className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                <div>
+                  <p className="font-bold">Internet Disconnected</p>
+                  <p className="mt-0.5 text-amber-800">
+                    Your YouPI PG order is preserved safely. Reconnect to sync status or submit UTR.
+                  </p>
+                </div>
+              </div>
+            )}
 
-        {/* Summary Card */}
-        <div className="mt-4 rounded-xl border border-[#d4af37]/30 bg-black/55 p-3.5 sm:mt-5 sm:p-4">
-          <div className="flex items-center justify-between gap-4 border-b border-white/10 pb-3">
-            <div className="min-w-0">
-              <p className="text-[11px] text-[#a8a49c]">Winning Prize Reward</p>
-              <p className="truncate text-sm font-semibold text-[#f3f1eb]">{draw.prizeTitle}</p>
-            </div>
-            <div className="shrink-0 text-right">
-              <p className="text-[11px] text-[#a8a49c]">Price per Ticket</p>
-              <p className="font-mono-tabular gold-metallic-text text-lg font-bold sm:text-xl">
-                {unitPriceLabel}
-              </p>
-            </div>
-          </div>
+            {/* UPI Server Health / Observer Strip (exact YouPI PG health strip style) */}
+            {ticketPrice > 0 && (
+              <div
+                className={`mb-3.5 flex items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-xs font-semibold ${
+                  gatewayState.checkFailed || !gatewayState.configured
+                    ? 'border-amber-200 bg-amber-50 text-amber-900'
+                    : gatewayState.liveReachable === false
+                      ? 'border-red-200 bg-red-50 text-red-900'
+                      : 'border-[#bbf7d0] bg-[#f0fdf4] text-[#166534]'
+                }`}
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <span
+                    className={`h-2 w-2 shrink-0 rounded-full ${
+                      gatewayState.configured && gatewayState.liveReachable !== false
+                        ? 'animate-pulse bg-[#16a34a]'
+                        : 'bg-amber-500'
+                    }`}
+                  />
+                  <span className="truncate">
+                    {!gatewayState.checked
+                      ? 'Checking YouPI PG UPI gateway...'
+                      : gatewayState.configured
+                        ? gatewayState.mode === 'external_portal'
+                          ? 'YouPI PG V2 Portal Connected'
+                          : 'YouPI PG Direct UPI · Live QR Ready'
+                        : 'YouPI PG UPI Setup Required'}
+                  </span>
+                </div>
+                {gatewayState.checked && (gatewayState.checkFailed || !gatewayState.configured) && (
+                  <button
+                    type="button"
+                    onClick={() => void checkGatewayStatus(0)}
+                    className="shrink-0 rounded-md border border-amber-300 bg-white px-2 py-0.5 text-[11px] font-bold text-amber-900 hover:bg-amber-100"
+                  >
+                    Retry
+                  </button>
+                )}
+              </div>
+            )}
 
-          <div className="mt-3 grid grid-cols-1 gap-2 text-xs text-[#c9c5bc] sm:grid-cols-2">
-            <div className="flex items-center gap-1.5">
-              <Clock className="h-3.5 w-3.5 shrink-0 text-[#d4af37]" />
-              <span>Closing: {formatDrawTiming(draw.closingTime)}</span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#d4af37]" />
-              <span>Final Result: {formatDrawTiming(draw.finalResultTime)}</span>
-            </div>
-          </div>
-        </div>
+            {ticketPrice > 0 &&
+              gatewayState.checked &&
+              !gatewayState.checkFailed &&
+              !gatewayState.configured && (
+                <div className="mb-3.5 flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                  <div>
+                    <p className="font-bold">Merchant UPI VPA / YouPI Portal Not Configured</p>
+                    <p className="mt-0.5 leading-relaxed text-amber-800">
+                      Configure Merchant UPI VPA in{' '}
+                      <span className="font-semibold">Admin Panel &rarr; K. Site Settings</span> or
+                      set <span className="font-mono-tabular font-semibold">YOUPI_PG_VPA</span> /{' '}
+                      <span className="font-mono-tabular font-semibold">YOUPI_PG_API_URL</span> in
+                      Secrets.
+                    </p>
+                  </div>
+                </div>
+              )}
 
-        {/* Quantity Selector (Strict 10 Tickets Max Per User Per Draw) */}
-        <div className="mt-4 rounded-xl border border-white/15 bg-black/45 p-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <p className="text-xs font-semibold text-[#f3f1eb]">Select Ticket Quantity</p>
-              <p className="mt-0.5 text-[11px] text-[#a8a49c]">
-                Owned in this draw:{' '}
-                <span className="font-mono-tabular font-semibold text-[#f3d27a]">
-                  {existingCount} / {MAX_TICKETS_PER_USER_PER_DRAW}
-                </span>{' '}
-                (max 10 per user)
-              </p>
-            </div>
-
-            {maxPurchasableNow > 0 ? (
-              <div className="flex items-center gap-2">
+            {pendingReconcileOrder && !activeSession && (
+              <div className="mb-3.5 rounded-xl border border-blue-200 bg-[#eff6ff] p-3.5 text-xs text-slate-800">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="font-bold text-[#1e3a8a]">
+                    Pending Order ({pendingReconcileOrder.orderId})
+                  </p>
+                  <span className="rounded-full bg-white px-2.5 py-0.5 text-[10px] font-bold uppercase text-[#0b63e5] shadow-xs">
+                    {pendingReconcileOrder.utrSubmitted ? 'UTR Submitted' : 'Awaiting UTR'}
+                  </span>
+                </div>
+                <p className="mt-1 text-slate-600">
+                  {recoveryNotice ||
+                    'Your active YouPI PG UPI order is saved. Click verify to sync or resume payment.'}
+                </p>
                 <button
                   type="button"
-                  disabled={busy || effectiveQuantity <= 1}
-                  onClick={() => setQuantity((q) => Math.max(1, q - 1))}
-                  aria-label="Decrease ticket quantity"
-                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/15 bg-black/60 text-[#f3f1eb] hover:border-[#d4af37] disabled:opacity-40"
+                  disabled={busy || !isOnline}
+                  onClick={() => void reconcileOrderById(pendingReconcileOrder.orderId, false)}
+                  className="mt-2.5 inline-flex items-center gap-1.5 rounded-lg bg-[#0b63e5] px-3 py-1.5 text-[11px] font-bold text-white hover:bg-[#0957cb] disabled:opacity-50"
                 >
-                  <Minus className="h-4 w-4" />
-                </button>
-                <span className="font-mono-tabular min-w-[2.25rem] text-center text-base font-bold text-[#f3d27a]">
-                  {effectiveQuantity}
-                </span>
-                <button
-                  type="button"
-                  disabled={busy || effectiveQuantity >= maxPurchasableNow}
-                  onClick={() => setQuantity((q) => Math.min(maxPurchasableNow, q + 1))}
-                  aria-label="Increase ticket quantity"
-                  className="flex h-9 w-9 items-center justify-center rounded-lg border border-white/15 bg-black/60 text-[#f3f1eb] hover:border-[#d4af37] disabled:opacity-40"
-                >
-                  <Plus className="h-4 w-4" />
+                  <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
+                  <span>Verify Payment Status</span>
                 </button>
               </div>
+            )}
+
+            {error && (
+              <div className="mb-3.5 flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-medium text-red-800">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+                <span>{error}</span>
+              </div>
+            )}
+
+            {recoveryNotice && (
+              <div className="mb-3.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-medium text-emerald-900">
+                {recoveryNotice}
+              </div>
+            )}
+
+            {/* VIEW A: ACTIVE YOUPI PG V2 CHECKOUT SESSION */}
+            {activeSession ? (
+              <div className="space-y-3.5">
+                {/* Mobile section + countdown header */}
+                <div className="flex items-center justify-between md:hidden">
+                  <span className="text-xs font-bold text-slate-700">Scan &amp; Pay via UPI</span>
+                  <div className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-bold text-slate-700">
+                    <Clock className="h-3 w-3 text-[#0b63e5]" />
+                    <span className="font-mono-tabular">{timerLabel}</span>
+                  </div>
+                </div>
+
+                {/* Portal Mode Switch if External YouPI Portal URL exists */}
+                {activeSession.checkoutUrl && (
+                  <div className="flex items-center justify-between rounded-xl border border-blue-200 bg-[#eff6ff] p-2.5 text-xs">
+                    <span className="font-semibold text-[#1e3a8a]">
+                      {useEmbeddedPortalView
+                        ? 'Hosted YouPI PG V2 Checkout Portal'
+                        : 'Direct NPCI UPI QR & UTR View'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setUseEmbeddedPortalView((v) => !v)}
+                      className="inline-flex items-center gap-1 rounded-lg bg-[#0b63e5] px-2.5 py-1 text-[11px] font-bold text-white hover:bg-[#0957cb]"
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                      <span>
+                        {useEmbeddedPortalView ? 'Switch to QR + UTR' : 'Open Hosted Portal'}
+                      </span>
+                    </button>
+                  </div>
+                )}
+
+                {useEmbeddedPortalView && activeSession.checkoutUrl ? (
+                  <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+                    <iframe
+                      src={`${activeSession.checkoutUrl}${activeSession.checkoutUrl.includes('?') ? '&' : '?'}embedded=1`}
+                      title="YouPI PG V2 Hosted Checkout"
+                      className="h-[410px] w-full border-0"
+                      allow="payment *"
+                    />
+                  </div>
+                ) : (
+                  <>
+                    {/* Official .ypg-qr-card-container Card */}
+                    {activeSession.upiUri && (
+                      <div className="flex flex-col gap-4 rounded-2xl border border-[#eef2f6] bg-[#f8fafc] p-4 sm:flex-row sm:items-center">
+                        <div className="mx-auto sm:mx-0">
+                          <YoupiQrBox uri={activeSession.upiUri} />
+                        </div>
+
+                        <div className="min-w-0 flex-1 space-y-2.5">
+                          <p className="text-sm font-bold leading-snug text-slate-900">
+                            Scan with any UPI app
+                          </p>
+
+                          {/* Official UPI Brand App Logos Row */}
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {YOUPI_UPI_PROVIDERS.slice(0, 6).map((app) => {
+                              const href = activeSession.payeeVpa
+                                ? buildUpiIntentUri({
+                                    payeeVpa: activeSession.payeeVpa,
+                                    payeeName: activeSession.payeeName,
+                                    amountPaise: BigInt(activeSession.amountPaise || '0'),
+                                    transactionRef: activeSession.orderId,
+                                    transactionNote: `${draw.name} x${activeSession.quantity}`,
+                                    currency: activeSession.currency,
+                                    packageName: app.packageName,
+                                  })
+                                : undefined;
+
+                              return href ? (
+                                <a
+                                  key={app.id}
+                                  href={href}
+                                  onClick={() => setSelectedUpiApp(app.shortName)}
+                                  title={`Pay with ${app.name}`}
+                                  className="inline-flex h-7 w-7 items-center justify-center overflow-hidden rounded-full border border-slate-200 bg-white shadow-xs transition-transform hover:scale-110"
+                                >
+                                  <Image
+                                    src={app.iconPath}
+                                    alt={app.name}
+                                    width={24}
+                                    height={24}
+                                    className="h-6 w-6 object-contain"
+                                  />
+                                </a>
+                              ) : (
+                                <span
+                                  key={app.id}
+                                  className="inline-flex h-7 w-7 items-center justify-center overflow-hidden rounded-full border border-slate-200 bg-white shadow-xs"
+                                >
+                                  <Image
+                                    src={app.iconPath}
+                                    alt={app.name}
+                                    width={24}
+                                    height={24}
+                                    className="h-6 w-6 object-contain"
+                                  />
+                                </span>
+                              );
+                            })}
+                          </div>
+
+                          <div className="inline-flex items-center gap-1 rounded-full bg-[#e6f9f0] px-2.5 py-0.5 text-[11px] font-bold text-[#0d9f67]">
+                            <CheckCircle2 className="h-3 w-3" />
+                            <span>Zero Fee · NPCI Verified</span>
+                          </div>
+
+                          {activeSession.payeeVpa && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono-tabular max-w-[170px] truncate rounded-md bg-[#edf2f7] px-2 py-1 text-[11px] font-semibold text-slate-700">
+                                {activeSession.payeeVpa}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => void handleCopyText(activeSession.payeeVpa!, 'vpa')}
+                                className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[10.5px] font-bold transition-colors ${
+                                  copiedField === 'vpa'
+                                    ? 'border-[#10b981] bg-[#10b981] text-white'
+                                    : 'border-slate-300 bg-white text-slate-700 hover:border-[#0b63e5] hover:text-[#0b63e5]'
+                                }`}
+                              >
+                                {copiedField === 'vpa' ? (
+                                  <>
+                                    <Check className="h-3 w-3" />
+                                    <span>Copied</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="h-3 w-3" />
+                                    <span>Copy UPI ID</span>
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          )}
+
+                          {/* Tap to Launch Android UPI App Buttons */}
+                          {activeSession.payeeVpa && (
+                            <div className="grid grid-cols-4 gap-1.5 pt-0.5">
+                              {YOUPI_UPI_PROVIDERS.slice(0, 4).map((app) => {
+                                const intentHref = buildUpiIntentUri({
+                                  payeeVpa: activeSession.payeeVpa!,
+                                  payeeName: activeSession.payeeName,
+                                  amountPaise: BigInt(activeSession.amountPaise || '0'),
+                                  transactionRef: activeSession.orderId,
+                                  transactionNote: `${draw.name} x${activeSession.quantity}`,
+                                  currency: activeSession.currency,
+                                  packageName: app.packageName,
+                                });
+                                return (
+                                  <a
+                                    key={app.id}
+                                    href={intentHref}
+                                    onClick={() => setSelectedUpiApp(app.shortName)}
+                                    className="flex items-center justify-center gap-1 rounded-lg border border-slate-200 bg-white px-1.5 py-1.5 text-[10.5px] font-bold text-slate-700 hover:border-[#0b63e5] hover:text-[#0b63e5]"
+                                  >
+                                    <Smartphone className="h-3 w-3 shrink-0 text-[#0b63e5]" />
+                                    <span className="truncate">{app.shortName}</span>
+                                  </a>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Official 3-Step UPI Instructions Card */}
+                    <div className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-700 space-y-2">
+                      <div className="flex items-start gap-2.5">
+                        <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[#eff6ff] text-[10.5px] font-extrabold text-[#0b63e5]">
+                          1
+                        </span>
+                        <span>
+                          Scan the QR code or tap GPay, PhonePe, Paytm, or BHIM to pay exactly{' '}
+                          <strong className="font-mono-tabular text-slate-900">
+                            {activeAmountDisplay}
+                          </strong>
+                          .
+                        </span>
+                      </div>
+                      <div className="flex items-start gap-2.5">
+                        <span className="flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full bg-[#eff6ff] text-[10.5px] font-extrabold text-[#0b63e5]">
+                          2
+                        </span>
+                        <span>
+                          Copy the 12-digit UPI UTR / Transaction Reference from your payment
+                          receipt and submit below.
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Manual UTR Panel (matching apps/checkout-portal/partials/footer.html) */}
+                    {activeSession.utrSubmitted ? (
+                      <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-xs">
+                        <p className="flex items-center gap-1.5 font-bold text-emerald-900">
+                          <ShieldCheck className="h-4 w-4 text-emerald-600" />
+                          <span>Reference Submitted · Bank Verification Pending</span>
+                        </p>
+                        <p className="mt-1 text-emerald-800">
+                          UTR{' '}
+                          <span className="font-mono-tabular font-bold text-slate-900">
+                            {activeSession.utrSubmitted}
+                          </span>{' '}
+                          is recorded. Once matched in the merchant bank statement, your tickets are
+                          issued automatically.
+                        </p>
+                        <div className="mt-3 flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            disabled={busy || !isOnline}
+                            onClick={() => void reconcileOrderById(activeSession.orderId, false)}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0957cb] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#0846a6] disabled:opacity-60"
+                          >
+                            <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
+                            <span>Check Payment Status</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={onClose}
+                            className="rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                          >
+                            Track in Dashboard
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <form
+                        onSubmit={handleSubmitUtr}
+                        className="rounded-xl border border-slate-200 bg-[#f8fafc] p-3.5 space-y-2.5"
+                      >
+                        <label
+                          htmlFor="manualUtrInput"
+                          className="block text-xs font-bold text-slate-800"
+                        >
+                          UPI Transaction Reference (UTR)
+                        </label>
+                        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                          <input
+                            id="manualUtrInput"
+                            type="text"
+                            required
+                            maxLength={35}
+                            value={utrInput}
+                            onChange={(e) => setUtrInput(e.target.value)}
+                            placeholder="Enter 12-digit UTR (e.g. 435812345678)"
+                            className="font-mono-tabular sm:col-span-2 rounded-lg border border-[#cbd5e1] bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-[#0b63e5] focus:outline-none"
+                          />
+                          <select
+                            value={selectedUpiApp}
+                            onChange={(e) => setSelectedUpiApp(e.target.value)}
+                            aria-label="Select UPI app used"
+                            className="rounded-lg border border-[#cbd5e1] bg-white px-2.5 py-2 text-xs text-slate-800"
+                          >
+                            <option value="">UPI App</option>
+                            {YOUPI_UPI_PROVIDERS.map((p) => (
+                              <option key={p.id} value={p.shortName}>
+                                {p.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <button
+                          type="submit"
+                          disabled={utrBusy || !isOnline}
+                          className="flex min-h-[40px] w-full items-center justify-center gap-2 rounded-lg bg-[#0957cb] px-4 py-2 text-xs font-bold text-white hover:bg-[#0846a6] disabled:opacity-60"
+                        >
+                          <CheckCircle2 className="h-4 w-4" />
+                          <span>{utrBusy ? 'Submitting UTR...' : 'Submit UTR Reference'}</span>
+                        </button>
+                      </form>
+                    )}
+                  </>
+                )}
+              </div>
             ) : (
-              <span className="rounded-lg border border-amber-500/40 bg-amber-950/40 px-2.5 py-1 text-[11px] font-semibold text-amber-200">
-                {userAllowanceLeft <= 0 ? '10/10 Limit Reached' : 'Draw Closed'}
-              </span>
+              /* VIEW B: PRE-SESSION PAYMENT OPTIONS & QUANTITY SELECTION (YOUPI PG LIGHT UI) */
+              <form onSubmit={handleStartPaymentOrFree} className="space-y-4">
+                {/* Active YouPI Payment Method Card */}
+                {ticketPrice > 0 && (
+                  <div className="rounded-xl border-2 border-[#0b63e5] bg-[#eff6ff]/60 p-3.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <Image
+                          src="/youpi-icons/upi.svg"
+                          alt="UPI"
+                          width={34}
+                          height={15}
+                          className="h-4 w-auto object-contain"
+                        />
+                        <span className="text-sm font-bold text-slate-900">UPI QR &amp; Apps</span>
+                      </div>
+                      <span className="rounded-full bg-[#e6f9f0] px-2.5 py-0.5 text-[10.5px] font-bold text-[#0d9f67]">
+                        Zero Fee
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs text-slate-600">
+                      Scan &amp; Pay via GPay, PhonePe, Paytm, BHIM, CRED or any UPI app
+                    </p>
+                    <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                      {YOUPI_UPI_PROVIDERS.slice(0, 6).map((app) => (
+                        <Image
+                          key={app.id}
+                          src={app.iconPath}
+                          alt={app.name}
+                          width={22}
+                          height={22}
+                          className="h-5 w-5 rounded-full border border-slate-200 bg-white object-contain"
+                        />
+                      ))}
+                      <span className="ml-auto inline-flex items-center gap-1 text-[11px] font-semibold text-slate-500">
+                        <QrCode className="h-3.5 w-3.5 text-[#0b63e5]" />
+                        <span>Dynamic NPCI QR</span>
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                {/* Order & Draw Summary Card */}
+                <div className="rounded-xl border border-slate-200 bg-[#f8fafc] p-3.5">
+                  <div className="flex items-center justify-between gap-3 border-b border-slate-200 pb-2.5">
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                        Draw Entry &amp; Prize
+                      </p>
+                      <p className="truncate text-sm font-bold text-slate-900">{draw.prizeTitle}</p>
+                    </div>
+                    <div className="shrink-0 text-right">
+                      <p className="text-[11px] text-slate-500">Per Ticket</p>
+                      <p className="font-mono-tabular text-base font-extrabold text-slate-900">
+                        {unitPriceLabel}
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="mt-2.5 grid grid-cols-1 gap-1.5 text-[11.5px] text-slate-600 sm:grid-cols-2">
+                    <div className="flex items-center gap-1.5">
+                      <Clock className="h-3.5 w-3.5 shrink-0 text-[#0b63e5]" />
+                      <span>Closing: {formatDrawTiming(draw.closingTime)}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[#0d9f67]" />
+                      <span>Result: {formatDrawTiming(draw.finalResultTime)}</span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Quantity Selector */}
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-3.5">
+                  <div>
+                    <p className="text-xs font-bold text-slate-900">Select Ticket Quantity</p>
+                    <p className="mt-0.5 text-[11px] text-slate-500">
+                      Owned in draw:{' '}
+                      <span className="font-mono-tabular font-bold text-slate-800">
+                        {existingCount} / {MAX_TICKETS_PER_USER_PER_DRAW}
+                      </span>{' '}
+                      (max 10 per user)
+                    </p>
+                  </div>
+
+                  {maxPurchasableNow > 0 ? (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={busy || effectiveQuantity <= 1}
+                        onClick={() => setQuantity((q) => Math.max(1, q - 1))}
+                        aria-label="Decrease ticket quantity"
+                        className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-300 bg-white text-slate-800 hover:border-[#0b63e5] disabled:opacity-40"
+                      >
+                        <Minus className="h-4 w-4" />
+                      </button>
+                      <span className="font-mono-tabular min-w-[2rem] text-center text-sm font-extrabold text-slate-900">
+                        {effectiveQuantity}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={busy || effectiveQuantity >= maxPurchasableNow}
+                        onClick={() => setQuantity((q) => Math.min(maxPurchasableNow, q + 1))}
+                        aria-label="Increase ticket quantity"
+                        className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-300 bg-white text-slate-800 hover:border-[#0b63e5] disabled:opacity-40"
+                      >
+                        <Plus className="h-4 w-4" />
+                      </button>
+                    </div>
+                  ) : (
+                    <span className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1 text-[11px] font-bold text-amber-800">
+                      {userAllowanceLeft <= 0 ? '10/10 Limit Reached' : 'Draw Closed'}
+                    </span>
+                  )}
+                </div>
+
+                {/* Terms & 18+ Voluntary Confirmation */}
+                <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-200 bg-slate-50 p-3 text-[11.5px] leading-relaxed text-slate-600">
+                  <input
+                    type="checkbox"
+                    checked={agreedVoluntary}
+                    onChange={(e) => setAgreedVoluntary(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 shrink-0 accent-[#0b63e5]"
+                  />
+                  <span>
+                    I confirm I am 18+ years old, participating voluntarily, and agree to the{' '}
+                    <a
+                      href="/terms"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-semibold text-[#0b63e5] underline"
+                    >
+                      Terms &amp; Non-Refundable Policy
+                    </a>
+                    .
+                  </span>
+                </label>
+
+                <button
+                  type="submit"
+                  disabled={
+                    busy ||
+                    !isOnline ||
+                    maxPurchasableNow <= 0 ||
+                    (ticketPrice > 0 &&
+                      gatewayState.checked &&
+                      !gatewayState.checkFailed &&
+                      !gatewayState.configured)
+                  }
+                  className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-b from-[#0b63e5] to-[#0957cb] px-5 py-3 text-sm font-bold text-white shadow-sm transition hover:brightness-105 disabled:opacity-55"
+                >
+                  <Lock className="h-4 w-4" />
+                  <span>
+                    {busy
+                      ? statusLabel || 'Preparing YouPI PG Session...'
+                      : maxPurchasableNow <= 0
+                        ? userAllowanceLeft <= 0
+                          ? 'Maximum 10 Tickets Reached'
+                          : 'Draw Capacity Reached'
+                        : ticketPrice > 0
+                          ? `Continue to Pay ${totalPriceLabel} via YouPI PG`
+                          : `Confirm & Generate ${effectiveQuantity} Free Ticket${effectiveQuantity > 1 ? 's' : ''}`}
+                  </span>
+                </button>
+              </form>
             )}
           </div>
 
-          {maxPurchasableNow > 1 && (
-            <div className="mt-2.5 flex items-center justify-between border-t border-white/10 pt-2.5 text-xs">
-              <span className="text-[#a8a49c]">
-                Total ({effectiveQuantity} &times; {unitPriceLabel})
-              </span>
-              <span className="font-mono-tabular text-sm font-bold text-[#f3d27a]">
-                {totalPriceLabel}
-              </span>
-            </div>
-          )}
-        </div>
-
-        {error && (
-          <div className="mt-4 flex items-start gap-2 rounded-lg border border-red-500/35 bg-red-950/40 px-3.5 py-2.5 text-xs text-red-200">
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-400" />
-            <span>{error}</span>
-          </div>
-        )}
-
-        <form onSubmit={handleConfirmPurchase} className="mt-4 space-y-4 sm:mt-5">
-          {ticketPrice > 0 && (
-            <div className="rounded-xl border border-[#d4af37]/30 bg-black/45 p-3.5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-xs font-semibold text-[#f3d27a]">
-                  <Lock className="h-3.5 w-3.5 shrink-0" />
-                  <span>Powered by Razorpay Secure Checkout</span>
-                </div>
-                {gatewayState.checked ? (
-                  <span
-                    className={`rounded-md px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide ${
-                      gatewayState.checkFailed
-                        ? 'border border-amber-500/40 bg-amber-950/40 text-amber-200'
-                        : gatewayState.configured && gatewayState.liveReachable === false
-                          ? 'border border-red-500/40 bg-red-950/40 text-red-200'
-                          : gatewayState.configured
-                            ? 'border border-emerald-500/40 bg-emerald-950/40 text-emerald-300'
-                            : 'border border-amber-500/40 bg-amber-950/40 text-amber-200'
-                    }`}
+          {/* STICKY FOOTER & ORDER DETAILS DRAWER (matches apps/checkout-portal/partials/footer.html) */}
+          <footer className="relative shrink-0 border-t border-slate-200 bg-white px-4 py-3 sm:px-6">
+            {detailsDrawerOpen && (
+              <div className="mb-3 rounded-xl border border-slate-200 bg-[#f8fafc] p-3 text-xs space-y-1.5">
+                <div className="flex items-center justify-between font-bold text-slate-800">
+                  <span>Order Summary</span>
+                  <button
+                    type="button"
+                    onClick={() => setDetailsDrawerOpen(false)}
+                    className="text-slate-500 hover:text-slate-900"
+                    aria-label="Close details"
                   >
-                    {gatewayState.checkFailed
-                      ? 'Retry Check'
-                      : gatewayState.configured && gatewayState.liveReachable === false
-                        ? 'Auth Error'
-                        : gatewayState.configured
-                          ? gatewayState.mode === 'live'
-                            ? 'Live Ready'
-                            : 'Test Mode Ready'
-                          : 'Keys Required'}
-                  </span>
-                ) : (
-                  <span className="rounded-md border border-white/15 bg-black/40 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-[#c9c5bc]">
-                    Checking...
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <div className="flex items-center justify-between text-slate-600">
+                  <span>Order Reference</span>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyText(activeOrderRef, 'order')}
+                    className="font-mono-tabular font-semibold text-slate-900 hover:text-[#0b63e5]"
+                  >
+                    {copiedField === 'order' ? 'Copied!' : activeOrderRef}
+                  </button>
+                </div>
+                <div className="flex items-center justify-between text-slate-600">
+                  <span>Merchant</span>
+                  <span className="font-semibold text-slate-900">{merchantDisplayName}</span>
+                </div>
+                <div className="flex items-center justify-between text-slate-600">
+                  <span>Platform &amp; Processing Fee</span>
+                  <span className="font-bold text-[#0d9f67]">₹0.00 (Zero Fee)</span>
+                </div>
+                <div className="flex items-center justify-between border-t border-slate-200 pt-1.5 font-bold text-slate-900">
+                  <span>Total Amount</span>
+                  <span className="font-mono-tabular">{activeAmountDisplay}</span>
+                </div>
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-3">
+                <span className="font-mono-tabular text-lg font-extrabold text-slate-900">
+                  {activeAmountDisplay}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setDetailsDrawerOpen((o) => !o)}
+                  className="inline-flex items-center gap-1 text-xs font-bold text-[#0b63e5] hover:underline"
+                >
+                  <span>View Details</span>
+                  {detailsDrawerOpen ? (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronUp className="h-3.5 w-3.5" />
+                  )}
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {activeSession && (
+                  <button
+                    type="button"
+                    disabled={busy || !isOnline}
+                    onClick={() => void reconcileOrderById(activeSession.orderId, false)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0957cb] px-3 py-2 text-xs font-bold text-white hover:bg-[#0846a6] disabled:opacity-55"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
+                    <span>Verify Payment</span>
+                  </button>
+                )}
+                {!activeSession && (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-500">
+                    <Lock className="h-3 w-3 text-[#0d9f67]" />
+                    <span>Secured by YouPI PG</span>
                   </span>
                 )}
               </div>
-
-              <div className="mt-3 grid grid-cols-4 gap-2 text-[11px] text-[#c9c5bc]">
-                <div className="flex flex-col items-center justify-center gap-1 rounded-lg border border-white/10 bg-black/40 py-2">
-                  <Smartphone className="h-3.5 w-3.5 text-[#d4af37]" />
-                  <span>UPI</span>
-                </div>
-                <div className="flex flex-col items-center justify-center gap-1 rounded-lg border border-white/10 bg-black/40 py-2">
-                  <CreditCard className="h-3.5 w-3.5 text-[#d4af37]" />
-                  <span>Cards</span>
-                </div>
-                <div className="flex flex-col items-center justify-center gap-1 rounded-lg border border-white/10 bg-black/40 py-2">
-                  <ShieldCheck className="h-3.5 w-3.5 text-[#d4af37]" />
-                  <span>NetBank</span>
-                </div>
-                <div className="flex flex-col items-center justify-center gap-1 rounded-lg border border-white/10 bg-black/40 py-2">
-                  <Wallet className="h-3.5 w-3.5 text-[#d4af37]" />
-                  <span>Wallets</span>
-                </div>
-              </div>
-
-              {gatewayState.checked && gatewayState.configured && gatewayState.liveReachable !== false && (
-                <p className="mt-2.5 text-[11px] text-[#a8a49c]">
-                  Direct Razorpay API Key verification &amp; automatic pending-order recovery
-                  enabled.
-                </p>
-              )}
-
-              {gatewayState.checked && gatewayState.configured && gatewayState.liveReachable === false && (
-                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] leading-relaxed text-red-200">
-                  <span>
-                    {gatewayState.liveMessage ||
-                      'Razorpay rejected the configured API credentials. Verify key_id & key_secret in Settings -> Secrets.'}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => void checkGatewayStatus(0)}
-                    className="rounded border border-red-400/40 px-2 py-0.5 text-[10px] font-semibold text-red-100 hover:bg-red-950/50"
-                  >
-                    Recheck
-                  </button>
-                </div>
-              )}
-
-              {gatewayState.checked && gatewayState.checkFailed && (
-                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] leading-relaxed text-amber-200">
-                  <span>{gatewayState.liveMessage}</span>
-                  <button
-                    type="button"
-                    onClick={() => void checkGatewayStatus(0)}
-                    className="rounded border border-amber-400/40 px-2 py-0.5 text-[10px] font-semibold text-amber-100 hover:bg-amber-950/50"
-                  >
-                    Recheck Gateway
-                  </button>
-                </div>
-              )}
-
-              {gatewayState.checked && !gatewayState.checkFailed && !gatewayState.configured && (
-                <div className="mt-3 space-y-1.5 text-[11px] leading-relaxed text-amber-200">
-                  <p>
-                    Razorpay API keys are not detected by the running server yet. Verify{' '}
-                    <span className="font-mono-tabular font-semibold">RAZORPAY_KEY_ID</span> and{' '}
-                    <span className="font-mono-tabular font-semibold">RAZORPAY_KEY_SECRET</span> in
-                    AI Studio Settings &rarr; Secrets (and redeploy/publish if you added them after
-                    the last publish).
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => void checkGatewayStatus(0)}
-                    className="rounded border border-amber-400/40 px-2 py-0.5 text-[10px] font-semibold text-amber-100 hover:bg-amber-950/50"
-                  >
-                    Recheck Status
-                  </button>
-                </div>
-              )}
             </div>
-          )}
-
-          <div className="rounded-xl border border-amber-500/35 bg-amber-950/30 px-3.5 py-2.5 text-xs leading-relaxed text-amber-100">
-            <p className="font-semibold text-[#f3d27a]">Non-Refundable Payment Policy</p>
-            <p className="mt-0.5 text-amber-100/90">
-              Once payment is completed, the amount will NOT be returned or refunded under any
-              circumstances.
-            </p>
-          </div>
-
-          <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-white/10 bg-black/40 p-3 text-xs text-[#c9c5bc]">
-            <input
-              type="checkbox"
-              checked={agreedVoluntary}
-              onChange={(e) => setAgreedVoluntary(e.target.checked)}
-              className="mt-0.5 h-4 w-4 shrink-0 accent-[#d4af37]"
-            />
-            <span>
-              I confirm I am 18+ years old, participating voluntarily with zero compulsion, and I
-              agree to the{' '}
-              <a
-                href="/terms"
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-[#f3d27a] underline"
-              >
-                Terms &amp; Conditions
-              </a>{' '}
-              that once payment is made it will not be returned or refunded.
-            </span>
-          </label>
-
-          <button
-            type="submit"
-            disabled={
-              busy ||
-              !isOnline ||
-              maxPurchasableNow <= 0 ||
-              (ticketPrice > 0 &&
-                gatewayState.checked &&
-                !gatewayState.checkFailed &&
-                !gatewayState.configured)
-            }
-            className="gold-cta-btn flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl px-5 py-3 text-sm font-semibold disabled:opacity-60"
-          >
-            <Ticket className="h-4 w-4" />
-            <span>
-              {busy
-                ? statusLabel || 'Processing Razorpay Payment...'
-                : pendingReconcileOrder
-                  ? 'Verify Pending Payment Status First'
-                  : maxPurchasableNow <= 0
-                    ? userAllowanceLeft <= 0
-                      ? 'Maximum 10 Tickets Reached for This Draw'
-                      : 'Draw Capacity Reached'
-                    : ticketPrice > 0
-                      ? `Pay ${totalPriceLabel} (${effectiveQuantity} Ticket${effectiveQuantity > 1 ? 's' : ''}) with Razorpay`
-                      : `Confirm & Generate ${effectiveQuantity} Ticket${effectiveQuantity > 1 ? 's' : ''}`}
-            </span>
-          </button>
-        </form>
-      </div>
+          </footer>
+        </div>
+      </motion.div>
     </div>
   );
 }

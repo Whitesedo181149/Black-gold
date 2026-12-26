@@ -74,9 +74,12 @@ export function parsePaymentTxDoc(doc: FirestoreDocResponse): PaymentTransaction
     amount: readNum(f.amount),
     currency: readStr(f.currency) || 'INR',
     status: (readStr(f.status) || 'PAYMENT_PENDING') as PaymentLifecycleStatus,
-    gateway: (readStr(f.gateway) || 'RAZORPAY') as 'RAZORPAY' | 'FREE',
+    gateway: (readStr(f.gateway) || 'YOUPI_PG') as 'YOUPI_PG' | 'FREE',
     ...(readStr(f.paymentMethod) ? { paymentMethod: readStr(f.paymentMethod) } : {}),
-    ...(readStr(f.razorpayPaymentId) ? { razorpayPaymentId: readStr(f.razorpayPaymentId) } : {}),
+    ...(readStr(f.youpiPaymentId) ? { youpiPaymentId: readStr(f.youpiPaymentId) } : {}),
+    ...(readStr(f.utrNumber) ? { utrNumber: readStr(f.utrNumber) } : {}),
+    ...(readStr(f.upiApp) ? { upiApp: readStr(f.upiApp) } : {}),
+    ...(readStr(f.checkoutUrl) ? { checkoutUrl: readStr(f.checkoutUrl) } : {}),
     ticketsIssued: readBool(f.ticketsIssued),
     issuedTicketIds: readStrArray(f.issuedTicketIds),
     ...(readStr(f.failureReason) ? { failureReason: readStr(f.failureReason) } : {}),
@@ -137,6 +140,11 @@ export async function createPaymentTransactionDoc(
   };
   if (tx.userEmail) fields.userEmail = { stringValue: tx.userEmail.slice(0, 200) };
   if (tx.displayName) fields.displayName = { stringValue: tx.displayName.slice(0, 80) };
+  if (tx.paymentMethod) fields.paymentMethod = { stringValue: tx.paymentMethod.slice(0, 40) };
+  if (tx.youpiPaymentId) fields.youpiPaymentId = { stringValue: tx.youpiPaymentId.slice(0, 80) };
+  if (tx.utrNumber) fields.utrNumber = { stringValue: tx.utrNumber.slice(0, 40) };
+  if (tx.upiApp) fields.upiApp = { stringValue: tx.upiApp.slice(0, 40) };
+  if (tx.checkoutUrl) fields.checkoutUrl = { stringValue: tx.checkoutUrl.slice(0, 500) };
 
   const res = await fetchWithResilience(
     'firestore',
@@ -295,6 +303,32 @@ export async function queryAllPendingTransactionsRest(
   return rows
     .map((r) => (r.document ? parsePaymentTxDoc(r.document) : null))
     .filter((x): x is PaymentTransactionRecord => Boolean(x));
+}
+
+export async function fetchWebsiteSettingsRest(): Promise<{
+  youpiPayeeVpa?: string;
+  youpiPayeeName?: string;
+}> {
+  try {
+    const res = await fetchWithResilience(
+      'firestore',
+      getFirestoreDocUrl('websiteSettings', 'main'),
+      {},
+      { timeoutMs: 3500, maxRetries: 1, idempotent: true },
+    );
+    if (!res.ok) return {};
+    const doc = (await res.json()) as FirestoreDocResponse;
+    const f = doc.fields;
+    if (!f) return {};
+    const youpiPayeeVpa = readStr(f.youpiPayeeVpa);
+    const youpiPayeeName = readStr(f.youpiPayeeName);
+    return {
+      ...(youpiPayeeVpa ? { youpiPayeeVpa } : {}),
+      ...(youpiPayeeName ? { youpiPayeeName } : {}),
+    };
+  } catch {
+    return {};
+  }
 }
 
 export async function checkFirestoreHealth(): Promise<{ ok: boolean; latencyMs: number }> {

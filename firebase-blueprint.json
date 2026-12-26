@@ -123,8 +123,9 @@
         "paymentMethod": { "type": "string", "maxLength": 40 },
         "paymentRef": { "type": "string", "maxLength": 80 },
         "paymentStatus": { "type": "string", "enum": ["PAID", "FREE"] },
-        "razorpayOrderId": { "type": "string", "maxLength": 80 },
-        "razorpayPaymentId": { "type": "string", "maxLength": 80 },
+        "youpiOrderId": { "type": "string", "maxLength": 80 },
+        "youpiPaymentId": { "type": "string", "maxLength": 80 },
+        "utrNumber": { "type": "string", "maxLength": 40 },
         "entryDate": { "type": "string", "format": "date-time" }
       },
       "required": ["ticketId", "userId", "drawId", "drawName", "displayName", "ticketStatus", "resultStatus", "qrPayload", "entryDate"]
@@ -181,6 +182,8 @@
         "footerNote": { "type": "string", "maxLength": 400 },
         "contactEmail": { "type": "string", "maxLength": 160 },
         "contactPhone": { "type": "string", "maxLength": 60 },
+        "youpiPayeeVpa": { "type": "string", "maxLength": 160 },
+        "youpiPayeeName": { "type": "string", "maxLength": 80 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["siteName", "tagline", "heroHeadline", "heroSubheadline", "updatedAt"]
@@ -271,9 +274,12 @@
             "REFUND_FAILED"
           ]
         },
-        "gateway": { "type": "string", "enum": ["RAZORPAY", "FREE"] },
+        "gateway": { "type": "string", "enum": ["YOUPI_PG", "FREE"] },
         "paymentMethod": { "type": "string", "maxLength": 40 },
-        "razorpayPaymentId": { "type": "string", "maxLength": 80 },
+        "youpiPaymentId": { "type": "string", "maxLength": 80 },
+        "utrNumber": { "type": "string", "maxLength": 40 },
+        "upiApp": { "type": "string", "maxLength": 40 },
+        "checkoutUrl": { "type": "string", "maxLength": 500 },
         "ticketsIssued": { "type": "boolean" },
         "issuedTicketIds": { "type": "array", "maxItems": 10, "items": { "type": "string" } },
         "failureReason": { "type": "string", "maxLength": 400 },
@@ -341,7 +347,7 @@
     },
     "/paymentTransactions/{orderId}": {
       "schema": { "$ref": "#/entities/PaymentTransaction" },
-      "description": "Server-verified Razorpay payment, disconnection reconciliation, and refund tracking records."
+      "description": "Server-verified Youpi PG UPI payment, UTR verification, reconciliation, and refund tracking records."
     },
     "/demonstrationWinners/{winnerId}": {
       "schema": { "$ref": "#/entities/DemonstrationWinner" },

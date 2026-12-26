@@ -278,7 +278,7 @@ function getCircuit(serviceName: string): CircuitRecord {
 export function getCircuitSnapshot(): Record<string, CircuitRecord> {
   const state = getState();
   const out: Record<string, CircuitRecord> = {};
-  for (const name of ['razorpay', 'firestore', 'google_certs']) {
+  for (const name of ['youpi_pg', 'firestore', 'google_certs']) {
     out[name] = { ...getCircuit(name) };
   }
   for (const [k, v] of state.circuits.entries()) {

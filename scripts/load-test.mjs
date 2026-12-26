@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Safe Local Load & Resilience Benchmark Script for BLACK GOLD
- * Targets ONLY local Next.js server endpoints (never calls Razorpay or Google APIs).
+ * Targets ONLY local Next.js server endpoints (never calls external payment gateways or Google APIs).
  */
 
 const BASE_URL = process.env.BASE_URL || 'http://127.0.0.1:3000';

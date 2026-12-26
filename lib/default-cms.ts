@@ -92,6 +92,8 @@ export const DEFAULT_WEBSITE_SETTINGS: WebsiteSettings = {
   seoDescription:
     'BLACK GOLD is an 18+ lottery-style draw platform featuring verified member access, unique numbered tickets, automated draw locks, and transparent three-winner results.',
   themeAccent: '#D4AF37',
+  youpiPayeeVpa: '',
+  youpiPayeeName: 'BLACK GOLD',
   socialLinks: [
     { label: 'About BLACK GOLD', url: '/about' },
     { label: 'Draw Results', url: '/results' },

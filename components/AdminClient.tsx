@@ -7,6 +7,7 @@ import {
   BadgeCheck,
   Bell,
   Camera,
+  CheckCircle2,
   Cpu,
   CreditCard,
   Database,
@@ -49,6 +50,7 @@ import {
   adminFetchDrawTickets,
   adminFetchLogsAndSupport,
   adminGiftFreeTickets,
+  adminIssuePaidTicketsForOrder,
   adminPublishSimulatedWinners,
   adminResolveSupportRequest,
   adminSaveAdminRole,
@@ -61,6 +63,11 @@ import {
   seedInitialPlatformData,
 } from '@/lib/firestore-service';
 import { compressImageFile, formatDrawTiming, formatTicketPrice } from '@/lib/image-compress';
+import {
+  isValidUtr,
+  isValidVpa,
+  matchUtrInStatementText,
+} from '@/lib/youpi-pg-shared';
 import {
   formatFirebaseAuthError,
   requestEmailChange,
@@ -106,15 +113,15 @@ interface AdminMonitoringSnapshot {
   gateway: {
     provider: string;
     configured: boolean;
-    mode?: 'live' | 'test' | 'unconfigured';
-    maskedKeyId?: string;
-    verificationMode?: 'API_KEY_DIRECT' | 'API_KEY_AND_WEBHOOK' | 'UNCONFIGURED';
+    mode?: 'external_portal' | 'direct_upi' | 'unconfigured';
+    maskedIdentifier?: string;
+    verificationMode?: 'API_AND_WEBHOOK' | 'DIRECT_UPI_UTR' | 'UNCONFIGURED';
     webhookSecretConfigured: boolean;
     circuitState: string;
     lastVerification?: {
       ok: boolean;
-      mode: 'live' | 'test' | 'unconfigured';
-      maskedKeyId: string;
+      mode: 'external_portal' | 'direct_upi' | 'unconfigured';
+      maskedIdentifier: string;
       status: number;
       message: string;
       checkedAtIso: string;
@@ -321,8 +328,12 @@ export default function SuperAdminPage() {
     tx: PaymentTransactionRecord;
     amount: string;
     reason: string;
+    refundUtr: string;
   } | null>(null);
   const [refundBusy, setRefundBusy] = useState(false);
+  const [utrVerifyBusyOrderId, setUtrVerifyBusyOrderId] = useState<string | null>(null);
+  const [utrOverrideByOrder, setUtrOverrideByOrder] = useState<Record<string, string>>({});
+  const [statementText, setStatementText] = useState('');
   const [giftModalOpen, setGiftModalOpen] = useState(false);
   const [giftTargetUid, setGiftTargetUid] = useState('');
   const [giftDrawId, setGiftDrawId] = useState('');
@@ -667,7 +678,7 @@ export default function SuperAdminPage() {
     setStatusMsg(null);
     try {
       const token = await user.getIdToken();
-      const res = await fetch('/api/razorpay/reconcile', {
+      const res = await fetch('/api/youpi-pg/reconcile', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -678,27 +689,125 @@ export default function SuperAdminPage() {
       });
       const data = (await res.json()) as {
         reconciledCount?: number;
+        confirmedPendingIssuance?: Array<{
+          orderId: string;
+          utrNumber?: string;
+          youpiPaymentId?: string;
+        }>;
         results?: Array<{ orderId: string; newStatus: PaymentLifecycleStatus; message: string }>;
         error?: string;
       };
       if (!res.ok) {
         throw new Error(data.error || 'Failed to reconcile transactions.');
       }
-      await loadAdminDatasets();
+
+      let issuedTotal = 0;
+      for (const item of data.confirmedPendingIssuance || []) {
+        const resIssue = await adminIssuePaidTicketsForOrder({
+          orderId: item.orderId,
+          utrNumber: item.utrNumber,
+          youpiPaymentId: item.youpiPaymentId,
+          actorUid: user.uid,
+          actorEmail: user.email || '',
+        });
+        if (!resIssue.alreadyIssued) {
+          issuedTotal += resIssue.tickets.length;
+        }
+      }
+
+      await Promise.all([loadAdminDatasets(), refreshPlatformData()]);
       setStatusMsg({
         type: 'ok',
         text:
-          data.reconciledCount && data.reconciledCount > 0
-            ? `Reconciled ${data.reconciledCount} transaction(s) with Razorpay.`
-            : 'No unresolved transactions required updates.',
+          issuedTotal > 0
+            ? `Synced with Youpi PG and atomically issued ${issuedTotal} verified ticket(s).`
+            : data.reconciledCount && data.reconciledCount > 0
+              ? `Reconciled ${data.reconciledCount} transaction(s) with Youpi PG.`
+              : 'No unresolved transactions required updates.',
       });
     } catch (err) {
       setStatusMsg({
         type: 'err',
-        text: err instanceof Error ? err.message : 'Unable to run payment reconciliation.',
+        text: err instanceof Error ? err.message : 'Unable to run Youpi PG reconciliation.',
       });
     } finally {
       setReconcileBusy(false);
+    }
+  };
+
+  const handleVerifyYoupiUtrOrder = async (
+    tx: PaymentTransactionRecord,
+    action: 'APPROVE' | 'REJECT',
+  ) => {
+    if (!user) return;
+    const overrideUtr = (utrOverrideByOrder[tx.orderId] ?? tx.utrNumber ?? '').trim();
+    if (action === 'APPROVE' && overrideUtr && !isValidUtr(overrideUtr)) {
+      setStatusMsg({
+        type: 'err',
+        text: 'Enter a valid 12-digit UTR (or leave blank only if matching bank receipt by Order ID).',
+      });
+      return;
+    }
+    setUtrVerifyBusyOrderId(tx.orderId);
+    setStatusMsg(null);
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch('/api/youpi-pg/admin-verify', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          orderId: tx.orderId,
+          action,
+          ...(overrideUtr ? { utrNumber: overrideUtr } : {}),
+        }),
+        signal: AbortSignal.timeout(12000),
+      });
+      const data = (await res.json()) as {
+        approved?: boolean;
+        rejected?: boolean;
+        utrNumber?: string;
+        alreadyIssued?: boolean;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'UTR verification update failed.');
+      }
+
+      if (action === 'APPROVE' && !data.alreadyIssued) {
+        const outcome = await adminIssuePaidTicketsForOrder({
+          orderId: tx.orderId,
+          utrNumber: data.utrNumber || overrideUtr || undefined,
+          youpiPaymentId: tx.youpiPaymentId,
+          actorUid: user.uid,
+          actorEmail: user.email || '',
+        });
+        await Promise.all([loadAdminDatasets(), refreshPlatformData()]);
+        setStatusMsg({
+          type: 'ok',
+          text: outcome.alreadyIssued
+            ? `Order ${tx.orderId} already had issued tickets.`
+            : `Approved UTR & atomically issued ${outcome.tickets.length} ticket(s) (${outcome.tickets.map((t) => t.ticketId).join(', ')}) for ${tx.displayName || tx.userId}.`,
+        });
+      } else {
+        await loadAdminDatasets();
+        setStatusMsg({
+          type: action === 'REJECT' ? 'err' : 'ok',
+          text:
+            action === 'REJECT'
+              ? `Rejected order ${tx.orderId} as unverified.`
+              : `Confirmed order ${tx.orderId}.`,
+        });
+      }
+    } catch (err) {
+      setStatusMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to complete UTR verification.',
+      });
+    } finally {
+      setUtrVerifyBusyOrderId(null);
     }
   };
 
@@ -713,7 +822,7 @@ export default function SuperAdminPage() {
       if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
         throw new Error('Enter a valid positive refund amount.');
       }
-      const res = await fetch('/api/razorpay/refund', {
+      const res = await fetch('/api/youpi-pg/refund', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -722,25 +831,25 @@ export default function SuperAdminPage() {
         body: JSON.stringify({
           orderId: refundDraft.tx.orderId,
           amount: parsedAmount,
-          reason: refundDraft.reason.trim() || 'Admin-approved refund',
+          reason: refundDraft.reason.trim() || 'Admin-approved UPI refund',
+          ...(refundDraft.refundUtr.trim() ? { refundUtr: refundDraft.refundUtr.trim() } : {}),
         }),
         signal: AbortSignal.timeout(12000),
       });
       const data = (await res.json()) as {
         refundId?: string;
         refundAmount?: number;
-        currency?: string;
         status?: string;
         error?: string;
       };
       if (!res.ok) {
-        throw new Error(data.error || 'Refund request rejected by gateway.');
+        throw new Error(data.error || 'Refund request rejected.');
       }
       setRefundDraft(null);
       await loadAdminDatasets();
       setStatusMsg({
         type: 'ok',
-        text: `Refund ${data.refundId} initiated (${data.currency || 'INR'} ${data.refundAmount}) · Status: ${data.status}.`,
+        text: `UPI Refund ${data.refundId} recorded (INR ${data.refundAmount}) · Status: ${data.status}.`,
       });
     } catch (err) {
       setStatusMsg({
@@ -891,6 +1000,14 @@ export default function SuperAdminPage() {
   const handleSaveCms = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user) return;
+    const rawVpa = (cmsDraft.youpiPayeeVpa || '').trim();
+    if (rawVpa && !isValidVpa(rawVpa)) {
+      setStatusMsg({
+        type: 'err',
+        text: 'Merchant UPI ID (VPA) must follow standard handle format (e.g. yourname@okicici or merchant@ybl).',
+      });
+      return;
+    }
     setBusy(true);
     setStatusMsg(null);
     try {
@@ -899,7 +1016,7 @@ export default function SuperAdminPage() {
       await loadAdminDatasets();
       setStatusMsg({
         type: 'ok',
-        text: 'Website CMS & Settings published live to public site.',
+        text: 'Website CMS & Youpi PG UPI Settings published live.',
       });
     } catch (err) {
       setStatusMsg({
@@ -3982,13 +4099,41 @@ export default function SuperAdminPage() {
                         className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm"
                       />
                     </div>
+                    <div>
+                      <label className="block text-xs text-[#f3d27a]">
+                        Youpi PG Merchant UPI ID (VPA)
+                      </label>
+                      <input
+                        type="text"
+                        value={cmsDraft.youpiPayeeVpa || ''}
+                        onChange={(e) =>
+                          setCmsDraft({ ...cmsDraft, youpiPayeeVpa: e.target.value })
+                        }
+                        placeholder="e.g. blackgold@okicici or 9876543210@ybl"
+                        className="font-mono-tabular mt-1 w-full rounded-lg border border-[#d4af37]/40 bg-black/50 px-3 py-2 text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-[#f3d27a]">
+                        Youpi PG Payee Display Name
+                      </label>
+                      <input
+                        type="text"
+                        value={cmsDraft.youpiPayeeName || 'BLACK GOLD'}
+                        onChange={(e) =>
+                          setCmsDraft({ ...cmsDraft, youpiPayeeName: e.target.value })
+                        }
+                        placeholder="BLACK GOLD"
+                        className="mt-1 w-full rounded-lg border border-[#d4af37]/40 bg-black/50 px-3 py-2 text-sm"
+                      />
+                    </div>
                     <div className="sm:col-span-2">
                       <button
                         type="submit"
                         disabled={busy}
                         className="gold-cta-btn rounded-xl px-6 py-2.5 text-xs font-semibold"
                       >
-                        Save Website Settings
+                        Save Website &amp; Youpi PG Settings
                       </button>
                     </div>
                   </form>
@@ -4036,8 +4181,8 @@ export default function SuperAdminPage() {
                           Live System Health &amp; Telemetry Monitor
                         </h2>
                         <p className="mt-1 text-xs text-[#a8a49c]">
-                          Real-time server compute, database latency, Razorpay gateway circuit
-                          states, auth metrics, and security feed.
+                          Real-time server compute, database latency, Youpi PG UPI circuit states,
+                          auth metrics, and security feed.
                         </p>
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
@@ -4058,7 +4203,7 @@ export default function SuperAdminPage() {
                           onClick={() => loadMonitoringSnapshot(true)}
                           className="rounded-xl border border-[#d4af37]/45 bg-[#d4af37]/15 px-3.5 py-2 text-xs font-semibold text-[#f3d27a] transition-colors hover:bg-[#d4af37]/25 disabled:opacity-60"
                         >
-                          Verify Razorpay API Key
+                          Verify Youpi PG Status
                         </button>
                         <button
                           type="button"
@@ -4190,11 +4335,11 @@ export default function SuperAdminPage() {
 
                           <div className="rounded-xl border border-white/10 bg-black/45 p-4 text-xs">
                             <p className="font-semibold text-[#f3d27a]">
-                              Circuit Breakers &amp; Razorpay API Key
+                              Circuit Breakers &amp; Youpi PG Gateway
                             </p>
                             <div className="mt-2.5 space-y-1.5 text-[#c9c5bc]">
                               <div className="flex justify-between gap-2">
-                                <span>Razorpay API Key</span>
+                                <span>Youpi PG Receiver</span>
                                 <span
                                   className={`font-mono-tabular font-semibold ${
                                     monitoringData.gateway.configured
@@ -4203,18 +4348,17 @@ export default function SuperAdminPage() {
                                   }`}
                                 >
                                   {monitoringData.gateway.configured
-                                    ? `${(monitoringData.gateway.mode || 'TEST').toUpperCase()} (${monitoringData.gateway.maskedKeyId || 'SET'})`
-                                    : 'MISSING'}
+                                    ? `${(monitoringData.gateway.mode || 'DIRECT_UPI').toUpperCase()} (${monitoringData.gateway.maskedIdentifier || 'SET'})`
+                                    : 'UNCONFIGURED'}
                                 </span>
                               </div>
                               <div className="flex justify-between gap-2">
                                 <span>Verification Mode</span>
                                 <span className="font-mono-tabular font-semibold text-[#f3d27a]">
-                                  {monitoringData.gateway.verificationMode === 'API_KEY_DIRECT'
-                                    ? 'API KEY DIRECT'
-                                    : monitoringData.gateway.verificationMode ===
-                                        'API_KEY_AND_WEBHOOK'
-                                      ? 'API KEY + WEBHOOK'
+                                  {monitoringData.gateway.verificationMode === 'API_AND_WEBHOOK'
+                                    ? 'PORTAL API + HMAC'
+                                    : monitoringData.gateway.verificationMode === 'DIRECT_UPI_UTR'
+                                      ? 'DIRECT UPI + UTR'
                                       : 'UNCONFIGURED'}
                                 </span>
                               </div>
@@ -4228,8 +4372,8 @@ export default function SuperAdminPage() {
                                     }
                                   >
                                     {monitoringData.gateway.lastVerification.ok
-                                      ? 'Live API Key Check Passed: '
-                                      : 'Live API Key Check Failed: '}
+                                      ? 'Youpi PG Check Passed: '
+                                      : 'Youpi PG Check Failed: '}
                                   </span>
                                   <span className="text-[#c9c5bc]">
                                     {monitoringData.gateway.lastVerification.message}
@@ -4343,11 +4487,11 @@ export default function SuperAdminPage() {
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div>
                         <h2 className="font-display text-xl font-bold text-[#f3f1eb]">
-                          Payments, Reconciliation &amp; Refund Ledger
+                          Youpi PG Payments, UTR Verification &amp; Refund Ledger
                         </h2>
                         <p className="mt-1 text-xs text-[#a8a49c]">
-                          Inspect every Razorpay transaction, reconcile interrupted or long-pending
-                          orders, and process full or partial refunds with duplicate protection.
+                          Verify submitted 12-digit UPI UTR numbers against bank alerts/statements,
+                          atomically issue paid tickets, and log UPI refunds with duplicate guards.
                         </p>
                       </div>
                       <button
@@ -4359,8 +4503,86 @@ export default function SuperAdminPage() {
                         <RefreshCw
                           className={`h-3.5 w-3.5 ${reconcileBusy ? 'animate-spin' : ''}`}
                         />
-                        <span>Reconcile All Pending with Razorpay</span>
+                        <span>Reconcile All Pending with Youpi PG</span>
                       </button>
+                    </div>
+
+                    {/* Bank Statement CSV / SMS Quick-Matcher */}
+                    <div className="mt-4 rounded-xl border border-[#d4af37]/30 bg-black/50 p-4 text-xs">
+                      <p className="font-semibold text-[#f3d27a]">
+                        Bank Statement CSV / SMS UTR Quick-Matcher
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-[#a8a49c]">
+                        Paste bank credit SMS alerts or CSV statement rows below to auto-highlight
+                        pending orders with matching UTR and exact INR amount.
+                      </p>
+                      <textarea
+                        rows={2}
+                        value={statementText}
+                        onChange={(e) => setStatementText(e.target.value)}
+                        placeholder="Paste bank statement lines or UPI credit SMS alerts here (e.g. Credited Rs.199.00 UPI/435812345678)..."
+                        className="mt-2 w-full rounded-lg border border-white/15 bg-black/60 px-3 py-2 font-mono-tabular text-[11px] text-[#f3f1eb] placeholder:text-zinc-500"
+                      />
+                      {statementText.trim() && (
+                        <div className="mt-2.5 space-y-2">
+                          {(() => {
+                            const pendingCandidates = paymentTransactions.filter(
+                              (t) =>
+                                t.utrNumber &&
+                                (t.status === 'PAYMENT_PENDING' ||
+                                  t.status === 'PAYMENT_PROCESSING') &&
+                                !t.ticketsIssued,
+                            );
+                            const matches = matchUtrInStatementText(
+                              statementText,
+                              pendingCandidates,
+                            );
+                            if (matches.length === 0) {
+                              return (
+                                <p className="text-[11px] text-amber-300">
+                                  No pending submitted UTR numbers matched the pasted statement
+                                  text yet.
+                                </p>
+                              );
+                            }
+                            return matches.map((m) => {
+                              const matchedTx = pendingCandidates.find(
+                                (c) => c.orderId === m.orderId,
+                              );
+                              if (!matchedTx) return null;
+                              return (
+                                <div
+                                  key={m.orderId}
+                                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/40 bg-emerald-950/30 px-3 py-2"
+                                >
+                                  <div>
+                                    <p className="font-semibold text-emerald-200">
+                                      Match Found: Order {m.orderId} · UTR {m.matchedUtr} ·{' '}
+                                      {m.amountMatched
+                                        ? 'Exact INR Amount Matched'
+                                        : 'UTR Matched (Verify Amount)'}
+                                    </p>
+                                    <p className="font-mono-tabular text-[10px] text-[#c9c5bc]">
+                                      {m.matchedLine}
+                                    </p>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    disabled={utrVerifyBusyOrderId === matchedTx.orderId}
+                                    onClick={() =>
+                                      void handleVerifyYoupiUtrOrder(matchedTx, 'APPROVE')
+                                    }
+                                    className="gold-cta-btn inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-[11px] font-semibold disabled:opacity-60"
+                                  >
+                                    <CheckCircle2 className="h-3.5 w-3.5" />
+                                    <span>Approve &amp; Issue Tickets</span>
+                                  </button>
+                                </div>
+                              );
+                            });
+                          })()}
+                        </div>
+                      )}
                     </div>
 
                     {/* Filter Bar */}
@@ -4392,7 +4614,7 @@ export default function SuperAdminPage() {
                         type="search"
                         value={paymentSearch}
                         onChange={(e) => setPaymentSearch(e.target.value)}
-                        placeholder="Search order ID, payment ID, user ID..."
+                        placeholder="Search order ID, UTR, user ID..."
                         className="ml-auto w-full rounded-lg border border-white/15 bg-black/50 px-3 py-1.5 text-xs text-[#f3f1eb] sm:w-64"
                       />
                     </div>
@@ -4405,8 +4627,8 @@ export default function SuperAdminPage() {
                       >
                         <div className="flex items-center justify-between">
                           <p className="font-semibold text-[#f3d27a]">
-                            Issue Refund for Order {refundDraft.tx.orderId} (
-                            {refundDraft.tx.razorpayPaymentId})
+                            Issue UPI Refund for Order {refundDraft.tx.orderId}
+                            {refundDraft.tx.utrNumber ? ` (UTR: ${refundDraft.tx.utrNumber})` : ''}
                           </p>
                           <button
                             type="button"
@@ -4434,7 +4656,21 @@ export default function SuperAdminPage() {
                               className="mt-1 w-full rounded-lg border border-white/15 bg-black/60 px-3 py-2 text-xs text-white"
                             />
                           </div>
-                          <div className="sm:col-span-2">
+                          <div>
+                            <label className="block text-[11px] text-[#a8a49c]">
+                              Payout Refund UTR (Optional)
+                            </label>
+                            <input
+                              type="text"
+                              value={refundDraft.refundUtr}
+                              onChange={(e) =>
+                                setRefundDraft({ ...refundDraft, refundUtr: e.target.value })
+                              }
+                              placeholder="12-digit return UTR if sent"
+                              className="font-mono-tabular mt-1 w-full rounded-lg border border-white/15 bg-black/60 px-3 py-2 text-xs text-white"
+                            />
+                          </div>
+                          <div>
                             <label className="block text-[11px] text-[#a8a49c]">
                               Refund Reason / Audit Note
                             </label>
@@ -4445,7 +4681,7 @@ export default function SuperAdminPage() {
                               onChange={(e) =>
                                 setRefundDraft({ ...refundDraft, reason: e.target.value })
                               }
-                              placeholder="Reason recorded on Razorpay & transaction ledger"
+                              placeholder="Reason recorded on UPI refund ledger"
                               className="mt-1 w-full rounded-lg border border-white/15 bg-black/60 px-3 py-2 text-xs text-white"
                             />
                           </div>
@@ -4455,7 +4691,7 @@ export default function SuperAdminPage() {
                           disabled={refundBusy}
                           className="gold-cta-btn rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-60"
                         >
-                          {refundBusy ? 'Processing Refund...' : 'Confirm & Submit Razorpay Refund'}
+                          {refundBusy ? 'Recording Refund...' : 'Confirm & Record UPI Refund'}
                         </button>
                       </form>
                     )}
@@ -4491,15 +4727,20 @@ export default function SuperAdminPage() {
                           if (!q) return true;
                           return (
                             tx.orderId.toLowerCase().includes(q) ||
-                            (tx.razorpayPaymentId || '').toLowerCase().includes(q) ||
+                            (tx.utrNumber || '').toLowerCase().includes(q) ||
+                            (tx.youpiPaymentId || '').toLowerCase().includes(q) ||
                             tx.userId.toLowerCase().includes(q) ||
                             tx.drawName.toLowerCase().includes(q)
                           );
                         })
                         .map((tx) => {
+                          const canVerifyUtr =
+                            (tx.status === 'PAYMENT_PENDING' ||
+                              tx.status === 'PAYMENT_PROCESSING') &&
+                            !tx.ticketsIssued;
                           const refundable =
-                            (tx.status === 'PAYMENT_SUCCESSFUL' || tx.status === 'REFUND_FAILED') &&
-                            Boolean(tx.razorpayPaymentId) &&
+                            (tx.status === 'PAYMENT_SUCCESSFUL' ||
+                              tx.status === 'PAYMENT_PROCESSING') &&
                             !tx.refundId;
                           return (
                             <div
@@ -4516,7 +4757,9 @@ export default function SuperAdminPage() {
                                   </p>
                                   <p className="font-mono-tabular mt-0.5 text-[11px] text-[#a8a49c]">
                                     Order: {tx.orderId} · User: {tx.userId}
-                                    {tx.razorpayPaymentId ? ` · Pay: ${tx.razorpayPaymentId}` : ''}
+                                    {tx.utrNumber ? ` · UTR: ${tx.utrNumber}` : ''}
+                                    {tx.upiApp ? ` · ${tx.upiApp}` : ''}
+                                    {tx.youpiPaymentId ? ` · Pay: ${tx.youpiPaymentId}` : ''}
                                   </p>
                                 </div>
                                 <div className="flex flex-wrap items-center gap-2">
@@ -4544,7 +4787,46 @@ export default function SuperAdminPage() {
                                 </p>
                               )}
 
-                              <div className="mt-3 flex flex-wrap gap-2">
+                              {canVerifyUtr && (
+                                <div className="mt-3 flex flex-wrap items-center gap-2">
+                                  <input
+                                    type="text"
+                                    value={utrOverrideByOrder[tx.orderId] ?? tx.utrNumber ?? ''}
+                                    onChange={(e) =>
+                                      setUtrOverrideByOrder((prev) => ({
+                                        ...prev,
+                                        [tx.orderId]: e.target.value,
+                                      }))
+                                    }
+                                    placeholder="Confirm / enter 12-digit UTR..."
+                                    className="font-mono-tabular w-56 rounded-lg border border-white/15 bg-black/60 px-2.5 py-1.5 text-[11px] text-white"
+                                  />
+                                  <button
+                                    type="button"
+                                    disabled={utrVerifyBusyOrderId === tx.orderId}
+                                    onClick={() => void handleVerifyYoupiUtrOrder(tx, 'APPROVE')}
+                                    className="gold-cta-btn inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-[11px] font-semibold disabled:opacity-50"
+                                  >
+                                    <CheckCircle2 className="h-3.5 w-3.5" />
+                                    <span>
+                                      {utrVerifyBusyOrderId === tx.orderId
+                                        ? 'Issuing...'
+                                        : 'Approve UTR & Issue Tickets'}
+                                    </span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={utrVerifyBusyOrderId === tx.orderId}
+                                    onClick={() => void handleVerifyYoupiUtrOrder(tx, 'REJECT')}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-red-500/40 bg-red-950/35 px-3 py-1.5 text-[11px] font-semibold text-red-200 hover:bg-red-950/60 disabled:opacity-50"
+                                  >
+                                    <X className="h-3.5 w-3.5" />
+                                    <span>Reject</span>
+                                  </button>
+                                </div>
+                              )}
+
+                              <div className="mt-2.5 flex flex-wrap gap-2">
                                 <button
                                   type="button"
                                   disabled={reconcileBusy}
@@ -4552,7 +4834,7 @@ export default function SuperAdminPage() {
                                   className="inline-flex items-center gap-1.5 rounded-lg border border-[#d4af37]/40 bg-[#d4af37]/10 px-3 py-1.5 text-[11px] font-semibold text-[#f3d27a] hover:bg-[#d4af37]/20 disabled:opacity-50"
                                 >
                                   <RefreshCw className="h-3 w-3" />
-                                  <span>Sync with Razorpay</span>
+                                  <span>Sync Youpi PG</span>
                                 </button>
                                 {refundable && (
                                   <button
@@ -4561,13 +4843,14 @@ export default function SuperAdminPage() {
                                       setRefundDraft({
                                         tx,
                                         amount: String(tx.amount),
-                                        reason: 'Admin-approved refund',
+                                        reason: 'Admin-approved UPI refund',
+                                        refundUtr: '',
                                       })
                                     }
                                     className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-950/30 px-3 py-1.5 text-[11px] font-semibold text-sky-200 hover:bg-sky-950/50"
                                   >
                                     <RotateCcw className="h-3 w-3" />
-                                    <span>Issue Refund</span>
+                                    <span>Record UPI Refund</span>
                                   </button>
                                 )}
                               </div>
