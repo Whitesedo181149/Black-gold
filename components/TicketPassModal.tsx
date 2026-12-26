@@ -34,13 +34,9 @@ export function TicketPassModal({
     const safeMethod = escapeHtml(ticket.paymentMethod || 'VERIFIED');
     const safeStatus = escapeHtml(`${ticket.ticketStatus} · ${ticket.resultStatus}`);
     const safeRef = escapeHtml(ticket.paymentRef || ticket.ticketId);
+    const safeOrderId = escapeHtml(ticket.paymentOrderId || '—');
+    const safeUtr = escapeHtml(ticket.utrNumber || '—');
     const safePrice = escapeHtml(priceDisplay);
-    const safeOrderRow = ticket.youpiOrderId
-      ? `<div><div class="label">Youpi PG Order</div><div>${escapeHtml(ticket.youpiOrderId)}</div></div>`
-      : '';
-    const safeUtrRow = ticket.utrNumber
-      ? `<div><div class="label">UPI UTR Ref</div><div>${escapeHtml(ticket.utrNumber)}</div></div>`
-      : '';
 
     const html = `<!doctype html>
 <html>
@@ -76,8 +72,8 @@ export function TicketPassModal({
         <div><div class="label">Paid Amount</div><div>${safePrice} (${safeMethod})</div></div>
         <div><div class="label">Status / Result</div><div>${safeStatus}</div></div>
         <div><div class="label">Payment Ref</div><div>${safeRef}</div></div>
-        ${safeOrderRow}
-        ${safeUtrRow}
+        <div><div class="label">Order ID</div><div>${safeOrderId}</div></div>
+        <div><div class="label">UPI UTR</div><div>${safeUtr}</div></div>
       </div>
     </div>
     <div class="stub">
@@ -183,14 +179,14 @@ export function TicketPassModal({
                     Payment ID: {ticket.paymentRef}
                   </p>
                 )}
-                {ticket.youpiOrderId && (
+                {ticket.paymentOrderId && (
                   <p className="font-mono-tabular mt-0.5 truncate text-[10px] text-[#8d8980]">
-                    Order ID: {ticket.youpiOrderId}
+                    Order ID: {ticket.paymentOrderId}
                   </p>
                 )}
                 {ticket.utrNumber && (
-                  <p className="font-mono-tabular mt-0.5 truncate text-[10px] text-[#8d8980]">
-                    UTR Ref: {ticket.utrNumber}
+                  <p className="font-mono-tabular mt-0.5 truncate text-[10px] text-emerald-300/80">
+                    UTR: {ticket.utrNumber}
                   </p>
                 )}
               </div>

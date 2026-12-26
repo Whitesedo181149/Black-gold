@@ -5,8 +5,13 @@ import {
   getTelemetrySnapshot,
   recordRouteMetric,
 } from '@/lib/enterprise-resilience';
-import { checkFirestoreHealth, isVerifiedAdminFromToken } from '@/lib/firestore-rest';
-import { getRuntimeYoupiPgConfig, verifyYoupiGatewayHealth } from '@/lib/youpi-pg';
+import {
+  checkFirestoreHealth,
+  getFirestoreDocWithToken,
+  isVerifiedAdminFromToken,
+  readStr,
+} from '@/lib/firestore-rest';
+import { getSafePaymentGatewayStatus } from '@/lib/payment-gateway';
 
 export const dynamic = 'force-dynamic';
 
@@ -28,15 +33,16 @@ export async function GET(req: NextRequest) {
       return finish({ error: 'Super Admin privileges required.' }, 403);
     }
 
-    const verifyGateway = req.nextUrl.searchParams.get('verifyGateway') === '1';
-
-    const [dbHealth, ypCfg, gatewayVerification] = await Promise.all([
+    const [dbHealth, cmsDoc] = await Promise.all([
       checkFirestoreHealth(),
-      getRuntimeYoupiPgConfig(),
-      verifyGateway ? verifyYoupiGatewayHealth() : Promise.resolve(null),
+      getFirestoreDocWithToken('websiteSettings', 'main').catch(() => null),
     ]);
-
     const telemetry = getTelemetrySnapshot();
+    const cmsFields = cmsDoc?.fields || {};
+    const paymentGateway = getSafePaymentGatewayStatus({
+      cmsMerchantUpiVpa: readStr(cmsFields.merchantUpiVpa),
+      cmsMerchantPayeeName: readStr(cmsFields.merchantPayeeName) || readStr(cmsFields.siteName),
+    });
 
     return finish({
       generatedAtIso: new Date().toISOString(),
@@ -45,16 +51,7 @@ export async function GET(req: NextRequest) {
         reachable: dbHealth.ok,
         latencyMs: dbHealth.latencyMs,
       },
-      gateway: {
-        provider: 'Youpi PG',
-        configured: ypCfg.configured,
-        mode: ypCfg.mode,
-        maskedIdentifier: ypCfg.maskedIdentifier,
-        verificationMode: ypCfg.verificationMode,
-        webhookSecretConfigured: ypCfg.webhookSecretConfigured,
-        circuitState: telemetry.circuits.youpi_pg?.state || 'CLOSED',
-        ...(gatewayVerification ? { lastVerification: gatewayVerification } : {}),
-      },
+      paymentGateway,
       ...telemetry,
     });
   } catch (err) {

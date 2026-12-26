@@ -440,7 +440,7 @@ export function HomeClient() {
                       <div className="flex items-center justify-between gap-2 border-t border-white/10 pt-1.5">
                         <span className="text-[#8d8980]">Booking Limit:</span>
                         <span className="font-semibold text-[#f3d27a]">
-                          Max 10 tickets per user
+                          1–10 tickets per purchase · Max 10 total
                         </span>
                       </div>
                     </div>
@@ -466,7 +466,7 @@ export function HomeClient() {
                           className="gold-cta-btn flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-semibold"
                         >
                           <Ticket className="h-4 w-4" />
-                          <span>Buy Ticket · {priceText}</span>
+                          <span>Buy Tickets · {priceText}</span>
                         </button>
                       ) : draw.status === 'COMPLETED' ? (
                         <Link

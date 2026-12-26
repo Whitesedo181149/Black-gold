@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   Award,
   BadgeCheck,
   Bell,
@@ -35,6 +36,7 @@ import {
   Trophy,
   User as UserIcon,
   Users,
+  Wallet,
   X,
 } from 'lucide-react';
 import { usePlatform } from '@/components/PlatformProvider';
@@ -64,21 +66,16 @@ import {
 } from '@/lib/firestore-service';
 import { compressImageFile, formatDrawTiming, formatTicketPrice } from '@/lib/image-compress';
 import {
-  isValidUtr,
-  isValidVpa,
-  matchUtrInStatementText,
-} from '@/lib/youpi-pg-shared';
-import {
   formatFirebaseAuthError,
   requestEmailChange,
   updateCurrentUserPassword,
 } from '@/lib/firebase';
+import { normalizeUtrNumber, parseBankStatementUtrEntries } from '@/lib/payment-shared';
 import type {
   AdminLog,
   AdminUserRecord,
   DemonstrationDraw,
   DemonstrationWinner,
-  PaymentLifecycleStatus,
   PaymentTransactionRecord,
   SupportRequest,
   TicketRecord,
@@ -110,23 +107,6 @@ interface AdminMonitoringSnapshot {
     reachable: boolean;
     latencyMs: number;
   };
-  gateway: {
-    provider: string;
-    configured: boolean;
-    mode?: 'external_portal' | 'direct_upi' | 'unconfigured';
-    maskedIdentifier?: string;
-    verificationMode?: 'API_AND_WEBHOOK' | 'DIRECT_UPI_UTR' | 'UNCONFIGURED';
-    webhookSecretConfigured: boolean;
-    circuitState: string;
-    lastVerification?: {
-      ok: boolean;
-      mode: 'external_portal' | 'direct_upi' | 'unconfigured';
-      maskedIdentifier: string;
-      status: number;
-      message: string;
-      checkedAtIso: string;
-    };
-  };
   uptimeSeconds: number;
   activeUsers5m: number;
   concurrentRequests: number;
@@ -143,13 +123,6 @@ interface AdminMonitoringSnapshot {
   auth: {
     successfulLogins: number;
     failedLogins: number;
-  };
-  payments: {
-    attempts: number;
-    successful: number;
-    failed: number;
-    refundSuccess: number;
-    refundFailure: number;
   };
   system: {
     cpuPercent: number;
@@ -190,13 +163,35 @@ interface AdminMonitoringSnapshot {
     ip: string;
     summary: string;
   }>;
-  webhookEvents: Array<{
-    eventId: string;
-    event: string;
-    orderId?: string;
-    paymentId?: string;
-    status: string;
-    receivedAtIso: string;
+  paymentGateway?: {
+    configured: boolean;
+    apiTokenConfigured: boolean;
+    webhookSecretConfigured: boolean;
+    externalGatewayConfigured: boolean;
+    upiConfigured: boolean;
+    maskedVpa: string;
+    payeeName: string;
+    mode: string;
+    missingKeys: string[];
+    apiTokenFingerprint: string;
+    webhookSecretFingerprint: string;
+  };
+  payments?: {
+    ordersCreated: number;
+    utrSubmitted: number;
+    paymentsConfirmed: number;
+    paymentsFailed: number;
+    refundsProcessed: number;
+    webhookVerified: number;
+    webhookRejected: number;
+  };
+  recentWebhookEvents?: Array<{
+    id: string;
+    timestampIso: string;
+    orderId: string;
+    eventType: string;
+    verified: boolean;
+    reason: string;
   }>;
 }
 
@@ -315,25 +310,9 @@ export default function SuperAdminPage() {
   const [logs, setLogs] = useState<AdminLog[]>([]);
   const [supportList, setSupportList] = useState<SupportRequest[]>([]);
   const [adminsList, setAdminsList] = useState<AdminUserRecord[]>([]);
-  const [paymentTransactions, setPaymentTransactions] = useState<PaymentTransactionRecord[]>([]);
   const [monitoringData, setMonitoringData] = useState<AdminMonitoringSnapshot | null>(null);
   const [monitoringBusy, setMonitoringBusy] = useState(false);
   const [liveMonitorPolling, setLiveMonitorPolling] = useState(false);
-  const [reconcileBusy, setReconcileBusy] = useState(false);
-  const [paymentFilter, setPaymentFilter] = useState<
-    'ALL' | 'PENDING' | 'ESCALATED' | 'SUCCESSFUL' | 'FAILED' | 'REFUNDS'
-  >('ALL');
-  const [paymentSearch, setPaymentSearch] = useState('');
-  const [refundDraft, setRefundDraft] = useState<{
-    tx: PaymentTransactionRecord;
-    amount: string;
-    reason: string;
-    refundUtr: string;
-  } | null>(null);
-  const [refundBusy, setRefundBusy] = useState(false);
-  const [utrVerifyBusyOrderId, setUtrVerifyBusyOrderId] = useState<string | null>(null);
-  const [utrOverrideByOrder, setUtrOverrideByOrder] = useState<Record<string, string>>({});
-  const [statementText, setStatementText] = useState('');
   const [giftModalOpen, setGiftModalOpen] = useState(false);
   const [giftTargetUid, setGiftTargetUid] = useState('');
   const [giftDrawId, setGiftDrawId] = useState('');
@@ -348,6 +327,26 @@ export default function SuperAdminPage() {
 
   const [busy, setBusy] = useState(false);
   const [statusMsg, setStatusMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  // Payment Transactions & Refund Ops
+  const [paymentTxs, setPaymentTxs] = useState<PaymentTransactionRecord[]>([]);
+  const [txStatusFilter, setTxStatusFilter] = useState<
+    | 'ALL'
+    | 'NEEDS_ACTION'
+    | 'PAYMENT_PENDING'
+    | 'PAYMENT_PROCESSING'
+    | 'PAYMENT_SUCCESSFUL'
+    | 'PAYMENT_FAILED'
+    | 'REFUNDED'
+  >('ALL');
+  const [txSearch, setTxSearch] = useState('');
+  const [bankSmsText, setBankSmsText] = useState('');
+  const [txBusyId, setTxBusyId] = useState('');
+  const [refundTargetTx, setRefundTargetTx] = useState<PaymentTransactionRecord | null>(null);
+  const [refundAmountInput, setRefundAmountInput] = useState('');
+  const [refundReasonInput, setRefundReasonInput] = useState('');
+  const [refundUtrInput, setRefundUtrInput] = useState('');
+  const [refundBusy, setRefundBusy] = useState(false);
 
   // Search/Filters
   const [userSearch, setUserSearch] = useState('');
@@ -541,60 +540,48 @@ export default function SuperAdminPage() {
     };
   }, [authReady, user, isAdmin]);
 
-  const loadMonitoringSnapshot = useCallback(
-    async (verifyGateway = false) => {
-      if (!user || !isAdmin) return;
-      setMonitoringBusy(true);
-      try {
-        const token = await user.getIdToken();
-        const url = verifyGateway
-          ? '/api/admin/monitoring?verifyGateway=1'
-          : '/api/admin/monitoring';
-        const res = await fetch(url, {
-          headers: { Authorization: `Bearer ${token}` },
-          cache: 'no-store',
-          signal: AbortSignal.timeout(8000),
-        });
-        if (!res.ok) {
-          const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-          throw new Error(errBody.error || 'Failed to load monitoring snapshot.');
-        }
-        const data = (await res.json()) as AdminMonitoringSnapshot;
-        setMonitoringData(data);
-        if (verifyGateway && data.gateway.lastVerification) {
-          setStatusMsg({
-            type: data.gateway.lastVerification.ok ? 'ok' : 'err',
-            text: data.gateway.lastVerification.message,
-          });
-        }
-      } catch (err) {
-        setStatusMsg({
-          type: 'err',
-          text: err instanceof Error ? err.message : 'Unable to fetch monitoring metrics.',
-        });
-      } finally {
-        setMonitoringBusy(false);
+  const loadMonitoringSnapshot = useCallback(async () => {
+    if (!user || !isAdmin) return;
+    setMonitoringBusy(true);
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch('/api/admin/monitoring', {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store',
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errBody.error || 'Failed to load monitoring snapshot.');
       }
-    },
-    [user, isAdmin],
-  );
+      const data = (await res.json()) as AdminMonitoringSnapshot;
+      setMonitoringData(data);
+    } catch (err) {
+      setStatusMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to fetch monitoring metrics.',
+      });
+    } finally {
+      setMonitoringBusy(false);
+    }
+  }, [user, isAdmin]);
 
   const loadAdminDatasets = useCallback(async () => {
     if (!user || !isAdmin) return;
     setBusy(true);
     try {
-      const [u, t, extra, ptx] = await Promise.all([
+      const [u, t, extra, txs] = await Promise.all([
         adminFetchAllUsers(),
         adminFetchAllTickets(),
         adminFetchLogsAndSupport(),
-        adminFetchAllPaymentTransactions().catch(() => [] as PaymentTransactionRecord[]),
+        adminFetchAllPaymentTransactions(),
       ]);
       setUsersList(u);
       setTicketsList(t);
       setLogs(extra.logs);
       setSupportList(extra.supportRequests);
       setAdminsList(extra.admins);
-      setPaymentTransactions(ptx);
+      setPaymentTxs(txs);
     } catch (err) {
       setStatusMsg({
         type: 'err',
@@ -612,16 +599,16 @@ export default function SuperAdminPage() {
       adminFetchAllUsers(),
       adminFetchAllTickets(),
       adminFetchLogsAndSupport(),
-      adminFetchAllPaymentTransactions().catch(() => [] as PaymentTransactionRecord[]),
+      adminFetchAllPaymentTransactions(),
     ])
-      .then(([u, t, extra, ptx]) => {
+      .then(([u, t, extra, txs]) => {
         if (cancelled) return;
         setUsersList(u);
         setTicketsList(t);
         setLogs(extra.logs);
         setSupportList(extra.supportRequests);
         setAdminsList(extra.admins);
-        setPaymentTransactions(ptx);
+        setPaymentTxs(txs);
       })
       .catch((err) => {
         if (!cancelled) {
@@ -671,195 +658,6 @@ export default function SuperAdminPage() {
       clearInterval(id);
     };
   }, [authReady, user, isAdmin, passcodeUnlocked, activeModule, liveMonitorPolling, loadMonitoringSnapshot]);
-
-  const handleAdminReconcile = async (orderId?: string) => {
-    if (!user) return;
-    setReconcileBusy(true);
-    setStatusMsg(null);
-    try {
-      const token = await user.getIdToken();
-      const res = await fetch('/api/youpi-pg/reconcile', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify(orderId ? { orderId } : { adminSweep: true }),
-        signal: AbortSignal.timeout(15000),
-      });
-      const data = (await res.json()) as {
-        reconciledCount?: number;
-        confirmedPendingIssuance?: Array<{
-          orderId: string;
-          utrNumber?: string;
-          youpiPaymentId?: string;
-        }>;
-        results?: Array<{ orderId: string; newStatus: PaymentLifecycleStatus; message: string }>;
-        error?: string;
-      };
-      if (!res.ok) {
-        throw new Error(data.error || 'Failed to reconcile transactions.');
-      }
-
-      let issuedTotal = 0;
-      for (const item of data.confirmedPendingIssuance || []) {
-        const resIssue = await adminIssuePaidTicketsForOrder({
-          orderId: item.orderId,
-          utrNumber: item.utrNumber,
-          youpiPaymentId: item.youpiPaymentId,
-          actorUid: user.uid,
-          actorEmail: user.email || '',
-        });
-        if (!resIssue.alreadyIssued) {
-          issuedTotal += resIssue.tickets.length;
-        }
-      }
-
-      await Promise.all([loadAdminDatasets(), refreshPlatformData()]);
-      setStatusMsg({
-        type: 'ok',
-        text:
-          issuedTotal > 0
-            ? `Synced with Youpi PG and atomically issued ${issuedTotal} verified ticket(s).`
-            : data.reconciledCount && data.reconciledCount > 0
-              ? `Reconciled ${data.reconciledCount} transaction(s) with Youpi PG.`
-              : 'No unresolved transactions required updates.',
-      });
-    } catch (err) {
-      setStatusMsg({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'Unable to run Youpi PG reconciliation.',
-      });
-    } finally {
-      setReconcileBusy(false);
-    }
-  };
-
-  const handleVerifyYoupiUtrOrder = async (
-    tx: PaymentTransactionRecord,
-    action: 'APPROVE' | 'REJECT',
-  ) => {
-    if (!user) return;
-    const overrideUtr = (utrOverrideByOrder[tx.orderId] ?? tx.utrNumber ?? '').trim();
-    if (action === 'APPROVE' && overrideUtr && !isValidUtr(overrideUtr)) {
-      setStatusMsg({
-        type: 'err',
-        text: 'Enter a valid 12-digit UTR (or leave blank only if matching bank receipt by Order ID).',
-      });
-      return;
-    }
-    setUtrVerifyBusyOrderId(tx.orderId);
-    setStatusMsg(null);
-    try {
-      const token = await user.getIdToken();
-      const res = await fetch('/api/youpi-pg/admin-verify', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          orderId: tx.orderId,
-          action,
-          ...(overrideUtr ? { utrNumber: overrideUtr } : {}),
-        }),
-        signal: AbortSignal.timeout(12000),
-      });
-      const data = (await res.json()) as {
-        approved?: boolean;
-        rejected?: boolean;
-        utrNumber?: string;
-        alreadyIssued?: boolean;
-        error?: string;
-      };
-      if (!res.ok) {
-        throw new Error(data.error || 'UTR verification update failed.');
-      }
-
-      if (action === 'APPROVE' && !data.alreadyIssued) {
-        const outcome = await adminIssuePaidTicketsForOrder({
-          orderId: tx.orderId,
-          utrNumber: data.utrNumber || overrideUtr || undefined,
-          youpiPaymentId: tx.youpiPaymentId,
-          actorUid: user.uid,
-          actorEmail: user.email || '',
-        });
-        await Promise.all([loadAdminDatasets(), refreshPlatformData()]);
-        setStatusMsg({
-          type: 'ok',
-          text: outcome.alreadyIssued
-            ? `Order ${tx.orderId} already had issued tickets.`
-            : `Approved UTR & atomically issued ${outcome.tickets.length} ticket(s) (${outcome.tickets.map((t) => t.ticketId).join(', ')}) for ${tx.displayName || tx.userId}.`,
-        });
-      } else {
-        await loadAdminDatasets();
-        setStatusMsg({
-          type: action === 'REJECT' ? 'err' : 'ok',
-          text:
-            action === 'REJECT'
-              ? `Rejected order ${tx.orderId} as unverified.`
-              : `Confirmed order ${tx.orderId}.`,
-        });
-      }
-    } catch (err) {
-      setStatusMsg({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'Unable to complete UTR verification.',
-      });
-    } finally {
-      setUtrVerifyBusyOrderId(null);
-    }
-  };
-
-  const handleIssueRefund = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!user || !refundDraft) return;
-    setRefundBusy(true);
-    setStatusMsg(null);
-    try {
-      const token = await user.getIdToken();
-      const parsedAmount = Number(refundDraft.amount);
-      if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
-        throw new Error('Enter a valid positive refund amount.');
-      }
-      const res = await fetch('/api/youpi-pg/refund', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          orderId: refundDraft.tx.orderId,
-          amount: parsedAmount,
-          reason: refundDraft.reason.trim() || 'Admin-approved UPI refund',
-          ...(refundDraft.refundUtr.trim() ? { refundUtr: refundDraft.refundUtr.trim() } : {}),
-        }),
-        signal: AbortSignal.timeout(12000),
-      });
-      const data = (await res.json()) as {
-        refundId?: string;
-        refundAmount?: number;
-        status?: string;
-        error?: string;
-      };
-      if (!res.ok) {
-        throw new Error(data.error || 'Refund request rejected.');
-      }
-      setRefundDraft(null);
-      await loadAdminDatasets();
-      setStatusMsg({
-        type: 'ok',
-        text: `UPI Refund ${data.refundId} recorded (INR ${data.refundAmount}) · Status: ${data.status}.`,
-      });
-    } catch (err) {
-      setStatusMsg({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'Failed to issue refund.',
-      });
-    } finally {
-      setRefundBusy(false);
-    }
-  };
 
   const openGiftTicketModal = (presetUid?: string) => {
     const firstActiveDraw = draws.find((d) => d.status === 'ACTIVE') || draws[0];
@@ -1000,14 +798,6 @@ export default function SuperAdminPage() {
   const handleSaveCms = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!user) return;
-    const rawVpa = (cmsDraft.youpiPayeeVpa || '').trim();
-    if (rawVpa && !isValidVpa(rawVpa)) {
-      setStatusMsg({
-        type: 'err',
-        text: 'Merchant UPI ID (VPA) must follow standard handle format (e.g. yourname@okicici or merchant@ybl).',
-      });
-      return;
-    }
     setBusy(true);
     setStatusMsg(null);
     try {
@@ -1016,7 +806,7 @@ export default function SuperAdminPage() {
       await loadAdminDatasets();
       setStatusMsg({
         type: 'ok',
-        text: 'Website CMS & Youpi PG UPI Settings published live.',
+        text: 'Website CMS & Settings published live.',
       });
     } catch (err) {
       setStatusMsg({
@@ -1265,6 +1055,219 @@ export default function SuperAdminPage() {
     }
   };
 
+  const handleAdminApproveOrder = async (tx: PaymentTransactionRecord, overrideUtr?: string) => {
+    if (!user) return;
+    setTxBusyId(tx.orderId);
+    setStatusMsg(null);
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch('/api/payments/admin-verify', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          orderId: tx.orderId,
+          action: 'APPROVE',
+          ...(overrideUtr ? { utrNumber: normalizeUtrNumber(overrideUtr) } : {}),
+        }),
+      });
+      const data = (await res.json()) as {
+        approved?: boolean;
+        needsTicketIssuance?: boolean;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'Unable to approve payment order.');
+      }
+
+      let issuedCount = 0;
+      if (data.needsTicketIssuance) {
+        const issued = await adminIssuePaidTicketsForOrder({
+          orderId: tx.orderId,
+          actorUid: user.uid,
+          actorEmail: user.email || '',
+        });
+        issuedCount = issued.tickets.length;
+      }
+
+      await Promise.all([refreshPlatformData(), loadAdminDatasets()]);
+      setStatusMsg({
+        type: 'ok',
+        text:
+          issuedCount > 0
+            ? `Order ${tx.orderId} approved and ${issuedCount} ticket(s) issued to ${tx.displayName}.`
+            : `Order ${tx.orderId} approved.`,
+      });
+    } catch (err) {
+      setStatusMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Order approval failed.',
+      });
+    } finally {
+      setTxBusyId('');
+    }
+  };
+
+  const handleAdminIssueVerifiedOrderTickets = async (tx: PaymentTransactionRecord) => {
+    if (!user) return;
+    setTxBusyId(tx.orderId);
+    setStatusMsg(null);
+    try {
+      const issued = await adminIssuePaidTicketsForOrder({
+        orderId: tx.orderId,
+        actorUid: user.uid,
+        actorEmail: user.email || '',
+      });
+      await Promise.all([refreshPlatformData(), loadAdminDatasets()]);
+      setStatusMsg({
+        type: 'ok',
+        text: `Issued ${issued.tickets.length} ticket(s) for verified order ${tx.orderId}.`,
+      });
+    } catch (err) {
+      setStatusMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to issue tickets.',
+      });
+    } finally {
+      setTxBusyId('');
+    }
+  };
+
+  const handleAdminRejectOrder = async (tx: PaymentTransactionRecord) => {
+    if (!user) return;
+    setTxBusyId(tx.orderId);
+    setStatusMsg(null);
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch('/api/payments/admin-verify', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          orderId: tx.orderId,
+          action: 'REJECT',
+          reason: 'UTR / payment could not be verified against merchant statement.',
+        }),
+      });
+      const data = (await res.json()) as { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || 'Unable to reject order.');
+      }
+      await loadAdminDatasets();
+      setStatusMsg({
+        type: 'ok',
+        text: `Order ${tx.orderId} marked as PAYMENT_FAILED.`,
+      });
+    } catch (err) {
+      setStatusMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Order rejection failed.',
+      });
+    } finally {
+      setTxBusyId('');
+    }
+  };
+
+  const handleAdminReconcileOrder = async (tx: PaymentTransactionRecord) => {
+    if (!user) return;
+    setTxBusyId(tx.orderId);
+    setStatusMsg(null);
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch('/api/payments/reconcile', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ orderId: tx.orderId }),
+      });
+      const data = (await res.json()) as {
+        status?: string;
+        needsTicketIssuance?: boolean;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'Reconciliation failed.');
+      }
+      if (data.needsTicketIssuance) {
+        const issued = await adminIssuePaidTicketsForOrder({
+          orderId: tx.orderId,
+          actorUid: user.uid,
+          actorEmail: user.email || '',
+        });
+        setStatusMsg({
+          type: 'ok',
+          text: `Reconciled ${tx.orderId} and issued ${issued.tickets.length} ticket(s).`,
+        });
+      } else {
+        setStatusMsg({
+          type: 'ok',
+          text: `Order ${tx.orderId} synced — status: ${data.status || tx.status}.`,
+        });
+      }
+      await Promise.all([refreshPlatformData(), loadAdminDatasets()]);
+    } catch (err) {
+      setStatusMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Order sync failed.',
+      });
+    } finally {
+      setTxBusyId('');
+    }
+  };
+
+  const handleAdminSubmitRefund = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user || !refundTargetTx) return;
+    setRefundBusy(true);
+    setStatusMsg(null);
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch('/api/payments/refund', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          orderId: refundTargetTx.orderId,
+          refundAmount: Number(refundAmountInput || refundTargetTx.amount),
+          refundReason: refundReasonInput.trim() || 'Admin initiated refund',
+          ...(refundUtrInput.trim() ? { refundUtr: refundUtrInput.trim() } : {}),
+        }),
+      });
+      const data = (await res.json()) as {
+        refundId?: string;
+        status?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || 'Refund failed.');
+      }
+      setRefundTargetTx(null);
+      setRefundAmountInput('');
+      setRefundReasonInput('');
+      setRefundUtrInput('');
+      await loadAdminDatasets();
+      setStatusMsg({
+        type: 'ok',
+        text: `Refund ${data.refundId || ''} recorded (${data.status || 'REFUND_INITIATED'}).`,
+      });
+    } catch (err) {
+      setStatusMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to process refund.',
+      });
+    } finally {
+      setRefundBusy(false);
+    }
+  };
+
   const handlePublishWinners = async (draw: DemonstrationDraw) => {
     if (!user) return;
     setBusy(true);
@@ -1395,6 +1398,8 @@ export default function SuperAdminPage() {
       winners,
       ticketsCount: ticketsList.length,
       usersCount: usersList.length,
+      paymentTransactionsCount: paymentTxs.length,
+      paymentTransactions: paymentTxs,
       logs,
     };
     const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
@@ -1405,6 +1410,35 @@ export default function SuperAdminPage() {
     a.click();
     URL.revokeObjectURL(url);
   };
+
+  const parsedBankEntries = useMemo(() => parseBankStatementUtrEntries(bankSmsText), [bankSmsText]);
+
+  const filteredPaymentTxs = useMemo(() => {
+    const q = txSearch.trim().toLowerCase();
+    return paymentTxs.filter((tx) => {
+      if (txStatusFilter === 'NEEDS_ACTION') {
+        const needsAction =
+          tx.status === 'PAYMENT_PROCESSING' ||
+          Boolean(tx.escalatedToAdmin) ||
+          (tx.status === 'PAYMENT_SUCCESSFUL' && !tx.ticketsIssued);
+        if (!needsAction) return false;
+      } else if (txStatusFilter === 'REFUNDED') {
+        if (!tx.status.startsWith('REFUND_')) return false;
+      } else if (txStatusFilter !== 'ALL' && tx.status !== txStatusFilter) {
+        return false;
+      }
+
+      if (!q) return true;
+      return (
+        tx.orderId.toLowerCase().includes(q) ||
+        tx.displayName.toLowerCase().includes(q) ||
+        tx.userId.toLowerCase().includes(q) ||
+        tx.drawName.toLowerCase().includes(q) ||
+        (tx.utrNumber || '').toLowerCase().includes(q) ||
+        (tx.gatewayPaymentId || '').toLowerCase().includes(q)
+      );
+    });
+  }, [paymentTxs, txStatusFilter, txSearch]);
 
   const filteredUsers = useMemo(() => {
     const q = userSearch.trim().toLowerCase();
@@ -2788,6 +2822,10 @@ export default function SuperAdminPage() {
                         />
                       </div>
 
+                      <div className="sm:col-span-2 rounded-xl border border-[#d4af37]/30 bg-[#d4af37]/5 px-4 py-3 text-xs text-[#c9c5bc]">
+                        Paid draws automatically route through the unified secure server checkout (1–10 tickets per order, QR + UPI + UTR verification + HMAC webhook confirmation). Configure your Merchant UPI VPA inside <strong>K. Site Settings</strong>.
+                      </div>
+
                       {/* Draw Prize Image Upload or URL (16:9 Ratio) */}
                       <div className="sm:col-span-2 rounded-xl border border-white/10 bg-black/40 p-4">
                         <label className="block text-xs font-medium text-[#d4d0c8]">
@@ -2936,7 +2974,7 @@ export default function SuperAdminPage() {
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    setDrawForm(d);
+                                    setDrawForm({ ...d });
                                     setEditingExistingDraw(true);
                                   }}
                                   className="min-h-[38px] rounded-lg border border-white/15 px-3 py-1.5 text-xs hover:border-[#d4af37]"
@@ -4100,31 +4138,32 @@ export default function SuperAdminPage() {
                       />
                     </div>
                     <div>
-                      <label className="block text-xs text-[#f3d27a]">
-                        Youpi PG Merchant UPI ID (VPA)
+                      <label className="flex items-center gap-1.5 text-xs font-medium text-[#f3d27a]">
+                        <Wallet className="h-3.5 w-3.5" />
+                        <span>Merchant UPI VPA (Direct UPI QR &amp; Deep-Link Checkout)</span>
                       </label>
                       <input
                         type="text"
-                        value={cmsDraft.youpiPayeeVpa || ''}
+                        value={cmsDraft.merchantUpiVpa || ''}
                         onChange={(e) =>
-                          setCmsDraft({ ...cmsDraft, youpiPayeeVpa: e.target.value })
+                          setCmsDraft({ ...cmsDraft, merchantUpiVpa: e.target.value })
                         }
-                        placeholder="e.g. blackgold@okicici or 9876543210@ybl"
-                        className="font-mono-tabular mt-1 w-full rounded-lg border border-[#d4af37]/40 bg-black/50 px-3 py-2 text-sm"
+                        placeholder="merchant@okicici or business@ybl"
+                        className="mt-1 w-full rounded-lg border border-[#d4af37]/35 bg-black/50 px-3 py-2 text-sm text-[#f3f1eb]"
                       />
                     </div>
                     <div>
-                      <label className="block text-xs text-[#f3d27a]">
-                        Youpi PG Payee Display Name
+                      <label className="block text-xs font-medium text-[#f3d27a]">
+                        Merchant Payee Name (Shown in UPI App)
                       </label>
                       <input
                         type="text"
-                        value={cmsDraft.youpiPayeeName || 'BLACK GOLD'}
+                        value={cmsDraft.merchantPayeeName || ''}
                         onChange={(e) =>
-                          setCmsDraft({ ...cmsDraft, youpiPayeeName: e.target.value })
+                          setCmsDraft({ ...cmsDraft, merchantPayeeName: e.target.value })
                         }
                         placeholder="BLACK GOLD"
-                        className="mt-1 w-full rounded-lg border border-[#d4af37]/40 bg-black/50 px-3 py-2 text-sm"
+                        className="mt-1 w-full rounded-lg border border-[#d4af37]/35 bg-black/50 px-3 py-2 text-sm text-[#f3f1eb]"
                       />
                     </div>
                     <div className="sm:col-span-2">
@@ -4133,7 +4172,7 @@ export default function SuperAdminPage() {
                         disabled={busy}
                         className="gold-cta-btn rounded-xl px-6 py-2.5 text-xs font-semibold"
                       >
-                        Save Website &amp; Youpi PG Settings
+                        Save Website Settings
                       </button>
                     </div>
                   </form>
@@ -4181,8 +4220,8 @@ export default function SuperAdminPage() {
                           Live System Health &amp; Telemetry Monitor
                         </h2>
                         <p className="mt-1 text-xs text-[#a8a49c]">
-                          Real-time server compute, database latency, Youpi PG UPI circuit states,
-                          auth metrics, and security feed.
+                          Real-time server compute, database latency, circuit states, auth metrics,
+                          and security feed.
                         </p>
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
@@ -4200,15 +4239,7 @@ export default function SuperAdminPage() {
                         <button
                           type="button"
                           disabled={monitoringBusy}
-                          onClick={() => loadMonitoringSnapshot(true)}
-                          className="rounded-xl border border-[#d4af37]/45 bg-[#d4af37]/15 px-3.5 py-2 text-xs font-semibold text-[#f3d27a] transition-colors hover:bg-[#d4af37]/25 disabled:opacity-60"
-                        >
-                          Verify Youpi PG Status
-                        </button>
-                        <button
-                          type="button"
-                          disabled={monitoringBusy}
-                          onClick={() => loadMonitoringSnapshot(false)}
+                          onClick={() => loadMonitoringSnapshot()}
                           className="gold-cta-btn inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-60"
                         >
                           <RefreshCw
@@ -4279,8 +4310,8 @@ export default function SuperAdminPage() {
                           </div>
                         </div>
 
-                        {/* Auth & Payment Counters + Circuits */}
-                        <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+                        {/* Auth Activity + Circuits */}
+                        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                           <div className="rounded-xl border border-white/10 bg-black/45 p-4 text-xs">
                             <p className="font-semibold text-[#f3d27a]">Authentication Activity</p>
                             <div className="mt-2.5 space-y-1.5 text-[#c9c5bc]">
@@ -4306,80 +4337,8 @@ export default function SuperAdminPage() {
                           </div>
 
                           <div className="rounded-xl border border-white/10 bg-black/45 p-4 text-xs">
-                            <p className="font-semibold text-[#f3d27a]">
-                              Payment &amp; Refund Telemetry
-                            </p>
+                            <p className="font-semibold text-[#f3d27a]">Service Circuit Breakers</p>
                             <div className="mt-2.5 space-y-1.5 text-[#c9c5bc]">
-                              <div className="flex justify-between">
-                                <span>Checkout Attempts / Success</span>
-                                <span className="font-mono-tabular font-semibold text-emerald-300">
-                                  {monitoringData.payments.attempts} /{' '}
-                                  {monitoringData.payments.successful}
-                                </span>
-                              </div>
-                              <div className="flex justify-between">
-                                <span>Gateway Failures</span>
-                                <span className="font-mono-tabular font-semibold text-red-300">
-                                  {monitoringData.payments.failed}
-                                </span>
-                              </div>
-                              <div className="flex justify-between">
-                                <span>Refunds (OK / Failed)</span>
-                                <span className="font-mono-tabular font-semibold text-sky-300">
-                                  {monitoringData.payments.refundSuccess} /{' '}
-                                  {monitoringData.payments.refundFailure}
-                                </span>
-                              </div>
-                            </div>
-                          </div>
-
-                          <div className="rounded-xl border border-white/10 bg-black/45 p-4 text-xs">
-                            <p className="font-semibold text-[#f3d27a]">
-                              Circuit Breakers &amp; Youpi PG Gateway
-                            </p>
-                            <div className="mt-2.5 space-y-1.5 text-[#c9c5bc]">
-                              <div className="flex justify-between gap-2">
-                                <span>Youpi PG Receiver</span>
-                                <span
-                                  className={`font-mono-tabular font-semibold ${
-                                    monitoringData.gateway.configured
-                                      ? 'text-emerald-300'
-                                      : 'text-amber-300'
-                                  }`}
-                                >
-                                  {monitoringData.gateway.configured
-                                    ? `${(monitoringData.gateway.mode || 'DIRECT_UPI').toUpperCase()} (${monitoringData.gateway.maskedIdentifier || 'SET'})`
-                                    : 'UNCONFIGURED'}
-                                </span>
-                              </div>
-                              <div className="flex justify-between gap-2">
-                                <span>Verification Mode</span>
-                                <span className="font-mono-tabular font-semibold text-[#f3d27a]">
-                                  {monitoringData.gateway.verificationMode === 'API_AND_WEBHOOK'
-                                    ? 'PORTAL API + HMAC'
-                                    : monitoringData.gateway.verificationMode === 'DIRECT_UPI_UTR'
-                                      ? 'DIRECT UPI + UTR'
-                                      : 'UNCONFIGURED'}
-                                </span>
-                              </div>
-                              {monitoringData.gateway.lastVerification && (
-                                <div className="rounded-lg border border-white/10 bg-black/50 px-2.5 py-1.5 text-[11px]">
-                                  <span
-                                    className={
-                                      monitoringData.gateway.lastVerification.ok
-                                        ? 'font-semibold text-emerald-300'
-                                        : 'font-semibold text-red-300'
-                                    }
-                                  >
-                                    {monitoringData.gateway.lastVerification.ok
-                                      ? 'Youpi PG Check Passed: '
-                                      : 'Youpi PG Check Failed: '}
-                                  </span>
-                                  <span className="text-[#c9c5bc]">
-                                    {monitoringData.gateway.lastVerification.message}
-                                  </span>
-                                </div>
-                              )}
                               {Object.entries(monitoringData.circuits).map(([name, c]) => (
                                 <div key={name} className="flex justify-between">
                                   <span className="uppercase">{name}</span>
@@ -4400,7 +4359,7 @@ export default function SuperAdminPage() {
                           </div>
                         </div>
 
-                        {/* Security Alerts & Webhook Queue */}
+                        {/* Security Alerts & Error Logs */}
                         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                           <div className="rounded-xl border border-white/10 bg-black/45 p-4">
                             <h3 className="text-xs font-semibold text-[#f3d27a]">
@@ -4428,439 +4387,490 @@ export default function SuperAdminPage() {
 
                           <div className="rounded-xl border border-white/10 bg-black/45 p-4">
                             <h3 className="text-xs font-semibold text-[#f3d27a]">
-                              Webhook Events &amp; Error Logs
+                              Runtime Error Logs ({monitoringData.errorLogs.length})
                             </h3>
                             <div className="mt-3 max-h-60 space-y-2 overflow-y-auto text-[11px]">
-                              {monitoringData.webhookEvents.length === 0 &&
-                              monitoringData.errorLogs.length === 0 ? (
+                              {monitoringData.errorLogs.length === 0 ? (
                                 <p className="text-[#8d8980]">
-                                  No webhook deliveries or runtime errors recorded on this
-                                  instance yet.
+                                  No runtime errors recorded on this instance yet.
                                 </p>
                               ) : (
-                                <>
-                                  {monitoringData.webhookEvents.map((w) => (
-                                    <div
-                                      key={w.eventId}
-                                      className="rounded-lg border border-[#d4af37]/25 bg-black/50 p-2.5"
-                                    >
-                                      <div className="flex justify-between text-[#f3d27a]">
-                                        <span className="font-semibold">{w.event}</span>
-                                        <span className="font-mono-tabular">{w.status}</span>
-                                      </div>
-                                      <p className="font-mono-tabular mt-0.5 text-[#a8a49c]">
-                                        Event: {w.eventId}
-                                        {w.orderId ? ` · Order: ${w.orderId}` : ''}
-                                      </p>
+                                monitoringData.errorLogs.map((e) => (
+                                  <div
+                                    key={e.id}
+                                    className="rounded-lg border border-amber-500/25 bg-amber-950/20 p-2.5"
+                                  >
+                                    <div className="flex items-center justify-between text-amber-200">
+                                      <span className="inline-flex items-center gap-1 font-semibold">
+                                        <ServerCrash className="h-3 w-3" />
+                                        {e.route}
+                                      </span>
+                                      <span>{e.severity}</span>
                                     </div>
-                                  ))}
-                                  {monitoringData.errorLogs.map((e) => (
-                                    <div
-                                      key={e.id}
-                                      className="rounded-lg border border-amber-500/25 bg-amber-950/20 p-2.5"
-                                    >
-                                      <div className="flex items-center justify-between text-amber-200">
-                                        <span className="inline-flex items-center gap-1 font-semibold">
-                                          <ServerCrash className="h-3 w-3" />
-                                          {e.route}
-                                        </span>
-                                        <span>{e.severity}</span>
-                                      </div>
-                                      <p className="mt-1 text-[#d4d0c8]">{e.message}</p>
-                                    </div>
-                                  ))}
-                                </>
+                                    <p className="mt-1 text-[#d4d0c8]">{e.message}</p>
+                                  </div>
+                                ))
                               )}
                             </div>
                           </div>
                         </div>
+
+                        {/* Payment Gateway Health & Webhook Audit */}
+                        {monitoringData.paymentGateway && (
+                          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                            <div className="rounded-xl border border-[#d4af37]/25 bg-black/45 p-4 text-xs">
+                              <div className="flex items-center justify-between">
+                                <p className="font-semibold text-[#f3d27a]">
+                                  Payment Gateway &amp; Credentials Health
+                                </p>
+                                <span
+                                  className={`rounded px-2 py-0.5 text-[10px] font-bold ${
+                                    monitoringData.paymentGateway.configured
+                                      ? 'border border-emerald-500/40 bg-emerald-950/40 text-emerald-300'
+                                      : 'border border-amber-500/40 bg-amber-950/40 text-amber-200'
+                                  }`}
+                                >
+                                  {monitoringData.paymentGateway.configured
+                                    ? 'READY'
+                                    : 'KEYS MISSING'}
+                                </span>
+                              </div>
+                              <div className="mt-3 space-y-1.5 text-[#c9c5bc]">
+                                <div className="flex justify-between">
+                                  <span>Mode</span>
+                                  <span className="font-mono-tabular font-semibold text-white">
+                                    {monitoringData.paymentGateway.mode}
+                                  </span>
+                                </div>
+                                <div className="flex justify-between">
+                                  <span>API Token Fingerprint</span>
+                                  <span className="font-mono-tabular text-emerald-300">
+                                    {monitoringData.paymentGateway.apiTokenFingerprint || 'NOT SET'}
+                                  </span>
+                                </div>
+                                <div className="flex justify-between">
+                                  <span>Webhook Secret Fingerprint</span>
+                                  <span className="font-mono-tabular text-emerald-300">
+                                    {monitoringData.paymentGateway.webhookSecretFingerprint || 'NOT SET'}
+                                  </span>
+                                </div>
+                                <div className="flex justify-between">
+                                  <span>Merchant UPI VPA</span>
+                                  <span className="font-mono-tabular text-[#f3d27a]">
+                                    {monitoringData.paymentGateway.upiConfigured
+                                      ? monitoringData.paymentGateway.maskedVpa
+                                      : 'Not Configured'}
+                                  </span>
+                                </div>
+                                {monitoringData.payments && (
+                                  <div className="mt-2 grid grid-cols-3 gap-2 border-t border-white/10 pt-2 text-[11px]">
+                                    <div>
+                                      Orders: <strong>{monitoringData.payments.ordersCreated}</strong>
+                                    </div>
+                                    <div>
+                                      UTRs: <strong>{monitoringData.payments.utrSubmitted}</strong>
+                                    </div>
+                                    <div className="text-emerald-300">
+                                      Confirmed:{' '}
+                                      <strong>{monitoringData.payments.paymentsConfirmed}</strong>
+                                    </div>
+                                    <div className="text-red-300">
+                                      Failed: <strong>{monitoringData.payments.paymentsFailed}</strong>
+                                    </div>
+                                    <div>
+                                      Refunds:{' '}
+                                      <strong>{monitoringData.payments.refundsProcessed}</strong>
+                                    </div>
+                                    <div>
+                                      Hooks OK/Rej:{' '}
+                                      <strong>
+                                        {monitoringData.payments.webhookVerified}/
+                                        {monitoringData.payments.webhookRejected}
+                                      </strong>
+                                    </div>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="rounded-xl border border-white/10 bg-black/45 p-4">
+                              <h3 className="text-xs font-semibold text-[#f3d27a]">
+                                Recent Webhook Signatures (
+                                {monitoringData.recentWebhookEvents?.length ?? 0})
+                              </h3>
+                              <div className="mt-3 max-h-60 space-y-2 overflow-y-auto text-[11px]">
+                                {!monitoringData.recentWebhookEvents ||
+                                monitoringData.recentWebhookEvents.length === 0 ? (
+                                  <p className="text-[#8d8980]">
+                                    No incoming payment webhooks processed on this instance yet.
+                                  </p>
+                                ) : (
+                                  monitoringData.recentWebhookEvents.map((ev) => (
+                                    <div
+                                      key={ev.id}
+                                      className={`rounded-lg border p-2 ${
+                                        ev.verified
+                                          ? 'border-emerald-500/25 bg-emerald-950/20'
+                                          : 'border-red-500/25 bg-red-950/20'
+                                      }`}
+                                    >
+                                      <div className="flex justify-between font-semibold">
+                                        <span className={ev.verified ? 'text-emerald-300' : 'text-red-300'}>
+                                          {ev.eventType} · {ev.orderId}
+                                        </span>
+                                        <span className="text-[#8d8980]">
+                                          {ev.verified ? 'HMAC OK' : 'REJECTED'}
+                                        </span>
+                                      </div>
+                                      <p className="mt-0.5 text-[#c9c5bc]">{ev.reason}</p>
+                                    </div>
+                                  ))
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>
                 </section>
               )}
 
-              {/* N. PAYMENTS, RECONCILIATION & REFUNDS */}
+              {/* N. PAYMENTS & REFUNDS */}
               {activeModule === 'payments' && (
                 <section className="space-y-6">
                   <div className="gold-border-surface rounded-2xl p-6">
                     <div className="flex flex-wrap items-center justify-between gap-3">
                       <div>
                         <h2 className="font-display text-xl font-bold text-[#f3f1eb]">
-                          Youpi PG Payments, UTR Verification &amp; Refund Ledger
+                          Payment Orders, Bank UTR Matching &amp; Refunds
                         </h2>
                         <p className="mt-1 text-xs text-[#a8a49c]">
-                          Verify submitted 12-digit UPI UTR numbers against bank alerts/statements,
-                          atomically issue paid tickets, and log UPI refunds with duplicate guards.
+                          Verify pending/escalated UPI orders, match 12-digit UTRs from bank SMS/CSV,
+                          issue pending paid tickets, or process refunds.
                         </p>
                       </div>
                       <button
                         type="button"
-                        disabled={reconcileBusy}
-                        onClick={() => handleAdminReconcile()}
-                        className="gold-cta-btn inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-60"
+                        disabled={busy}
+                        onClick={() => loadAdminDatasets()}
+                        className="gold-cta-btn inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-50"
                       >
-                        <RefreshCw
-                          className={`h-3.5 w-3.5 ${reconcileBusy ? 'animate-spin' : ''}`}
-                        />
-                        <span>Reconcile All Pending with Youpi PG</span>
+                        <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
+                        <span>Refresh Orders</span>
                       </button>
                     </div>
 
-                    {/* Bank Statement CSV / SMS Quick-Matcher */}
-                    <div className="mt-4 rounded-xl border border-[#d4af37]/30 bg-black/50 p-4 text-xs">
-                      <p className="font-semibold text-[#f3d27a]">
-                        Bank Statement CSV / SMS UTR Quick-Matcher
-                      </p>
+                    {/* Quick Counters */}
+                    <div className="mt-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                      <div className="rounded-xl border border-white/10 bg-black/45 p-3">
+                        <p className="text-[11px] text-[#a8a49c]">Total Orders</p>
+                        <p className="font-mono-tabular mt-1 text-xl font-bold text-[#f3f1eb]">
+                          {paymentTxs.length}
+                        </p>
+                      </div>
+                      <div className="rounded-xl border border-amber-500/30 bg-amber-950/20 p-3">
+                        <p className="text-[11px] text-amber-200">Needs Verification</p>
+                        <p className="font-mono-tabular mt-1 text-xl font-bold text-amber-300">
+                          {
+                            paymentTxs.filter(
+                              (t) =>
+                                t.status === 'PAYMENT_PROCESSING' ||
+                                Boolean(t.escalatedToAdmin) ||
+                                (t.status === 'PAYMENT_SUCCESSFUL' && !t.ticketsIssued),
+                            ).length
+                          }
+                        </p>
+                      </div>
+                      <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/20 p-3">
+                        <p className="text-[11px] text-emerald-200">Paid &amp; Issued</p>
+                        <p className="font-mono-tabular mt-1 text-xl font-bold text-emerald-300">
+                          {
+                            paymentTxs.filter(
+                              (t) => t.status === 'PAYMENT_SUCCESSFUL' && t.ticketsIssued,
+                            ).length
+                          }
+                        </p>
+                      </div>
+                      <div className="rounded-xl border border-sky-500/30 bg-sky-950/20 p-3">
+                        <p className="text-[11px] text-sky-200">Refunds</p>
+                        <p className="font-mono-tabular mt-1 text-xl font-bold text-sky-300">
+                          {paymentTxs.filter((t) => t.status.startsWith('REFUND_')).length}
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* Bank SMS / Statement UTR Matcher */}
+                    <div className="mt-5 rounded-xl border border-[#d4af37]/30 bg-black/50 p-4">
+                      <label className="block text-xs font-semibold text-[#f3d27a]">
+                        Bank SMS / Statement Quick UTR Matcher
+                      </label>
                       <p className="mt-0.5 text-[11px] text-[#a8a49c]">
-                        Paste bank credit SMS alerts or CSV statement rows below to auto-highlight
-                        pending orders with matching UTR and exact INR amount.
+                        Paste UPI credit SMS or bank CSV lines containing 12-digit UTRs. Matched
+                        processing/pending orders appear below for 1-click approval &amp; ticket
+                        issuance.
                       </p>
                       <textarea
-                        rows={2}
-                        value={statementText}
-                        onChange={(e) => setStatementText(e.target.value)}
-                        placeholder="Paste bank statement lines or UPI credit SMS alerts here (e.g. Credited Rs.199.00 UPI/435812345678)..."
-                        className="mt-2 w-full rounded-lg border border-white/15 bg-black/60 px-3 py-2 font-mono-tabular text-[11px] text-[#f3f1eb] placeholder:text-zinc-500"
+                        rows={3}
+                        value={bankSmsText}
+                        onChange={(e) => setBankSmsText(e.target.value)}
+                        placeholder="e.g., Credited Rs 597.00 via UPI Ref 436182901234 from user@okaxis..."
+                        className="mt-2 w-full rounded-lg border border-white/15 bg-black/60 px-3 py-2 font-mono text-xs text-[#f3f1eb]"
                       />
-                      {statementText.trim() && (
-                        <div className="mt-2.5 space-y-2">
-                          {(() => {
-                            const pendingCandidates = paymentTransactions.filter(
-                              (t) =>
-                                t.utrNumber &&
-                                (t.status === 'PAYMENT_PENDING' ||
-                                  t.status === 'PAYMENT_PROCESSING') &&
-                                !t.ticketsIssued,
+                      {parsedBankEntries.length > 0 && (
+                        <div className="mt-3 space-y-2">
+                          {parsedBankEntries.map((entry) => {
+                            const matchedOrder = paymentTxs.find(
+                              (t) => normalizeUtrNumber(t.utrNumber) === entry.utr,
                             );
-                            const matches = matchUtrInStatementText(
-                              statementText,
-                              pendingCandidates,
-                            );
-                            if (matches.length === 0) {
-                              return (
-                                <p className="text-[11px] text-amber-300">
-                                  No pending submitted UTR numbers matched the pasted statement
-                                  text yet.
-                                </p>
-                              );
-                            }
-                            return matches.map((m) => {
-                              const matchedTx = pendingCandidates.find(
-                                (c) => c.orderId === m.orderId,
-                              );
-                              if (!matchedTx) return null;
-                              return (
-                                <div
-                                  key={m.orderId}
-                                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/40 bg-emerald-950/30 px-3 py-2"
-                                >
-                                  <div>
-                                    <p className="font-semibold text-emerald-200">
-                                      Match Found: Order {m.orderId} · UTR {m.matchedUtr} ·{' '}
-                                      {m.amountMatched
-                                        ? 'Exact INR Amount Matched'
-                                        : 'UTR Matched (Verify Amount)'}
-                                    </p>
-                                    <p className="font-mono-tabular text-[10px] text-[#c9c5bc]">
-                                      {m.matchedLine}
-                                    </p>
-                                  </div>
+                            const amtMatchOrders =
+                              !matchedOrder && entry.amount !== null
+                                ? paymentTxs.filter(
+                                    (t) =>
+                                      (t.status === 'PAYMENT_PENDING' ||
+                                        t.status === 'PAYMENT_PROCESSING') &&
+                                      Math.abs(t.amount - entry.amount!) < 0.01,
+                                  )
+                                : [];
+
+                            return (
+                              <div
+                                key={entry.utr}
+                                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-white/10 bg-black/45 px-3 py-2 text-xs"
+                              >
+                                <div>
+                                  <span className="font-mono-tabular font-bold text-[#f3d27a]">
+                                    UTR {entry.utr}
+                                  </span>
+                                  {entry.amount !== null && (
+                                    <span className="ml-2 font-mono-tabular text-emerald-300">
+                                      ₹{entry.amount.toFixed(2)}
+                                    </span>
+                                  )}
+                                  <p className="text-[11px] text-[#8d8980]">{entry.rawLine}</p>
+                                </div>
+                                {matchedOrder ? (
+                                  matchedOrder.status === 'PAYMENT_SUCCESSFUL' &&
+                                  matchedOrder.ticketsIssued ? (
+                                    <span className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-950/40 px-2.5 py-1 text-[11px] text-emerald-300">
+                                      <CheckCircle2 className="h-3.5 w-3.5" />
+                                      Already Issued ({matchedOrder.orderId})
+                                    </span>
+                                  ) : (
+                                    <button
+                                      type="button"
+                                      disabled={txBusyId === matchedOrder.orderId}
+                                      onClick={() => handleAdminApproveOrder(matchedOrder, entry.utr)}
+                                      className="gold-cta-btn rounded-lg px-3 py-1.5 text-[11px] font-semibold disabled:opacity-50"
+                                    >
+                                      Approve &amp; Issue ({matchedOrder.orderId})
+                                    </button>
+                                  )
+                                ) : amtMatchOrders.length === 1 ? (
                                   <button
                                     type="button"
-                                    disabled={utrVerifyBusyOrderId === matchedTx.orderId}
+                                    disabled={txBusyId === amtMatchOrders[0].orderId}
                                     onClick={() =>
-                                      void handleVerifyYoupiUtrOrder(matchedTx, 'APPROVE')
+                                      handleAdminApproveOrder(amtMatchOrders[0], entry.utr)
                                     }
-                                    className="gold-cta-btn inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-[11px] font-semibold disabled:opacity-60"
+                                    className="rounded-lg border border-[#d4af37]/50 bg-[#d4af37]/15 px-3 py-1.5 text-[11px] font-semibold text-[#f3d27a]"
                                   >
-                                    <CheckCircle2 className="h-3.5 w-3.5" />
-                                    <span>Approve &amp; Issue Tickets</span>
+                                    Match ₹{amtMatchOrders[0].amount} → {amtMatchOrders[0].orderId}
                                   </button>
-                                </div>
-                              );
-                            });
-                          })()}
+                                ) : (
+                                  <span className="text-[11px] text-[#8d8980]">
+                                    {amtMatchOrders.length > 1
+                                      ? `${amtMatchOrders.length} open orders share this amount`
+                                      : 'No matching UTR in orders'}
+                                  </span>
+                                )}
+                              </div>
+                            );
+                          })}
                         </div>
                       )}
                     </div>
 
-                    {/* Filter Bar */}
-                    <div className="mt-4 flex flex-wrap items-center gap-2">
-                      {(
-                        [
-                          'ALL',
-                          'PENDING',
-                          'ESCALATED',
-                          'SUCCESSFUL',
-                          'FAILED',
-                          'REFUNDS',
-                        ] as const
-                      ).map((tab) => (
-                        <button
-                          key={tab}
-                          type="button"
-                          onClick={() => setPaymentFilter(tab)}
-                          className={`rounded-lg px-3 py-1.5 text-[11px] font-semibold transition-colors ${
-                            paymentFilter === tab
-                              ? 'bg-[#d4af37] text-[#09090b]'
-                              : 'border border-white/15 bg-black/45 text-[#c9c5bc] hover:text-white'
-                          }`}
-                        >
-                          {tab}
-                        </button>
-                      ))}
-                      <input
-                        type="search"
-                        value={paymentSearch}
-                        onChange={(e) => setPaymentSearch(e.target.value)}
-                        placeholder="Search order ID, UTR, user ID..."
-                        className="ml-auto w-full rounded-lg border border-white/15 bg-black/50 px-3 py-1.5 text-xs text-[#f3f1eb] sm:w-64"
-                      />
+                    {/* Filters & Search */}
+                    <div className="mt-5 flex flex-wrap items-center gap-3">
+                      <div className="relative flex-1 min-w-[220px]">
+                        <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#8d8980]" />
+                        <input
+                          type="text"
+                          value={txSearch}
+                          onChange={(e) => setTxSearch(e.target.value)}
+                          placeholder="Search order ID, UTR, participant, or draw..."
+                          className="w-full rounded-lg border border-white/15 bg-black/50 py-2 pl-9 pr-3 text-xs text-[#f3f1eb]"
+                        />
+                      </div>
+                      <select
+                        value={txStatusFilter}
+                        onChange={(e) =>
+                          setTxStatusFilter(e.target.value as typeof txStatusFilter)
+                        }
+                        className="rounded-lg border border-white/15 bg-black/60 px-3 py-2 text-xs text-[#f3f1eb]"
+                      >
+                        <option value="ALL">All Statuses</option>
+                        <option value="NEEDS_ACTION">Needs Admin Action / Escalated</option>
+                        <option value="PAYMENT_PROCESSING">UTR Submitted (Processing)</option>
+                        <option value="PAYMENT_PENDING">Awaiting Payment</option>
+                        <option value="PAYMENT_SUCCESSFUL">Confirmed Paid</option>
+                        <option value="PAYMENT_FAILED">Failed / Rejected</option>
+                        <option value="REFUNDED">Refunds</option>
+                      </select>
                     </div>
 
-                    {/* Refund Dialog */}
-                    {refundDraft && (
-                      <form
-                        onSubmit={handleIssueRefund}
-                        className="mt-4 rounded-xl border border-amber-500/45 bg-amber-950/25 p-4 text-xs space-y-3"
-                      >
-                        <div className="flex items-center justify-between">
-                          <p className="font-semibold text-[#f3d27a]">
-                            Issue UPI Refund for Order {refundDraft.tx.orderId}
-                            {refundDraft.tx.utrNumber ? ` (UTR: ${refundDraft.tx.utrNumber})` : ''}
-                          </p>
-                          <button
-                            type="button"
-                            onClick={() => setRefundDraft(null)}
-                            className="text-[#a8a49c] hover:text-white"
-                          >
-                            Cancel
-                          </button>
+                    {/* Orders List */}
+                    <div className="mt-4 space-y-3">
+                      {filteredPaymentTxs.length === 0 ? (
+                        <div className="rounded-xl border border-white/10 bg-black/40 p-6 text-center text-xs text-[#8d8980]">
+                          No payment orders match the active filters.
                         </div>
-                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                          <div>
-                            <label className="block text-[11px] text-[#a8a49c]">
-                              Refund Amount ({refundDraft.tx.currency}, max {refundDraft.tx.amount})
-                            </label>
-                            <input
-                              type="number"
-                              step="0.01"
-                              min="1"
-                              max={refundDraft.tx.amount}
-                              required
-                              value={refundDraft.amount}
-                              onChange={(e) =>
-                                setRefundDraft({ ...refundDraft, amount: e.target.value })
-                              }
-                              className="mt-1 w-full rounded-lg border border-white/15 bg-black/60 px-3 py-2 text-xs text-white"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[11px] text-[#a8a49c]">
-                              Payout Refund UTR (Optional)
-                            </label>
-                            <input
-                              type="text"
-                              value={refundDraft.refundUtr}
-                              onChange={(e) =>
-                                setRefundDraft({ ...refundDraft, refundUtr: e.target.value })
-                              }
-                              placeholder="12-digit return UTR if sent"
-                              className="font-mono-tabular mt-1 w-full rounded-lg border border-white/15 bg-black/60 px-3 py-2 text-xs text-white"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[11px] text-[#a8a49c]">
-                              Refund Reason / Audit Note
-                            </label>
-                            <input
-                              type="text"
-                              required
-                              value={refundDraft.reason}
-                              onChange={(e) =>
-                                setRefundDraft({ ...refundDraft, reason: e.target.value })
-                              }
-                              placeholder="Reason recorded on UPI refund ledger"
-                              className="mt-1 w-full rounded-lg border border-white/15 bg-black/60 px-3 py-2 text-xs text-white"
-                            />
-                          </div>
-                        </div>
-                        <button
-                          type="submit"
-                          disabled={refundBusy}
-                          className="gold-cta-btn rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-60"
-                        >
-                          {refundBusy ? 'Recording Refund...' : 'Confirm & Record UPI Refund'}
-                        </button>
-                      </form>
-                    )}
-
-                    {/* Transactions List */}
-                    <div className="mt-5 space-y-3">
-                      {paymentTransactions
-                        .filter((tx) => {
-                          if (
-                            paymentFilter === 'PENDING' &&
-                            tx.status !== 'PAYMENT_PENDING' &&
-                            tx.status !== 'PAYMENT_PROCESSING'
-                          ) {
-                            return false;
-                          }
-                          if (paymentFilter === 'ESCALATED' && !tx.escalatedToAdmin) return false;
-                          if (
-                            paymentFilter === 'SUCCESSFUL' &&
-                            tx.status !== 'PAYMENT_SUCCESSFUL'
-                          ) {
-                            return false;
-                          }
-                          if (paymentFilter === 'FAILED' && tx.status !== 'PAYMENT_FAILED') {
-                            return false;
-                          }
-                          if (
-                            paymentFilter === 'REFUNDS' &&
-                            !tx.status.startsWith('REFUND_')
-                          ) {
-                            return false;
-                          }
-                          const q = paymentSearch.trim().toLowerCase();
-                          if (!q) return true;
-                          return (
-                            tx.orderId.toLowerCase().includes(q) ||
-                            (tx.utrNumber || '').toLowerCase().includes(q) ||
-                            (tx.youpiPaymentId || '').toLowerCase().includes(q) ||
-                            tx.userId.toLowerCase().includes(q) ||
-                            tx.drawName.toLowerCase().includes(q)
-                          );
-                        })
-                        .map((tx) => {
-                          const canVerifyUtr =
-                            (tx.status === 'PAYMENT_PENDING' ||
-                              tx.status === 'PAYMENT_PROCESSING') &&
-                            !tx.ticketsIssued;
-                          const refundable =
-                            (tx.status === 'PAYMENT_SUCCESSFUL' ||
-                              tx.status === 'PAYMENT_PROCESSING') &&
-                            !tx.refundId;
+                      ) : (
+                        filteredPaymentTxs.map((tx) => {
+                          const isBusy = txBusyId === tx.orderId;
                           return (
                             <div
                               key={tx.orderId}
                               className="rounded-xl border border-white/10 bg-black/45 p-4 text-xs"
                             >
-                              <div className="flex flex-wrap items-start justify-between gap-2">
-                                <div>
-                                  <p className="font-semibold text-[#f3f1eb]">
-                                    {tx.drawName} · {tx.quantity} Ticket(s) ·{' '}
+                              <div className="flex flex-col justify-between gap-3 lg:flex-row lg:items-center">
+                                <div className="space-y-1">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-mono-tabular font-bold text-[#f3d27a]">
+                                      {tx.orderId}
+                                    </span>
+                                    <span
+                                      className={`rounded px-2 py-0.5 text-[10px] font-bold ${
+                                        tx.status === 'PAYMENT_SUCCESSFUL'
+                                          ? 'border border-emerald-500/40 bg-emerald-950/40 text-emerald-300'
+                                          : tx.status === 'PAYMENT_PROCESSING'
+                                            ? 'border border-amber-500/40 bg-amber-950/40 text-amber-200'
+                                            : tx.status === 'PAYMENT_FAILED'
+                                              ? 'border border-red-500/40 bg-red-950/40 text-red-300'
+                                              : tx.status.startsWith('REFUND_')
+                                                ? 'border border-sky-500/40 bg-sky-950/40 text-sky-300'
+                                                : 'border border-white/15 bg-white/5 text-[#c9c5bc]'
+                                      }`}
+                                    >
+                                      {tx.status}
+                                    </span>
+                                    {tx.escalatedToAdmin && (
+                                      <span className="inline-flex items-center gap-1 rounded border border-red-500/45 bg-red-950/40 px-2 py-0.5 text-[10px] font-bold text-red-200">
+                                        <AlertTriangle className="h-3 w-3" />
+                                        ESCALATED
+                                      </span>
+                                    )}
+                                    {tx.ticketsIssued ? (
+                                      <span className="rounded border border-emerald-500/35 bg-emerald-950/30 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                                        {tx.issuedTicketIds?.length || tx.quantity} Ticket(s) Issued
+                                      </span>
+                                    ) : (
+                                      tx.status === 'PAYMENT_SUCCESSFUL' && (
+                                        <span className="rounded border border-amber-500/45 bg-amber-950/40 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
+                                          PENDING TICKET ISSUANCE
+                                        </span>
+                                      )
+                                    )}
+                                  </div>
+                                  <p className="text-[#f3f1eb]">
+                                    <strong>{tx.displayName}</strong> · {tx.drawName} ·{' '}
                                     <span className="font-mono-tabular text-[#f3d27a]">
-                                      {formatTicketPrice(tx.amount, tx.currency)}
+                                      {tx.quantity} ticket{tx.quantity > 1 ? 's' : ''} · ₹{tx.amount}
                                     </span>
                                   </p>
-                                  <p className="font-mono-tabular mt-0.5 text-[11px] text-[#a8a49c]">
-                                    Order: {tx.orderId} · User: {tx.userId}
-                                    {tx.utrNumber ? ` · UTR: ${tx.utrNumber}` : ''}
-                                    {tx.upiApp ? ` · ${tx.upiApp}` : ''}
-                                    {tx.youpiPaymentId ? ` · Pay: ${tx.youpiPaymentId}` : ''}
+                                  <p className="font-mono-tabular text-[11px] text-[#a8a49c]">
+                                    UTR: {tx.utrNumber || '—'} · Gateway Ref:{' '}
+                                    {tx.gatewayPaymentId || tx.gatewayOrderId || '—'} · Mode:{' '}
+                                    {tx.gatewayMode || 'DIRECT_UPI'}
                                   </p>
-                                </div>
-                                <div className="flex flex-wrap items-center gap-2">
-                                  {tx.escalatedToAdmin && (
-                                    <span className="rounded border border-red-500/45 bg-red-950/50 px-2 py-0.5 text-[10px] font-bold text-red-200">
-                                      ESCALATED
-                                    </span>
+                                  {tx.issuedTicketIds && tx.issuedTicketIds.length > 0 && (
+                                    <p className="font-mono-tabular text-[11px] text-emerald-300">
+                                      Tickets: {tx.issuedTicketIds.join(', ')}
+                                    </p>
                                   )}
-                                  <span className="rounded border border-[#d4af37]/35 bg-[#d4af37]/10 px-2 py-0.5 text-[10px] font-semibold text-[#f3d27a]">
-                                    {tx.status}
-                                  </span>
+                                  {tx.failureReason && (
+                                    <p className="text-[11px] text-red-300">
+                                      Reason: {tx.failureReason}
+                                    </p>
+                                  )}
+                                  {tx.refundId && (
+                                    <p className="text-[11px] text-sky-300">
+                                      Refund {tx.refundId}: ₹{tx.refundAmount} ({tx.refundStatus})
+                                      {tx.refundUtr ? ` · Refund UTR ${tx.refundUtr}` : ''}
+                                    </p>
+                                  )}
                                 </div>
-                              </div>
 
-                              {tx.refundId && (
-                                <p className="mt-1.5 text-[11px] text-sky-300">
-                                  Refund: {tx.refundId} · {tx.refundStatus} ·{' '}
-                                  {formatTicketPrice(tx.refundAmount || tx.amount, tx.currency)}
-                                  {tx.refundReason ? ` (${tx.refundReason})` : ''}
-                                </p>
-                              )}
-                              {tx.failureReason && (
-                                <p className="mt-1.5 text-[11px] text-red-200">
-                                  Note: {tx.failureReason}
-                                </p>
-                              )}
-
-                              {canVerifyUtr && (
-                                <div className="mt-3 flex flex-wrap items-center gap-2">
-                                  <input
-                                    type="text"
-                                    value={utrOverrideByOrder[tx.orderId] ?? tx.utrNumber ?? ''}
-                                    onChange={(e) =>
-                                      setUtrOverrideByOrder((prev) => ({
-                                        ...prev,
-                                        [tx.orderId]: e.target.value,
-                                      }))
-                                    }
-                                    placeholder="Confirm / enter 12-digit UTR..."
-                                    className="font-mono-tabular w-56 rounded-lg border border-white/15 bg-black/60 px-2.5 py-1.5 text-[11px] text-white"
-                                  />
+                                <div className="flex flex-wrap items-center gap-2">
                                   <button
                                     type="button"
-                                    disabled={utrVerifyBusyOrderId === tx.orderId}
-                                    onClick={() => void handleVerifyYoupiUtrOrder(tx, 'APPROVE')}
-                                    className="gold-cta-btn inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-[11px] font-semibold disabled:opacity-50"
+                                    disabled={isBusy}
+                                    onClick={() => handleAdminReconcileOrder(tx)}
+                                    className="rounded-lg border border-white/15 px-3 py-1.5 text-[11px] text-[#c9c5bc] hover:border-[#d4af37] disabled:opacity-50"
                                   >
-                                    <CheckCircle2 className="h-3.5 w-3.5" />
-                                    <span>
-                                      {utrVerifyBusyOrderId === tx.orderId
-                                        ? 'Issuing...'
-                                        : 'Approve UTR & Issue Tickets'}
-                                    </span>
+                                    Sync
                                   </button>
-                                  <button
-                                    type="button"
-                                    disabled={utrVerifyBusyOrderId === tx.orderId}
-                                    onClick={() => void handleVerifyYoupiUtrOrder(tx, 'REJECT')}
-                                    className="inline-flex items-center gap-1 rounded-lg border border-red-500/40 bg-red-950/35 px-3 py-1.5 text-[11px] font-semibold text-red-200 hover:bg-red-950/60 disabled:opacity-50"
-                                  >
-                                    <X className="h-3.5 w-3.5" />
-                                    <span>Reject</span>
-                                  </button>
+
+                                  {(tx.status === 'PAYMENT_PENDING' ||
+                                    tx.status === 'PAYMENT_PROCESSING') && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        onClick={() => handleAdminApproveOrder(tx)}
+                                        className="gold-cta-btn rounded-lg px-3 py-1.5 text-[11px] font-semibold disabled:opacity-50"
+                                      >
+                                        Approve &amp; Issue
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        onClick={() => handleAdminRejectOrder(tx)}
+                                        className="rounded-lg border border-red-500/40 bg-red-950/35 px-3 py-1.5 text-[11px] font-semibold text-red-200 disabled:opacity-50"
+                                      >
+                                        Reject
+                                      </button>
+                                    </>
+                                  )}
+
+                                  {tx.status === 'PAYMENT_SUCCESSFUL' && !tx.ticketsIssued && (
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => handleAdminIssueVerifiedOrderTickets(tx)}
+                                      className="gold-cta-btn rounded-lg px-3 py-1.5 text-[11px] font-semibold disabled:opacity-50"
+                                    >
+                                      Issue Paid Tickets
+                                    </button>
+                                  )}
+
+                                  {(tx.status === 'PAYMENT_SUCCESSFUL' ||
+                                    tx.status === 'REFUND_INITIATED') && (
+                                    <button
+                                      type="button"
+                                      disabled={isBusy}
+                                      onClick={() => {
+                                        setRefundTargetTx(tx);
+                                        setRefundAmountInput(String(tx.amount));
+                                        setRefundReasonInput(
+                                          tx.ticketsIssued
+                                            ? 'Customer refund / draw adjustment'
+                                            : 'Unable to issue ticket slots (draw full/closed)',
+                                        );
+                                        setRefundUtrInput('');
+                                      }}
+                                      className="inline-flex items-center gap-1 rounded-lg border border-sky-500/45 bg-sky-950/35 px-3 py-1.5 text-[11px] font-semibold text-sky-200 disabled:opacity-50"
+                                    >
+                                      <RotateCcw className="h-3 w-3" />
+                                      <span>Refund</span>
+                                    </button>
+                                  )}
                                 </div>
-                              )}
-
-                              <div className="mt-2.5 flex flex-wrap gap-2">
-                                <button
-                                  type="button"
-                                  disabled={reconcileBusy}
-                                  onClick={() => handleAdminReconcile(tx.orderId)}
-                                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#d4af37]/40 bg-[#d4af37]/10 px-3 py-1.5 text-[11px] font-semibold text-[#f3d27a] hover:bg-[#d4af37]/20 disabled:opacity-50"
-                                >
-                                  <RefreshCw className="h-3 w-3" />
-                                  <span>Sync Youpi PG</span>
-                                </button>
-                                {refundable && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      setRefundDraft({
-                                        tx,
-                                        amount: String(tx.amount),
-                                        reason: 'Admin-approved UPI refund',
-                                        refundUtr: '',
-                                      })
-                                    }
-                                    className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-950/30 px-3 py-1.5 text-[11px] font-semibold text-sky-200 hover:bg-sky-950/50"
-                                  >
-                                    <RotateCcw className="h-3 w-3" />
-                                    <span>Record UPI Refund</span>
-                                  </button>
-                                )}
                               </div>
                             </div>
                           );
-                        })}
-                      {paymentTransactions.length === 0 && (
-                        <p className="py-6 text-center text-xs text-[#a8a49c]">
-                          No payment transactions recorded yet.
-                        </p>
+                        })
                       )}
                     </div>
                   </div>
@@ -5081,6 +5091,88 @@ export default function SuperAdminPage() {
                 </form>
               );
             })()}
+          </div>
+        </div>
+      )}
+
+      {/* Refund Order Modal */}
+      {refundTargetTx && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 backdrop-blur-md">
+          <div className="gold-border-surface relative w-full max-w-md rounded-2xl p-6 shadow-2xl">
+            <button
+              type="button"
+              disabled={refundBusy}
+              onClick={() => setRefundTargetTx(null)}
+              aria-label="Close refund modal"
+              className="absolute right-3.5 top-3.5 flex h-9 w-9 items-center justify-center rounded-lg text-[#a8a49c] hover:bg-white/5 hover:text-white"
+            >
+              <X className="h-5 w-5" />
+            </button>
+            <h3 className="font-display text-lg font-bold text-[#f3f1eb]">
+              Process Refund · {refundTargetTx.orderId}
+            </h3>
+            <p className="mt-1 text-xs text-[#a8a49c]">
+              Participant: {refundTargetTx.displayName} · Paid ₹{refundTargetTx.amount} (
+              {refundTargetTx.quantity} ticket{refundTargetTx.quantity > 1 ? 's' : ''})
+            </p>
+            <form onSubmit={handleAdminSubmitRefund} className="mt-4 space-y-3">
+              <div>
+                <label className="block text-xs text-[#c9c5bc]">
+                  Refund Amount ({refundTargetTx.currency})
+                </label>
+                <input
+                  type="number"
+                  step="0.01"
+                  min={1}
+                  max={refundTargetTx.amount}
+                  required
+                  value={refundAmountInput}
+                  onChange={(e) => setRefundAmountInput(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-sm text-[#f3f1eb]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-[#c9c5bc]">Refund Reason</label>
+                <input
+                  type="text"
+                  required
+                  maxLength={200}
+                  value={refundReasonInput}
+                  onChange={(e) => setRefundReasonInput(e.target.value)}
+                  className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-xs text-[#f3f1eb]"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-[#c9c5bc]">
+                  Manual Bank / UPI Refund UTR (Optional if settling directly)
+                </label>
+                <input
+                  type="text"
+                  maxLength={64}
+                  value={refundUtrInput}
+                  onChange={(e) => setRefundUtrInput(e.target.value)}
+                  placeholder="Enter bank refund UTR to mark REFUND_COMPLETED"
+                  className="mt-1 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-xs text-[#f3f1eb]"
+                />
+              </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={refundBusy}
+                  onClick={() => setRefundTargetTx(null)}
+                  className="rounded-xl border border-white/15 px-4 py-2 text-xs text-[#c9c5bc]"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={refundBusy}
+                  className="gold-cta-btn rounded-xl px-5 py-2 text-xs font-semibold disabled:opacity-50"
+                >
+                  {refundBusy ? 'Processing...' : 'Submit Refund'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

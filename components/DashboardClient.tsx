@@ -59,56 +59,16 @@ import { INDIAN_STATES_AND_UTS } from '@/lib/india-states';
 import type {
   AppNotification,
   DemonstrationDraw,
-  PaymentLifecycleStatus,
   PaymentTransactionRecord,
   SupportRequest,
   TicketRecord,
   UserSessionRecord,
 } from '@/lib/types';
 
-function formatPaymentStatusLabel(status: PaymentLifecycleStatus): string {
-  switch (status) {
-    case 'PAYMENT_PENDING':
-      return 'Payment Pending';
-    case 'PAYMENT_PROCESSING':
-      return 'Payment Processing';
-    case 'PAYMENT_SUCCESSFUL':
-      return 'Payment Successful';
-    case 'PAYMENT_FAILED':
-      return 'Payment Failed';
-    case 'REFUND_INITIATED':
-      return 'Refund Initiated';
-    case 'REFUND_PROCESSING':
-      return 'Refund Processing';
-    case 'REFUND_COMPLETED':
-      return 'Refund Completed';
-    case 'REFUND_FAILED':
-      return 'Refund Failed';
-    default:
-      return status;
-  }
-}
-
-function getPaymentStatusBadgeClass(status: PaymentLifecycleStatus): string {
-  switch (status) {
-    case 'PAYMENT_SUCCESSFUL':
-      return 'border-emerald-500/40 bg-emerald-950/40 text-emerald-300';
-    case 'PAYMENT_FAILED':
-    case 'REFUND_FAILED':
-      return 'border-red-500/40 bg-red-950/40 text-red-200';
-    case 'REFUND_COMPLETED':
-      return 'border-sky-500/40 bg-sky-950/40 text-sky-200';
-    case 'REFUND_INITIATED':
-    case 'REFUND_PROCESSING':
-      return 'border-amber-500/40 bg-amber-950/40 text-amber-200';
-    default:
-      return 'border-[#d4af37]/40 bg-[#d4af37]/15 text-[#f3d27a]';
-  }
-}
-
 type DashboardTab =
   | 'overview'
   | 'tickets'
+  | 'payments'
   | 'draws'
   | 'history'
   | 'results'
@@ -126,8 +86,9 @@ const SIDEBAR_ITEMS: Array<{
 }> = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
   { id: 'tickets', label: 'My Tickets', icon: Ticket },
+  { id: 'payments', label: 'Payments & Refunds', icon: CreditCard },
   { id: 'draws', label: 'Available Draws', icon: Calendar },
-  { id: 'history', label: 'Transactions & History', icon: History },
+  { id: 'history', label: 'Participation History', icon: History },
   { id: 'results', label: 'Draw Results', icon: Trophy },
   { id: 'rewards', label: 'Milestones', icon: Award },
   { id: 'notifications', label: 'Notifications', icon: Bell },
@@ -195,12 +156,12 @@ export default function UserDashboardPage() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
   const [tickets, setTickets] = useState<TicketRecord[]>([]);
+  const [paymentTxs, setPaymentTxs] = useState<PaymentTransactionRecord[]>([]);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [supportRequests, setSupportRequests] = useState<SupportRequest[]>([]);
-  const [paymentTransactions, setPaymentTransactions] = useState<PaymentTransactionRecord[]>([]);
   const [sessions, setSessions] = useState<UserSessionRecord[]>([]);
   const [loadingData, setLoadingData] = useState(false);
-  const [reconcilingOrderId, setReconcilingOrderId] = useState<string | null>(null);
+  const [syncingOrderId, setSyncingOrderId] = useState<string | null>(null);
   const [revokingSessionId, setRevokingSessionId] = useState<string | null>(null);
 
   // Ticket filtering/sorting
@@ -280,17 +241,17 @@ export default function UserDashboardPage() {
     if (!user || !isEmailVerified) return;
     setLoadingData(true);
     try {
-      const [t, n, s, ptx, sess] = await Promise.all([
+      const [t, ptx, n, s, sess] = await Promise.all([
         fetchUserTickets(user.uid),
+        fetchUserPaymentTransactions(user.uid).catch(() => [] as PaymentTransactionRecord[]),
         fetchUserNotifications(user.uid),
         fetchUserSupportRequests(user.uid),
-        fetchUserPaymentTransactions(user.uid).catch(() => [] as PaymentTransactionRecord[]),
         fetchUserSessions(user.uid).catch(() => [] as UserSessionRecord[]),
       ]);
       setTickets(t);
+      setPaymentTxs(ptx);
       setNotifications(n);
       setSupportRequests(s);
-      setPaymentTransactions(ptx);
       setSessions(sess);
     } catch (err) {
       console.error('Failed to load user dashboard data:', err);
@@ -304,17 +265,17 @@ export default function UserDashboardPage() {
     let cancelled = false;
     Promise.all([
       fetchUserTickets(user.uid),
+      fetchUserPaymentTransactions(user.uid).catch(() => [] as PaymentTransactionRecord[]),
       fetchUserNotifications(user.uid),
       fetchUserSupportRequests(user.uid),
-      fetchUserPaymentTransactions(user.uid).catch(() => [] as PaymentTransactionRecord[]),
       fetchUserSessions(user.uid).catch(() => [] as UserSessionRecord[]),
     ])
-      .then(([t, n, s, ptx, sess]) => {
+      .then(([t, ptx, n, s, sess]) => {
         if (cancelled) return;
         setTickets(t);
+        setPaymentTxs(ptx);
         setNotifications(n);
         setSupportRequests(s);
-        setPaymentTransactions(ptx);
         setSessions(sess);
       })
       .catch((err) => {
@@ -324,102 +285,6 @@ export default function UserDashboardPage() {
       cancelled = true;
     };
   }, [authReady, user, isEmailVerified]);
-
-  const handleVerifyPaymentStatus = useCallback(
-    async (orderId?: string) => {
-      if (!user) return;
-      if (!isOnline) {
-        setFeedback({
-          type: 'err',
-          text: 'You are currently offline. Reconnect to the internet to verify payment status with Youpi PG.',
-        });
-        return;
-      }
-      setReconcilingOrderId(orderId || 'ALL');
-      setFeedback(null);
-      try {
-        const token = await user.getIdToken();
-        const res = await fetch('/api/youpi-pg/reconcile', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify(orderId ? { orderId } : { sweepAllPending: true }),
-          signal: AbortSignal.timeout(12000),
-        });
-        const data = (await res.json()) as {
-          results?: Array<{
-            orderId: string;
-            drawId: string;
-            newStatus: PaymentLifecycleStatus;
-            needsTicketIssuance: boolean;
-            youpiPaymentId?: string;
-            utrNumber?: string;
-            paymentMethod?: string;
-            amountPaid?: number;
-            currency: string;
-            quantity: number;
-            message: string;
-          }>;
-          error?: string;
-        };
-        if (!res.ok) {
-          throw new Error(data.error || 'Unable to verify payment status.');
-        }
-
-        const results = data.results || [];
-        let issuedCount = 0;
-        for (const item of results) {
-          const paymentRef = item.utrNumber || item.youpiPaymentId || item.orderId;
-          if (item.newStatus === 'PAYMENT_SUCCESSFUL' && item.needsTicketIssuance) {
-            await enterDemonstrationDraw(
-              user.uid,
-              item.drawId,
-              publicUser?.displayName || user.displayName || 'Participant',
-              {
-                method: item.paymentMethod || 'YOUPI_UPI',
-                ref: paymentRef,
-                amount: item.amountPaid ?? 0,
-                currency: item.currency || 'INR',
-                youpiOrderId: item.orderId,
-                youpiPaymentId: item.youpiPaymentId || paymentRef,
-                utrNumber: item.utrNumber,
-              },
-              item.quantity || 1,
-            );
-            issuedCount += item.quantity || 1;
-          }
-        }
-
-        await Promise.all([loadDashboardData(), refreshPlatformData()]);
-        if (issuedCount > 0) {
-          setFeedback({
-            type: 'ok',
-            text: `Verified payment with Youpi PG and safely issued ${issuedCount} ticket(s) without charging you again.`,
-          });
-        } else if (results.length > 0) {
-          setFeedback({
-            type: results[0].newStatus === 'PAYMENT_FAILED' ? 'err' : 'ok',
-            text: results[0].message,
-          });
-        } else {
-          setFeedback({
-            type: 'ok',
-            text: 'All transactions are already up to date.',
-          });
-        }
-      } catch (err) {
-        setFeedback({
-          type: 'err',
-          text: err instanceof Error ? err.message : 'Unable to reconcile transaction status.',
-        });
-      } finally {
-        setReconcilingOrderId(null);
-      }
-    },
-    [user, isOnline, publicUser, loadDashboardData, refreshPlatformData],
-  );
 
   const filteredTickets = useMemo(() => {
     const q = ticketQuery.trim().toLowerCase();
@@ -468,6 +333,87 @@ export default function UserDashboardPage() {
     }
     setFeedback(null);
     setCheckoutDraw(draw);
+  };
+
+  const handleSyncAndIssueOrder = async (tx: PaymentTransactionRecord) => {
+    if (!user || syncingOrderId) return;
+    if (!isOnline) {
+      setFeedback({
+        type: 'err',
+        text: 'Internet connection is offline. Reconnect before syncing payment status.',
+      });
+      return;
+    }
+    setSyncingOrderId(tx.orderId);
+    setFeedback(null);
+    try {
+      const token = await user.getIdToken();
+      const recRes = await fetch('/api/payments/reconcile', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ orderId: tx.orderId }),
+        cache: 'no-store',
+      });
+      const recData = (await recRes.json().catch(() => ({}))) as {
+        error?: string;
+        status?: string;
+        alreadyIssued?: boolean;
+        authorizedForIssuance?: boolean;
+        needsTicketIssuance?: boolean;
+        failureReason?: string;
+        utrNumber?: string;
+      };
+      if (!recRes.ok) {
+        throw new Error(recData.error || 'Unable to sync order status.');
+      }
+      if (recData.alreadyIssued) {
+        await loadDashboardData();
+        setFeedback({ type: 'ok', text: `Tickets for order ${tx.orderId} are already issued.` });
+        return;
+      }
+      if (recData.authorizedForIssuance && recData.needsTicketIssuance) {
+        const res = await enterDemonstrationDraw(
+          user.uid,
+          tx.drawId,
+          publicUser?.displayName || user.displayName || 'Participant',
+          {
+            method: tx.gatewayMode || 'UPI_GATEWAY',
+            ref: recData.utrNumber || tx.utrNumber || tx.orderId,
+            amount: tx.amount,
+            currency: tx.currency,
+            orderId: tx.orderId,
+            utrNumber: recData.utrNumber || tx.utrNumber,
+            bearerToken: token,
+          },
+          tx.quantity,
+        );
+        setSelectedTicket(res.ticket);
+        await Promise.all([loadDashboardData(), refreshPlatformData()]);
+        setFeedback({
+          type: 'ok',
+          text: `Payment confirmed! Issued ${res.tickets.length} ticket(s) for ${tx.drawName}.`,
+        });
+        return;
+      }
+      await loadDashboardData();
+      setFeedback({
+        type: recData.status === 'PAYMENT_FAILED' ? 'err' : 'ok',
+        text:
+          recData.status === 'PAYMENT_FAILED'
+            ? recData.failureReason || `Order ${tx.orderId} failed or expired.`
+            : `Order ${tx.orderId} status: ${recData.status || tx.status}.`,
+      });
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to sync payment order.',
+      });
+    } finally {
+      setSyncingOrderId(null);
+    }
   };
 
   const handlePhotoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -980,40 +926,51 @@ export default function UserDashboardPage() {
                   <div>
                     <p className="font-semibold text-amber-100">Internet Connection Lost</p>
                     <p className="mt-0.5">
-                      Offline mode active. Any pending Youpi PG UPI order will stay safe until your
-                      connection returns.
+                      Offline mode active. Reconnect to the internet before purchasing new draw
+                      tickets.
                     </p>
                   </div>
                 </div>
               )}
 
-              {paymentTransactions.some(
-                (t) =>
-                  t.status === 'PAYMENT_PENDING' ||
-                  t.status === 'PAYMENT_PROCESSING' ||
-                  (t.status === 'PAYMENT_SUCCESSFUL' && !t.ticketsIssued),
+              {/* Recovery Banner for Paid/Processing Orders Not Yet Issued */}
+              {paymentTxs.some(
+                (tx) =>
+                  !tx.ticketsIssued &&
+                  (tx.status === 'PAYMENT_SUCCESSFUL' || tx.status === 'PAYMENT_PROCESSING'),
               ) && (
-                <div className="flex flex-col items-start justify-between gap-3 rounded-2xl border border-[#d4af37]/50 bg-[#d4af37]/10 p-4 sm:flex-row sm:items-center">
-                  <div className="text-xs">
-                    <p className="font-semibold text-[#f8e59d]">
-                      Pending Payment Verification Detected
-                    </p>
-                    <p className="mt-0.5 text-[#d4d0c8]">
-                      You have an unresolved or UTR-submitted payment order. Check its verification
-                      status with Youpi PG before making a new purchase.
-                    </p>
+                <div className="rounded-2xl border border-emerald-500/45 bg-emerald-950/30 p-4 text-xs text-emerald-100">
+                  <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+                    <div>
+                      <p className="font-semibold text-emerald-300">
+                        Payment Sync &amp; Ticket Recovery Available
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-emerald-100/85">
+                        You have a verified or processing payment order waiting to issue tickets.
+                        Click to sync or generate your tickets cleanly.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target =
+                          paymentTxs.find(
+                            (tx) => !tx.ticketsIssued && tx.status === 'PAYMENT_SUCCESSFUL',
+                          ) ||
+                          paymentTxs.find(
+                            (tx) => !tx.ticketsIssued && tx.status === 'PAYMENT_PROCESSING',
+                          );
+                        if (target) void handleSyncAndIssueOrder(target);
+                      }}
+                      disabled={syncingOrderId !== null}
+                      className="gold-cta-btn inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-55"
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${syncingOrderId ? 'animate-spin' : ''}`}
+                      />
+                      <span>{syncingOrderId ? 'Syncing...' : 'Sync & Issue Tickets'}</span>
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    disabled={reconcilingOrderId !== null || !isOnline}
-                    onClick={() => handleVerifyPaymentStatus()}
-                    className="gold-cta-btn inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-60"
-                  >
-                    <RefreshCw
-                      className={`h-3.5 w-3.5 ${reconcilingOrderId ? 'animate-spin' : ''}`}
-                    />
-                    <span>Verify Pending Payments</span>
-                  </button>
                 </div>
               )}
 
@@ -1248,6 +1205,123 @@ export default function UserDashboardPage() {
                 </section>
               )}
 
+              {/* 2B. PAYMENTS & REFUNDS */}
+              {activeTab === 'payments' && (
+                <section className="gold-border-surface rounded-2xl p-4 sm:p-6">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h2 className="font-display text-xl font-bold text-[#f3f1eb]">
+                        Payments &amp; Refund History
+                      </h2>
+                      <p className="text-xs text-[#a8a49c]">
+                        Track UPI order verification, UTR confirmation, ticket issuance, and any
+                        refunds.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={loadingData}
+                      onClick={() => void loadDashboardData()}
+                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#d4af37]/40 bg-[#d4af37]/10 px-3.5 py-1.5 text-xs font-semibold text-[#f3d27a]"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${loadingData ? 'animate-spin' : ''}`} />
+                      <span>Refresh</span>
+                    </button>
+                  </div>
+
+                  {paymentTxs.length === 0 ? (
+                    <p className="mt-6 text-sm text-[#a8a49c]">
+                      No paid payment orders recorded for your account yet.
+                    </p>
+                  ) : (
+                    <div className="mt-5 space-y-3">
+                      {paymentTxs.map((tx) => (
+                        <div
+                          key={tx.orderId}
+                          className="rounded-xl border border-white/10 bg-black/45 p-4 text-xs"
+                        >
+                          <div className="flex flex-wrap items-start justify-between gap-2">
+                            <div>
+                              <p className="font-mono-tabular font-bold text-[#f3d27a]">
+                                {tx.orderId}
+                              </p>
+                              <p className="mt-0.5 font-medium text-[#f3f1eb]">
+                                {tx.drawName} · {tx.quantity} Ticket{tx.quantity > 1 ? 's' : ''}
+                              </p>
+                            </div>
+                            <div className="text-right">
+                              <p className="font-mono-tabular text-sm font-bold text-emerald-300">
+                                {formatTicketPrice(tx.amount, tx.currency)}
+                              </p>
+                              <span
+                                className={`mt-1 inline-block rounded px-2 py-0.5 text-[10px] font-bold ${
+                                  tx.status === 'PAYMENT_SUCCESSFUL'
+                                    ? 'border border-emerald-500/40 bg-emerald-950/40 text-emerald-300'
+                                    : tx.status.startsWith('REFUND_')
+                                      ? 'border border-sky-500/40 bg-sky-950/40 text-sky-200'
+                                      : tx.status === 'PAYMENT_FAILED'
+                                        ? 'border border-red-500/40 bg-red-950/40 text-red-200'
+                                        : 'border border-amber-500/40 bg-amber-950/40 text-amber-200'
+                                }`}
+                              >
+                                {tx.status}
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-2.5 text-[11px] text-[#a8a49c]">
+                            <div className="space-y-0.5">
+                              {tx.utrNumber && (
+                                <p className="font-mono-tabular">UTR: {tx.utrNumber}</p>
+                              )}
+                              {tx.ticketsIssued && tx.issuedTicketIds && (
+                                <p className="font-mono-tabular text-emerald-300">
+                                  Tickets Issued: {tx.issuedTicketIds.join(', ')}
+                                </p>
+                              )}
+                              {tx.refundId && (
+                                <p className="font-mono-tabular text-sky-300">
+                                  Refund {tx.refundId} ·{' '}
+                                  {formatTicketPrice(tx.refundAmount, tx.currency)} (
+                                  {tx.refundStatus || tx.status})
+                                  {tx.refundUtr ? ` · Refund UTR: ${tx.refundUtr}` : ''}
+                                </p>
+                              )}
+                              {tx.failureReason && (
+                                <p className="text-red-300">{tx.failureReason}</p>
+                              )}
+                            </div>
+
+                            {!tx.ticketsIssued &&
+                              (tx.status === 'PAYMENT_PENDING' ||
+                                tx.status === 'PAYMENT_PROCESSING' ||
+                                tx.status === 'PAYMENT_SUCCESSFUL') && (
+                                <button
+                                  type="button"
+                                  disabled={syncingOrderId === tx.orderId}
+                                  onClick={() => void handleSyncAndIssueOrder(tx)}
+                                  className="gold-cta-btn inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+                                >
+                                  <RefreshCw
+                                    className={`h-3 w-3 ${
+                                      syncingOrderId === tx.orderId ? 'animate-spin' : ''
+                                    }`}
+                                  />
+                                  <span>
+                                    {tx.status === 'PAYMENT_SUCCESSFUL'
+                                      ? 'Issue Tickets Now'
+                                      : 'Sync Payment'}
+                                  </span>
+                                </button>
+                              )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              )}
+
               {/* 3. AVAILABLE DRAWS */}
               {activeTab === 'draws' && (
                 <section className="grid grid-cols-1 gap-5 md:grid-cols-2">
@@ -1319,7 +1393,7 @@ export default function UserDashboardPage() {
                               {d.status === 'ACTIVE' && remaining > 0
                                 ? reachedUserMax
                                   ? 'Maximum 10 tickets per user reached'
-                                  : `Booking Open · Up to ${10 - userDrawTicketCount} more ticket(s) allowed`
+                                  : `Booking Open · 1–10 tickets per purchase (${10 - userDrawTicketCount} left)`
                                 : `Status: ${d.status}`}
                             </p>
                           </div>
@@ -1352,8 +1426,8 @@ export default function UserDashboardPage() {
                                 <Ticket className="h-4 w-4" />
                                 <span>
                                   {userDrawTicketCount > 0
-                                    ? `Buy More Tickets (${userDrawTicketCount}/10 owned)`
-                                    : `Buy Ticket · ${formatTicketPrice(d.ticketPrice, d.currency)}`}
+                                    ? `Buy Tickets (${userDrawTicketCount}/10 owned)`
+                                    : `Buy Tickets · ${formatTicketPrice(d.ticketPrice, d.currency)}`}
                                 </span>
                               </button>
                             ) : (
@@ -1369,128 +1443,9 @@ export default function UserDashboardPage() {
                 </section>
               )}
 
-              {/* 4. TRANSACTIONS & PARTICIPATION HISTORY */}
+              {/* 4. PARTICIPATION HISTORY */}
               {activeTab === 'history' && (
                 <section className="space-y-6">
-                  <div className="gold-border-surface rounded-2xl p-4 sm:p-6">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div>
-                        <h2 className="font-display text-xl font-bold text-[#f3f1eb]">
-                          Payment &amp; Refund Transactions
-                        </h2>
-                        <p className="mt-1 text-xs text-[#a8a49c]">
-                          Complete transaction audit ledger with disconnection recovery and refund
-                          status tracking.
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        disabled={reconcilingOrderId !== null || !isOnline}
-                        onClick={() => handleVerifyPaymentStatus()}
-                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-[#d4af37]/45 bg-[#d4af37]/10 px-3.5 py-2 text-xs font-semibold text-[#f3d27a] hover:bg-[#d4af37]/20 disabled:opacity-50"
-                      >
-                        <RefreshCw
-                          className={`h-3.5 w-3.5 ${reconcilingOrderId === 'ALL' ? 'animate-spin' : ''}`}
-                        />
-                        <span>Sync Pending Payments</span>
-                      </button>
-                    </div>
-
-                    {paymentTransactions.length === 0 ? (
-                      <p className="mt-4 py-6 text-center text-xs text-[#a8a49c]">
-                        No Youpi PG UPI transactions recorded yet.
-                      </p>
-                    ) : (
-                      <div className="mt-4 space-y-3">
-                        {paymentTransactions.map((tx) => {
-                          const canVerify =
-                            tx.status === 'PAYMENT_PENDING' ||
-                            tx.status === 'PAYMENT_PROCESSING' ||
-                            tx.status === 'REFUND_INITIATED' ||
-                            tx.status === 'REFUND_PROCESSING' ||
-                            (tx.status === 'PAYMENT_SUCCESSFUL' && !tx.ticketsIssued);
-                          const matchedDraw = draws.find((d) => d.drawId === tx.drawId);
-                          return (
-                            <div
-                              key={tx.orderId}
-                              className="rounded-xl border border-white/10 bg-black/45 p-4 text-xs"
-                            >
-                              <div className="flex flex-wrap items-start justify-between gap-2">
-                                <div>
-                                  <p className="font-semibold text-[#f3f1eb]">
-                                    {tx.drawName} · {tx.quantity} Ticket
-                                    {tx.quantity > 1 ? 's' : ''}
-                                  </p>
-                                  <p className="font-mono-tabular mt-0.5 text-[11px] text-[#a8a49c]">
-                                    Order: {tx.orderId}
-                                    {tx.utrNumber ? ` · UTR: ${tx.utrNumber}` : ''}
-                                    {tx.upiApp ? ` · ${tx.upiApp}` : ''}
-                                    {tx.youpiPaymentId ? ` · Pay ID: ${tx.youpiPaymentId}` : ''}
-                                  </p>
-                                </div>
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span className="font-mono-tabular font-bold text-[#f3d27a]">
-                                    {formatTicketPrice(tx.amount, tx.currency)}
-                                  </span>
-                                  <span
-                                    className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold ${getPaymentStatusBadgeClass(tx.status)}`}
-                                  >
-                                    {formatPaymentStatusLabel(tx.status)}
-                                  </span>
-                                </div>
-                              </div>
-
-                              {tx.failureReason && (
-                                <p className="mt-2 text-[11px] text-red-200">
-                                  Details: {tx.failureReason}
-                                </p>
-                              )}
-                              {tx.refundId && (
-                                <p className="mt-2 text-[11px] text-sky-200">
-                                  Refund ID: <span className="font-mono-tabular">{tx.refundId}</span>{' '}
-                                  · Amount:{' '}
-                                  {formatTicketPrice(tx.refundAmount || tx.amount, tx.currency)}
-                                  {tx.refundReason ? ` · ${tx.refundReason}` : ''}
-                                </p>
-                              )}
-                              {tx.escalatedToAdmin && (
-                                <p className="mt-2 text-[11px] text-amber-200">
-                                  Pending beyond 15 minutes — escalated to BLACK GOLD Admin review.
-                                </p>
-                              )}
-
-                              <div className="mt-3 flex flex-wrap items-center gap-2">
-                                {canVerify && (
-                                  <button
-                                    type="button"
-                                    disabled={reconcilingOrderId !== null || !isOnline}
-                                    onClick={() => handleVerifyPaymentStatus(tx.orderId)}
-                                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#d4af37]/45 bg-[#d4af37]/15 px-3 py-1.5 text-[11px] font-semibold text-[#f3d27a] hover:bg-[#d4af37]/25 disabled:opacity-50"
-                                  >
-                                    <RefreshCw
-                                      className={`h-3 w-3 ${reconcilingOrderId === tx.orderId ? 'animate-spin' : ''}`}
-                                    />
-                                    <span>Verify Payment Status</span>
-                                  </button>
-                                )}
-                                {tx.status === 'PAYMENT_FAILED' && matchedDraw && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleOpenBuyCheckout(matchedDraw)}
-                                    className="inline-flex items-center gap-1.5 rounded-lg border border-white/20 bg-white/5 px-3 py-1.5 text-[11px] font-semibold text-[#f3f1eb] hover:bg-white/10"
-                                  >
-                                    <CreditCard className="h-3 w-3 text-[#d4af37]" />
-                                    <span>Safe Retry Purchase</span>
-                                  </button>
-                                )}
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-
                   <div className="gold-border-surface rounded-2xl p-4 sm:p-6">
                     <h2 className="font-display text-xl font-bold text-[#f3f1eb]">
                       Ticket Participation History

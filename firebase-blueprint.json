@@ -122,10 +122,9 @@
         "currency": { "type": "string", "maxLength": 10 },
         "paymentMethod": { "type": "string", "maxLength": 40 },
         "paymentRef": { "type": "string", "maxLength": 80 },
-        "paymentStatus": { "type": "string", "enum": ["PAID", "FREE"] },
-        "youpiOrderId": { "type": "string", "maxLength": 80 },
-        "youpiPaymentId": { "type": "string", "maxLength": 80 },
+        "paymentOrderId": { "type": "string", "maxLength": 128 },
         "utrNumber": { "type": "string", "maxLength": 40 },
+        "paymentStatus": { "type": "string", "enum": ["PAID", "FREE"] },
         "entryDate": { "type": "string", "format": "date-time" }
       },
       "required": ["ticketId", "userId", "drawId", "drawName", "displayName", "ticketStatus", "resultStatus", "qrPayload", "entryDate"]
@@ -182,11 +181,56 @@
         "footerNote": { "type": "string", "maxLength": 400 },
         "contactEmail": { "type": "string", "maxLength": 160 },
         "contactPhone": { "type": "string", "maxLength": 60 },
-        "youpiPayeeVpa": { "type": "string", "maxLength": 160 },
-        "youpiPayeeName": { "type": "string", "maxLength": 80 },
+        "merchantUpiVpa": { "type": "string", "maxLength": 100 },
+        "merchantPayeeName": { "type": "string", "maxLength": 60 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["siteName", "tagline", "heroHeadline", "heroSubheadline", "updatedAt"]
+    },
+    "PaymentTransaction": {
+      "title": "PaymentTransaction",
+      "description": "Idempotent UPI/gateway payment order, UTR verification, ticket issuance lock, and refund ledger.",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "maxLength": 80 },
+        "drawId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "drawName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "quantity": { "type": "number", "minimum": 1, "maximum": 10 },
+        "unitPrice": { "type": "number" },
+        "amount": { "type": "number" },
+        "currency": { "type": "string", "maxLength": 10 },
+        "status": {
+          "type": "string",
+          "enum": ["PAYMENT_PENDING", "PAYMENT_PROCESSING", "PAYMENT_SUCCESSFUL", "PAYMENT_FAILED", "REFUND_INITIATED", "REFUND_COMPLETED", "REFUND_FAILED"]
+        },
+        "gatewayMode": { "type": "string", "maxLength": 60 },
+        "gatewayOrderId": { "type": "string", "maxLength": 128 },
+        "gatewayPaymentId": { "type": "string", "maxLength": 128 },
+        "utrNumber": { "type": "string", "maxLength": 40 },
+        "upiApp": { "type": "string", "maxLength": 40 },
+        "paymentSignature": { "type": "string", "minLength": 16, "maxLength": 256 },
+        "gatewayVerifiedSig": { "type": "string", "maxLength": 256 },
+        "ticketsIssued": { "type": "boolean" },
+        "issuedTicketIds": { "type": "array", "maxItems": 10, "items": { "type": "string" } },
+        "escalatedToAdmin": { "type": "boolean" },
+        "failureReason": { "type": "string", "maxLength": 300 },
+        "verifiedByAdmin": { "type": "string", "maxLength": 200 },
+        "refundId": { "type": "string", "maxLength": 128 },
+        "refundAmount": { "type": "number" },
+        "refundStatus": { "type": "string", "maxLength": 60 },
+        "refundReason": { "type": "string", "maxLength": 300 },
+        "refundUtr": { "type": "string", "maxLength": 80 },
+        "refundedByAdmin": { "type": "string", "maxLength": 200 },
+        "expiresAtMs": { "type": "number" },
+        "createdAtIso": { "type": "string", "maxLength": 60 },
+        "updatedAtIso": { "type": "string", "maxLength": 60 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orderId", "userId", "drawId", "drawName", "quantity", "unitPrice", "amount", "currency", "status", "paymentSignature", "ticketsIssued", "expiresAtMs", "createdAtIso", "updatedAtIso", "createdAt", "updatedAt"]
     },
     "AdminLog": {
       "title": "AdminLog",
@@ -245,56 +289,6 @@
       },
       "required": ["hash", "salt", "updatedBy", "updatedAt"]
     },
-    "PaymentTransaction": {
-      "title": "PaymentTransaction",
-      "description": "Idempotent server-verified payment and refund lifecycle record per order.",
-      "type": "object",
-      "properties": {
-        "orderId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "userEmail": { "type": "string", "maxLength": 200 },
-        "displayName": { "type": "string", "maxLength": 80 },
-        "drawId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "drawName": { "type": "string", "minLength": 1, "maxLength": 140 },
-        "quantity": { "type": "number", "minimum": 1, "maximum": 10 },
-        "unitPrice": { "type": "number" },
-        "amount": { "type": "number" },
-        "currency": { "type": "string", "maxLength": 10 },
-        "status": {
-          "type": "string",
-          "enum": [
-            "PAYMENT_PENDING",
-            "PAYMENT_PROCESSING",
-            "PAYMENT_SUCCESSFUL",
-            "PAYMENT_FAILED",
-            "REFUND_INITIATED",
-            "REFUND_PROCESSING",
-            "REFUND_COMPLETED",
-            "REFUND_FAILED"
-          ]
-        },
-        "gateway": { "type": "string", "enum": ["YOUPI_PG", "FREE"] },
-        "paymentMethod": { "type": "string", "maxLength": 40 },
-        "youpiPaymentId": { "type": "string", "maxLength": 80 },
-        "utrNumber": { "type": "string", "maxLength": 40 },
-        "upiApp": { "type": "string", "maxLength": 40 },
-        "checkoutUrl": { "type": "string", "maxLength": 500 },
-        "ticketsIssued": { "type": "boolean" },
-        "issuedTicketIds": { "type": "array", "maxItems": 10, "items": { "type": "string" } },
-        "failureReason": { "type": "string", "maxLength": 400 },
-        "refundId": { "type": "string", "maxLength": 80 },
-        "refundAmount": { "type": "number" },
-        "refundReason": { "type": "string", "maxLength": 300 },
-        "refundStatus": { "type": "string", "enum": ["NONE", "INITIATED", "PROCESSING", "COMPLETED", "FAILED"] },
-        "reconcileAttempts": { "type": "number" },
-        "escalatedToAdmin": { "type": "boolean" },
-        "lastReconciledAt": { "type": "string", "format": "date-time" },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["orderId", "idempotencyKey", "userId", "drawId", "drawName", "quantity", "unitPrice", "amount", "currency", "status", "gateway", "ticketsIssued", "createdAt", "updatedAt"]
-    },
     "UserSession": {
       "title": "UserSession",
       "description": "Multi-device session record allowing active device listing and remote revocation.",
@@ -345,10 +339,6 @@
       "schema": { "$ref": "#/entities/Ticket" },
       "description": "Generated draw tickets."
     },
-    "/paymentTransactions/{orderId}": {
-      "schema": { "$ref": "#/entities/PaymentTransaction" },
-      "description": "Server-verified Youpi PG UPI payment, UTR verification, reconciliation, and refund tracking records."
-    },
     "/demonstrationWinners/{winnerId}": {
       "schema": { "$ref": "#/entities/DemonstrationWinner" },
       "description": "Published 1st, 2nd, and 3rd winner announcements."
@@ -372,6 +362,10 @@
     "/counters/{counterId}": {
       "schema": { "$ref": "#/entities/TicketCounter" },
       "description": "Atomic sequential counter for ticket generation."
+    },
+    "/paymentTransactions/{orderId}": {
+      "schema": { "$ref": "#/entities/PaymentTransaction" },
+      "description": "UPI & payment gateway transactions ledger with UTR anti-reuse, verification proof, and refund status."
     }
   }
 }

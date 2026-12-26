@@ -32,23 +32,21 @@ export interface SecurityAlertItem {
   category:
     | 'RATE_LIMIT'
     | 'AUTH_LOCKOUT'
+    | 'CIRCUIT_OPEN'
     | 'WEBHOOK_SIGNATURE'
-    | 'PAYMENT_MISMATCH'
-    | 'CIRCUIT_OPEN';
+    | 'PAYMENT_ANOMALY';
   ip: string;
   summary: string;
 }
 
-export interface WebhookQueueRecord {
+export interface WebhookAuditEvent {
+  id: string;
+  timestampIso: string;
   eventId: string;
-  event: string;
-  orderId?: string;
-  paymentId?: string;
-  refundId?: string;
-  receivedAtIso: string;
-  status: 'PROCESSED' | 'QUEUED_FOR_RECONCILE' | 'FAILED';
-  attempts: number;
-  payloadSummary: string;
+  orderId: string;
+  status: string;
+  verified: boolean;
+  reason?: string;
 }
 
 interface CacheEntry<T> {
@@ -69,16 +67,20 @@ interface EnterpriseState {
   concurrentLogins: number;
   loginSuccessCount: number;
   loginFailureCount: number;
-  paymentAttempts: number;
-  paymentSuccessCount: number;
-  paymentFailureCount: number;
-  refundSuccessCount: number;
-  refundFailureCount: number;
   activeUsers: Map<string, number>; // uid -> lastSeenMs
   routeSamples: RouteMetricSample[];
   errorLogs: SystemErrorLog[];
   securityAlerts: SecurityAlertItem[];
-  webhookEvents: Map<string, WebhookQueueRecord>;
+  webhookEvents: WebhookAuditEvent[];
+  paymentStats: {
+    ordersCreated: number;
+    utrSubmitted: number;
+    paymentsConfirmed: number;
+    paymentsFailed: number;
+    refundsProcessed: number;
+    webhookVerified: number;
+    webhookRejected: number;
+  };
   circuits: Map<string, CircuitRecord>;
   rateBuckets: Map<string, RateBucket>;
   cache: Map<string, CacheEntry<unknown>>;
@@ -101,16 +103,20 @@ function getState(): EnterpriseState {
       concurrentLogins: 0,
       loginSuccessCount: 0,
       loginFailureCount: 0,
-      paymentAttempts: 0,
-      paymentSuccessCount: 0,
-      paymentFailureCount: 0,
-      refundSuccessCount: 0,
-      refundFailureCount: 0,
       activeUsers: new Map(),
       routeSamples: [],
       errorLogs: [],
       securityAlerts: [],
-      webhookEvents: new Map(),
+      webhookEvents: [],
+      paymentStats: {
+        ordersCreated: 0,
+        utrSubmitted: 0,
+        paymentsConfirmed: 0,
+        paymentsFailed: 0,
+        refundsProcessed: 0,
+        webhookVerified: 0,
+        webhookRejected: 0,
+      },
       circuits: new Map(),
       rateBuckets: new Map(),
       cache: new Map(),
@@ -278,7 +284,7 @@ function getCircuit(serviceName: string): CircuitRecord {
 export function getCircuitSnapshot(): Record<string, CircuitRecord> {
   const state = getState();
   const out: Record<string, CircuitRecord> = {};
-  for (const name of ['youpi_pg', 'firestore', 'google_certs']) {
+  for (const name of ['firestore', 'google_certs', 'payment_gateway']) {
     out[name] = { ...getCircuit(name) };
   }
   for (const [k, v] of state.circuits.entries()) {
@@ -474,44 +480,46 @@ export function recordAuthTelemetry(
 }
 
 export function recordPaymentTelemetry(
-  outcome: 'attempt' | 'success' | 'failure' | 'refund_success' | 'refund_failure',
+  event:
+    | 'order_created'
+    | 'utr_submitted'
+    | 'payment_confirmed'
+    | 'payment_failed'
+    | 'refund_processed'
+    | 'webhook_verified'
+    | 'webhook_rejected',
 ): void {
   const state = getState();
-  if (outcome === 'attempt') state.paymentAttempts += 1;
-  if (outcome === 'success') state.paymentSuccessCount += 1;
-  if (outcome === 'failure') state.paymentFailureCount += 1;
-  if (outcome === 'refund_success') state.refundSuccessCount += 1;
-  if (outcome === 'refund_failure') state.refundFailureCount += 1;
+  if (event === 'order_created') state.paymentStats.ordersCreated += 1;
+  else if (event === 'utr_submitted') state.paymentStats.utrSubmitted += 1;
+  else if (event === 'payment_confirmed') state.paymentStats.paymentsConfirmed += 1;
+  else if (event === 'payment_failed') state.paymentStats.paymentsFailed += 1;
+  else if (event === 'refund_processed') state.paymentStats.refundsProcessed += 1;
+  else if (event === 'webhook_verified') state.paymentStats.webhookVerified += 1;
+  else if (event === 'webhook_rejected') state.paymentStats.webhookRejected += 1;
 }
 
-export function recordWebhookEvent(record: WebhookQueueRecord): {
-  duplicate: boolean;
-  record: WebhookQueueRecord;
-} {
+export function recordWebhookAuditEvent(entry: Omit<WebhookAuditEvent, 'id' | 'timestampIso'>): void {
   const state = getState();
-  const existing = state.webhookEvents.get(record.eventId);
-  if (existing && existing.status === 'PROCESSED') {
-    return { duplicate: true, record: existing };
+  state.webhookEvents.unshift({
+    id: `wh-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    timestampIso: new Date().toISOString(),
+    ...entry,
+  });
+  if (state.webhookEvents.length > 50) {
+    state.webhookEvents.length = 50;
   }
-  state.webhookEvents.set(record.eventId, record);
-  if (state.webhookEvents.size > 500) {
-    const oldest = state.webhookEvents.keys().next().value;
-    if (oldest) state.webhookEvents.delete(oldest);
-  }
-  return { duplicate: false, record };
 }
 
 export function getTelemetrySnapshot() {
   const state = getState();
   const now = Date.now();
 
-  // Prune active users older than 5 minutes
   const cutoff = now - 5 * 60 * 1000;
   for (const [uid, ts] of state.activeUsers.entries()) {
     if (ts < cutoff) state.activeUsers.delete(uid);
   }
 
-  // Compute latency percentiles
   const durations = state.routeSamples.map((s) => s.durationMs).sort((a, b) => a - b);
   const avgLatencyMs =
     durations.length > 0
@@ -522,7 +530,6 @@ export function getTelemetrySnapshot() {
   const p99LatencyMs =
     durations.length > 0 ? durations[Math.min(durations.length - 1, Math.floor(durations.length * 0.99))] : 0;
 
-  // CPU % since last sample
   const elapsedMs = Math.max(100, now - state.prevCpuSampleMs);
   const diff = process.cpuUsage(state.prevCpuUsage);
   const cpuTotalMs = (diff.user + diff.system) / 1000;
@@ -560,13 +567,6 @@ export function getTelemetrySnapshot() {
       successfulLogins: state.loginSuccessCount,
       failedLogins: state.loginFailureCount,
     },
-    payments: {
-      attempts: state.paymentAttempts,
-      successful: state.paymentSuccessCount,
-      failed: state.paymentFailureCount,
-      refundSuccess: state.refundSuccessCount,
-      refundFailure: state.refundFailureCount,
-    },
     system: {
       cpuPercent,
       cpuCores: cores,
@@ -582,9 +582,10 @@ export function getTelemetrySnapshot() {
       redisMode: isRedisConfigured() ? 'UPSTASH_REDIS' : 'IN_MEMORY_FALLBACK',
     },
     circuits: getCircuitSnapshot(),
+    payments: { ...state.paymentStats },
+    recentWebhookEvents: state.webhookEvents.slice(0, 20),
     recentRouteSamples: state.routeSamples.slice(-20).reverse(),
     errorLogs: state.errorLogs.slice(0, 30),
     securityAlerts: state.securityAlerts.slice(0, 30),
-    webhookEvents: Array.from(state.webhookEvents.values()).slice(-25).reverse(),
   };
 }

@@ -18,49 +18,6 @@ export type ResultStatus =
   | 'WINNER_3RD'
   | 'NOT_SELECTED';
 
-export type PaymentLifecycleStatus =
-  | 'PAYMENT_PENDING'
-  | 'PAYMENT_PROCESSING'
-  | 'PAYMENT_SUCCESSFUL'
-  | 'PAYMENT_FAILED'
-  | 'REFUND_INITIATED'
-  | 'REFUND_PROCESSING'
-  | 'REFUND_COMPLETED'
-  | 'REFUND_FAILED';
-
-export interface PaymentTransactionRecord {
-  orderId: string;
-  idempotencyKey: string;
-  userId: string;
-  userEmail?: string;
-  displayName?: string;
-  drawId: string;
-  drawName: string;
-  quantity: number;
-  unitPrice: number;
-  amount: number;
-  currency: string;
-  status: PaymentLifecycleStatus;
-  gateway: 'YOUPI_PG' | 'FREE';
-  paymentMethod?: string;
-  youpiPaymentId?: string;
-  utrNumber?: string;
-  upiApp?: string;
-  checkoutUrl?: string;
-  ticketsIssued: boolean;
-  issuedTicketIds?: string[];
-  failureReason?: string;
-  refundId?: string;
-  refundAmount?: number;
-  refundReason?: string;
-  refundStatus?: 'NONE' | 'INITIATED' | 'PROCESSING' | 'COMPLETED' | 'FAILED';
-  reconcileAttempts?: number;
-  escalatedToAdmin?: boolean;
-  lastReconciledAt?: unknown;
-  createdAt?: unknown;
-  updatedAt?: unknown;
-}
-
 export interface UserSessionRecord {
   sessionId: string;
   userId: string;
@@ -133,6 +90,52 @@ export interface DemonstrationDraw {
   updatedAt?: unknown;
 }
 
+export type PaymentLifecycleStatus =
+  | 'PAYMENT_PENDING'
+  | 'PAYMENT_PROCESSING'
+  | 'PAYMENT_SUCCESSFUL'
+  | 'PAYMENT_FAILED'
+  | 'REFUND_INITIATED'
+  | 'REFUND_COMPLETED'
+  | 'REFUND_FAILED';
+
+export interface PaymentTransactionRecord {
+  orderId: string;
+  idempotencyKey?: string;
+  userId: string;
+  displayName: string;
+  drawId: string;
+  drawName: string;
+  quantity: number;
+  unitPrice: number;
+  amount: number;
+  currency: string;
+  status: PaymentLifecycleStatus;
+  gatewayMode?: string;
+  gatewayOrderId?: string;
+  gatewayPaymentId?: string;
+  utrNumber?: string;
+  upiApp?: string;
+  paymentSignature?: string;
+  gatewayVerifiedSig?: string;
+  ticketsIssued: boolean;
+  issuedTicketIds?: string[];
+  escalatedToAdmin?: boolean;
+  failureReason?: string;
+  verifiedByAdmin?: string;
+  refundId?: string;
+  refundAmount?: number;
+  refundStatus?: string;
+  refundReason?: string;
+  refundUtr?: string;
+  refundedByAdmin?: string;
+  expiresAtMs?: number;
+  createdAtIso: string;
+  updatedAtIso: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
 export interface TicketRecord {
   ticketId: string;
   userId: string;
@@ -146,10 +149,9 @@ export interface TicketRecord {
   currency?: string;
   paymentMethod?: string;
   paymentRef?: string;
-  paymentStatus?: 'PAID' | 'FREE';
-  youpiOrderId?: string;
-  youpiPaymentId?: string;
+  paymentOrderId?: string;
   utrNumber?: string;
+  paymentStatus?: 'PAID' | 'FREE';
   entryDate?: unknown;
 }
 
@@ -217,9 +219,9 @@ export interface WebsiteSettings {
   seoTitle: string;
   seoDescription: string;
   themeAccent: string;
-  youpiPayeeVpa?: string;
-  youpiPayeeName?: string;
   socialLinks: SocialLinkItem[];
+  merchantUpiVpa?: string;
+  merchantPayeeName?: string;
   updatedAt?: unknown;
 }
 

@@ -24,6 +24,11 @@ import {
   PREVIEW_DRAWS,
   PREVIEW_WINNERS,
 } from './default-cms';
+import {
+  isValidUpiVpa,
+  MAX_TICKETS_PER_USER_PER_DRAW,
+  normalizeUtrNumber,
+} from './payment-shared';
 import type {
   AdminLog,
   AdminUserRecord,
@@ -495,9 +500,9 @@ export interface TicketPaymentInput {
   ref: string;
   amount: number;
   currency: string;
-  youpiOrderId?: string;
-  youpiPaymentId?: string;
+  orderId?: string;
   utrNumber?: string;
+  bearerToken?: string;
 }
 
 export async function enterDemonstrationDraw(
@@ -513,16 +518,64 @@ export async function enterDemonstrationDraw(
 }> {
   const safeDisplayName = (displayName || 'Participant').trim().slice(0, 80);
   const safeQty = Number.isFinite(quantity) ? Math.floor(quantity) : 1;
-  if (safeQty < 1 || safeQty > 10) {
-    throw new Error('You can purchase between 1 and 10 tickets per transaction.');
+  if (safeQty < 1 || safeQty > MAX_TICKETS_PER_USER_PER_DRAW) {
+    throw new Error(`Select between 1 and ${MAX_TICKETS_PER_USER_PER_DRAW} tickets per purchase.`);
   }
 
   const drawRef = doc(db, 'demonstrationDraws', drawId);
   const entryId = `${drawId}_${uid}`;
   const entryRef = doc(db, 'demonstrationEntries', entryId);
   const counterRef = doc(db, 'counters', 'tickets');
-  const orderIdForTx = payment?.youpiOrderId?.trim().slice(0, 128) || '';
-  const txRef = orderIdForTx ? doc(db, 'paymentTransactions', orderIdForTx) : null;
+
+  const preDrawSnap = await getDoc(drawRef);
+  if (!preDrawSnap.exists()) {
+    throw new Error('Draw not found. Ask an Admin to initialize live draws.');
+  }
+  const preDraw = preDrawSnap.data() as DemonstrationDraw;
+  const preUnitPrice = typeof preDraw.ticketPrice === 'number' ? preDraw.ticketPrice : 0;
+
+  let reconciledAuthorized = preUnitPrice === 0;
+  let reconciledUtr = normalizeUtrNumber(payment?.utrNumber);
+  const orderId = (payment?.orderId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+
+  if (preUnitPrice > 0) {
+    if (!orderId || !payment?.bearerToken) {
+      throw new Error('Verified payment order and session token are required for paid tickets.');
+    }
+    const reconcileRes = await fetch('/api/payments/reconcile', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${payment.bearerToken}`,
+      },
+      body: JSON.stringify({ orderId }),
+      cache: 'no-store',
+    });
+    const reconcileData = (await reconcileRes.json().catch(() => ({}))) as {
+      error?: string;
+      alreadyIssued?: boolean;
+      authorizedForIssuance?: boolean;
+      needsTicketIssuance?: boolean;
+      utrNumber?: string;
+    };
+    if (!reconcileRes.ok) {
+      throw new Error(reconcileData.error || 'Payment verification failed. Please sync order status.');
+    }
+    if (reconcileData.alreadyIssued) {
+      throw new Error('Tickets for this payment order have already been issued to your Dashboard.');
+    }
+    if (!reconcileData.authorizedForIssuance || !reconcileData.needsTicketIssuance) {
+      throw new Error(
+        'Payment is not confirmed yet. Complete payment and wait for webhook or admin approval before issuing tickets.',
+      );
+    }
+    reconciledAuthorized = true;
+    if (typeof reconcileData.utrNumber === 'string' && reconcileData.utrNumber) {
+      reconciledUtr = normalizeUtrNumber(reconcileData.utrNumber);
+    }
+  }
+
+  const txRef = orderId ? doc(db, 'paymentTransactions', orderId) : null;
 
   try {
     const outcome = await runTransaction(db, async (tx) => {
@@ -533,32 +586,6 @@ export async function enterDemonstrationDraw(
         txRef ? tx.get(txRef) : Promise.resolve(null),
       ]);
 
-      // Idempotency guard: if tickets were already issued for this YouPI PG order, do NOT duplicate!
-      if (paymentTxSnap && paymentTxSnap.exists()) {
-        const existingTx = paymentTxSnap.data() as PaymentTransactionRecord;
-        if (
-          existingTx.ticketsIssued &&
-          Array.isArray(existingTx.issuedTicketIds) &&
-          existingTx.issuedTicketIds.length > 0
-        ) {
-          const restoredTickets = await Promise.all(
-            existingTx.issuedTicketIds.map(async (tid) => {
-              const tSnap = await tx.get(doc(db, 'tickets', tid));
-              return tSnap.exists() ? (tSnap.data() as TicketRecord) : null;
-            }),
-          );
-          const validRestored = restoredTickets.filter((t): t is TicketRecord => Boolean(t));
-          if (validRestored.length > 0) {
-            return {
-              ticket: validRestored[0],
-              tickets: validRestored,
-              drawClosedAutomatically: false,
-              idempotentReplay: true,
-            };
-          }
-        }
-      }
-
       if (!drawSnap.exists()) {
         throw new Error('Draw not found. Ask an Admin to initialize live draws.');
       }
@@ -567,12 +594,12 @@ export async function enterDemonstrationDraw(
         ? Math.max(1, Number(existingEntrySnap.data().ticketCount || 1))
         : 0;
 
-      if (prevUserCount >= 10) {
-        throw new Error('Maximum 10 tickets per user allowed for a single draw.');
+      if (prevUserCount >= MAX_TICKETS_PER_USER_PER_DRAW) {
+        throw new Error(`Maximum ${MAX_TICKETS_PER_USER_PER_DRAW} tickets per user allowed for a single draw.`);
       }
-      if (prevUserCount + safeQty > 10) {
+      if (prevUserCount + safeQty > MAX_TICKETS_PER_USER_PER_DRAW) {
         throw new Error(
-          `Maximum 10 tickets per user allowed for a single draw. You can buy up to ${10 - prevUserCount} more ticket(s).`,
+          `You already hold ${prevUserCount} ticket(s) in this draw. You can buy at most ${MAX_TICKETS_PER_USER_PER_DRAW - prevUserCount} more.`,
         );
       }
 
@@ -581,21 +608,46 @@ export async function enterDemonstrationDraw(
         throw new Error(`This draw is currently ${draw.status} and not accepting entries.`);
       }
       if (draw.currentEntries + safeQty > draw.maxEntries) {
-        const slotsLeft = Math.max(0, draw.maxEntries - draw.currentEntries);
+        const remaining = Math.max(0, draw.maxEntries - draw.currentEntries);
         throw new Error(
-          slotsLeft === 0
+          remaining === 0
             ? 'This draw has reached its maximum ticket capacity.'
-            : `Only ${slotsLeft} ticket slot(s) remaining in this draw.`,
+            : `Only ${remaining} ticket slot(s) remaining in this draw.`,
         );
       }
 
-      const expectedPrice = typeof draw.ticketPrice === 'number' ? draw.ticketPrice : 0;
+      const expectedUnitPrice = typeof draw.ticketPrice === 'number' ? draw.ticketPrice : 0;
+      const expectedTotal = Math.round(expectedUnitPrice * safeQty * 100) / 100;
       const expectedCurrency = draw.currency || 'INR';
       const paidAmount = typeof payment?.amount === 'number' ? payment.amount : 0;
-      if (expectedPrice > 0 && paidAmount < expectedPrice * safeQty) {
-        throw new Error(
-          `Full ticket payment of ${expectedCurrency} ${expectedPrice * safeQty} is required for ${safeQty} ticket(s).`,
-        );
+
+      if (expectedUnitPrice > 0) {
+        if (!reconciledAuthorized || !paymentTxSnap || !paymentTxSnap.exists()) {
+          throw new Error('Confirmed payment transaction record is required to issue paid tickets.');
+        }
+        const txData = paymentTxSnap.data() as PaymentTransactionRecord;
+        if (txData.userId !== uid || txData.drawId !== drawId) {
+          throw new Error('Payment order does not match your account or selected draw.');
+        }
+        if (txData.quantity !== safeQty) {
+          throw new Error(
+            `Payment order quantity (${txData.quantity}) does not match requested quantity (${safeQty}).`,
+          );
+        }
+        if (txData.ticketsIssued) {
+          throw new Error('Tickets for this payment order have already been issued.');
+        }
+        if (txData.status !== 'PAYMENT_SUCCESSFUL') {
+          throw new Error(`Payment order status is ${txData.status}, not PAYMENT_SUCCESSFUL.`);
+        }
+        if (Number(txData.amount || 0) < expectedTotal - 0.01 || paidAmount < expectedTotal - 0.01) {
+          throw new Error(
+            `Full payment of ${expectedCurrency} ${expectedTotal} is required for ${safeQty} ticket(s).`,
+          );
+        }
+        if (txData.utrNumber && !reconciledUtr) {
+          reconciledUtr = normalizeUtrNumber(txData.utrNumber);
+        }
       }
 
       const prevCount = counterSnap.exists() ? Number(counterSnap.data().count || 0) : 0;
@@ -623,13 +675,11 @@ export async function enterDemonstrationDraw(
       }
       tx.update(drawRef, drawUpdate);
 
-      const batchTicketIds: string[] = [];
-      const createdTickets: TicketRecord[] = [];
-      const youpiOrderId = payment?.youpiOrderId?.trim().slice(0, 80);
-      const youpiPaymentId = payment?.youpiPaymentId?.trim().slice(0, 80);
-      const utrNumber = payment?.utrNumber?.trim().slice(0, 40);
       const paymentMethod =
-        payment?.method?.trim().slice(0, 40) || (expectedPrice > 0 ? 'YOUPI_UPI' : 'FREE');
+        payment?.method?.trim().slice(0, 40) || (expectedUnitPrice > 0 ? 'UPI_GATEWAY' : 'FREE');
+
+      const createdTickets: TicketRecord[] = [];
+      const batchTicketIds: string[] = [];
 
       for (let i = 1; i <= safeQty; i++) {
         const seqNum = prevCount + i;
@@ -640,17 +690,16 @@ export async function enterDemonstrationDraw(
           platform: 'BLACK_GOLD',
           ticketId,
           drawId,
-          amount: expectedPrice,
+          amount: expectedUnitPrice,
           currency: expectedCurrency,
-          ...(utrNumber ? { utr: utrNumber } : youpiPaymentId ? { ypi: youpiPaymentId } : {}),
+          orderId: orderId || undefined,
           issuedAt: new Date().toISOString(),
         }).slice(0, 400);
 
         const paymentRef =
+          reconciledUtr ||
           payment?.ref?.trim().slice(0, 80) ||
-          utrNumber ||
-          youpiPaymentId ||
-          (expectedPrice > 0 ? `PAY-${ticketId}` : `FREE-${ticketId}`);
+          (orderId ? `${orderId}-${i}`.slice(0, 80) : `FREE-${ticketId}`);
 
         const ticketRecord: TicketRecord = {
           ticketId,
@@ -661,14 +710,13 @@ export async function enterDemonstrationDraw(
           ticketStatus: 'ACTIVE',
           resultStatus: 'PENDING',
           qrPayload,
-          ticketPrice: expectedPrice,
+          ticketPrice: expectedUnitPrice,
           currency: expectedCurrency,
           paymentMethod,
           paymentRef,
-          paymentStatus: expectedPrice > 0 ? 'PAID' : 'FREE',
-          ...(youpiOrderId ? { youpiOrderId } : {}),
-          ...(youpiPaymentId ? { youpiPaymentId } : {}),
-          ...(utrNumber ? { utrNumber } : {}),
+          paymentStatus: expectedUnitPrice > 0 ? 'PAID' : 'FREE',
+          ...(orderId ? { paymentOrderId: orderId } : {}),
+          ...(reconciledUtr ? { utrNumber: reconciledUtr } : {}),
         };
 
         createdTickets.push(ticketRecord);
@@ -679,9 +727,10 @@ export async function enterDemonstrationDraw(
       }
 
       const newUserTotalCount = prevUserCount + safeQty;
+      const anchorTicketId = batchTicketIds[0];
       if (existingEntrySnap.exists()) {
         tx.update(entryRef, {
-          ticketId: batchTicketIds[0],
+          ticketId: anchorTicketId,
           displayName: safeDisplayName,
           ticketCount: newUserTotalCount,
           lastBatchTickets: batchTicketIds,
@@ -692,7 +741,7 @@ export async function enterDemonstrationDraw(
           entryId,
           userId: uid,
           drawId,
-          ticketId: batchTicketIds[0],
+          ticketId: anchorTicketId,
           displayName: safeDisplayName,
           ticketCount: newUserTotalCount,
           lastBatchTickets: batchTicketIds,
@@ -701,15 +750,11 @@ export async function enterDemonstrationDraw(
         });
       }
 
-      if (txRef && paymentTxSnap && paymentTxSnap.exists()) {
+      if (txRef && paymentTxSnap?.exists()) {
         tx.update(txRef, {
-          status: 'PAYMENT_SUCCESSFUL',
-          paymentMethod,
-          ...(youpiPaymentId ? { youpiPaymentId } : {}),
-          ...(utrNumber ? { utrNumber } : {}),
           ticketsIssued: true,
           issuedTicketIds: batchTicketIds,
-          lastReconciledAt: serverTimestamp(),
+          updatedAtIso: new Date().toISOString(),
           updatedAt: serverTimestamp(),
         });
       }
@@ -718,32 +763,28 @@ export async function enterDemonstrationDraw(
         ticket: createdTickets[0],
         tickets: createdTickets,
         drawClosedAutomatically: reachedLimit,
-        idempotentReplay: false,
       };
     });
 
-    if (!outcome.idempotentReplay) {
-      // Best-effort user notification
-      const notifId = `ntf-${Date.now()}-${uid.slice(0, 8)}`;
-      const ticketSummary =
-        outcome.tickets.length > 1
-          ? `${outcome.tickets.length} tickets (${outcome.tickets[0].ticketId} – ${outcome.tickets[outcome.tickets.length - 1].ticketId})`
-          : `Ticket ${outcome.ticket.ticketId}`;
+    const notifId = `ntf-${Date.now()}-${uid.slice(0, 8)}`;
+    const ticketSummary =
+      outcome.tickets.length === 1
+        ? outcome.ticket.ticketId
+        : `${outcome.tickets[0].ticketId} – ${outcome.tickets[outcome.tickets.length - 1].ticketId} (${outcome.tickets.length} tickets)`;
 
-      await setDoc(doc(db, 'notifications', notifId), {
-        notificationId: notifId,
-        userId: uid,
-        title: outcome.drawClosedAutomatically
-          ? `${ticketSummary} Purchased & Draw Capacity Reached`
-          : `${ticketSummary} Purchased & Confirmed`,
-        message: outcome.drawClosedAutomatically
-          ? `${ticketSummary} generated. Draw ${drawId} reached 100% capacity and entered the 2-hour verification countdown.`
-          : `${ticketSummary} for ${outcome.ticket.drawName} confirmed.`,
-        type: 'DRAW_UPDATE',
-        read: false,
-        createdAt: serverTimestamp(),
-      });
-    }
+    await setDoc(doc(db, 'notifications', notifId), {
+      notificationId: notifId,
+      userId: uid,
+      title: outcome.drawClosedAutomatically
+        ? `${outcome.tickets.length} Ticket(s) Confirmed & Draw Capacity Reached`
+        : `${outcome.tickets.length} Ticket(s) Confirmed`,
+      message: outcome.drawClosedAutomatically
+        ? `${ticketSummary} issued. Draw ${drawId} reached 100% capacity and entered verification countdown.`
+        : `${ticketSummary} for ${outcome.ticket.drawName} confirmed.`,
+      type: 'DRAW_UPDATE',
+      read: false,
+      createdAt: serverTimestamp(),
+    });
 
     return {
       ticket: outcome.ticket,
@@ -753,13 +794,15 @@ export async function enterDemonstrationDraw(
   } catch (error) {
     if (
       error instanceof Error &&
-      (error.message.includes('Maximum 10 tickets') ||
-        error.message.includes('between 1 and 10') ||
+      (error.message.includes('Maximum') ||
+        error.message.includes('Select between') ||
+        error.message.includes('already hold') ||
         error.message.includes('not found') ||
         error.message.includes('currently') ||
-        error.message.includes('maximum') ||
+        error.message.includes('capacity') ||
         error.message.includes('slot') ||
-        error.message.includes('payment'))
+        error.message.includes('payment') ||
+        error.message.includes('Payment'))
     ) {
       throw error;
     }
@@ -888,9 +931,15 @@ export async function saveWebsiteSettings(
   actorUid: string,
   actorEmail: string,
 ): Promise<void> {
+  const rawUpi = typeof settings.merchantUpiVpa === 'string' ? settings.merchantUpiVpa.trim() : '';
+  if (rawUpi && !isValidUpiVpa(rawUpi)) {
+    throw new Error('Merchant UPI ID (VPA) must be valid (e.g., merchant@upi or 98xxxxxxxx@ybl).');
+  }
+
   try {
+    const cleanSiteName = (settings.siteName || DEFAULT_WEBSITE_SETTINGS.siteName).slice(0, 80);
     const cleanSettings = {
-      siteName: (settings.siteName || DEFAULT_WEBSITE_SETTINGS.siteName).slice(0, 80),
+      siteName: cleanSiteName,
       tagline: (settings.tagline || DEFAULT_WEBSITE_SETTINGS.tagline).slice(0, 160),
       logoUrl: (settings.logoUrl ?? '').slice(0, 200000),
       backgroundImageUrl: (settings.backgroundImageUrl ?? '').slice(0, 200000),
@@ -908,9 +957,9 @@ export async function saveWebsiteSettings(
       seoTitle: (settings.seoTitle || DEFAULT_WEBSITE_SETTINGS.seoTitle).slice(0, 120),
       seoDescription: (settings.seoDescription || DEFAULT_WEBSITE_SETTINGS.seoDescription).slice(0, 300),
       themeAccent: (settings.themeAccent || '#d4af37').slice(0, 40),
-      youpiPayeeVpa: (settings.youpiPayeeVpa || '').trim().slice(0, 160),
-      youpiPayeeName: (settings.youpiPayeeName || 'BLACK GOLD').trim().slice(0, 80),
       socialLinks: Array.isArray(settings.socialLinks) ? settings.socialLinks.slice(0, 10) : [],
+      merchantUpiVpa: rawUpi.slice(0, 100),
+      merchantPayeeName: (settings.merchantPayeeName || cleanSiteName || 'BLACK GOLD').trim().slice(0, 50),
       updatedAt: serverTimestamp(),
     };
     await setDoc(doc(db, 'websiteSettings', 'main'), cleanSettings);
@@ -1292,228 +1341,6 @@ export async function adminGiftFreeTickets(params: {
   }
 }
 
-export async function adminIssuePaidTicketsForOrder(params: {
-  orderId: string;
-  utrNumber?: string;
-  youpiPaymentId?: string;
-  actorUid: string;
-  actorEmail: string;
-}): Promise<{ tickets: TicketRecord[]; alreadyIssued: boolean; drawClosedAutomatically: boolean }> {
-  const { orderId, utrNumber, youpiPaymentId, actorUid, actorEmail } = params;
-  const txRef = doc(db, 'paymentTransactions', orderId);
-  const counterRef = doc(db, 'counters', 'tickets');
-
-  try {
-    const outcome = await runTransaction(db, async (tx) => {
-      const paymentSnap = await tx.get(txRef);
-      if (!paymentSnap.exists()) {
-        throw new Error(`Order ${orderId} not found.`);
-      }
-      const order = paymentSnap.data() as PaymentTransactionRecord;
-      if (
-        order.ticketsIssued &&
-        Array.isArray(order.issuedTicketIds) &&
-        order.issuedTicketIds.length > 0
-      ) {
-        const existingTickets = await Promise.all(
-          order.issuedTicketIds.map(async (tid) => {
-            const s = await tx.get(doc(db, 'tickets', tid));
-            return s.exists() ? (s.data() as TicketRecord) : null;
-          }),
-        );
-        return {
-          tickets: existingTickets.filter((t): t is TicketRecord => Boolean(t)),
-          alreadyIssued: true,
-          drawClosedAutomatically: false,
-          userId: order.userId,
-          drawName: order.drawName,
-          drawId: order.drawId,
-        };
-      }
-
-      const drawRef = doc(db, 'demonstrationDraws', order.drawId);
-      const entryId = `${order.drawId}_${order.userId}`;
-      const entryRef = doc(db, 'demonstrationEntries', entryId);
-      const [drawSnap, existingEntrySnap, counterSnap] = await Promise.all([
-        tx.get(drawRef),
-        tx.get(entryRef),
-        tx.get(counterRef),
-      ]);
-
-      if (!drawSnap.exists()) {
-        throw new Error(`Draw ${order.drawId} no longer exists.`);
-      }
-      const draw = drawSnap.data() as DemonstrationDraw;
-      const qty = Math.max(1, Math.min(10, Math.floor(order.quantity || 1)));
-      const prevUserCount = existingEntrySnap.exists()
-        ? Math.max(1, Number(existingEntrySnap.data().ticketCount || 1))
-        : 0;
-      if (prevUserCount + qty > 10) {
-        throw new Error(
-          `User already owns ${prevUserCount}/10 tickets in this draw; cannot issue ${qty} more.`,
-        );
-      }
-      if (draw.currentEntries + qty > draw.maxEntries) {
-        throw new Error('Draw capacity reached; refund this UPI payment instead.');
-      }
-
-      const prevCount = counterSnap.exists() ? Number(counterSnap.data().count || 0) : 0;
-      const nextCount = prevCount + qty;
-      const newEntries = draw.currentEntries + qty;
-      const reachedLimit = newEntries >= draw.maxEntries;
-      const countdownEndsAtMs = reachedLimit
-        ? Date.now() + 2 * 60 * 60 * 1000
-        : draw.countdownEndsAtMs;
-
-      if (counterSnap.exists()) {
-        tx.update(counterRef, { count: nextCount });
-      } else {
-        tx.set(counterRef, { count: nextCount });
-      }
-
-      const drawUpdate: Record<string, unknown> = {
-        currentEntries: newEntries,
-        status: reachedLimit ? 'RESULT_PENDING' : draw.status,
-        updatedAt: serverTimestamp(),
-      };
-      if (reachedLimit) {
-        drawUpdate.lockedAt = serverTimestamp();
-        drawUpdate.countdownEndsAtMs = countdownEndsAtMs;
-      }
-      tx.update(drawRef, drawUpdate);
-
-      const safeUtr = (utrNumber || order.utrNumber || '').trim().slice(0, 40);
-      const safePaymentId = (youpiPaymentId || order.youpiPaymentId || safeUtr || orderId)
-        .trim()
-        .slice(0, 80);
-      const safeDisplayName = (order.displayName || 'Participant').trim().slice(0, 80);
-      const expectedCurrency = order.currency || draw.currency || 'INR';
-      const batchTicketIds: string[] = [];
-      const createdTickets: TicketRecord[] = [];
-
-      for (let i = 1; i <= qty; i++) {
-        const seqNum = prevCount + i;
-        const ticketId = `BG-DEMO-${String(seqNum).padStart(6, '0')}`;
-        batchTicketIds.push(ticketId);
-
-        const qrPayload = JSON.stringify({
-          platform: 'BLACK_GOLD',
-          ticketId,
-          drawId: order.drawId,
-          amount: order.unitPrice,
-          currency: expectedCurrency,
-          ...(safeUtr ? { utr: safeUtr } : { ypi: safePaymentId }),
-          issuedAt: new Date().toISOString(),
-        }).slice(0, 400);
-
-        const ticketRecord: TicketRecord = {
-          ticketId,
-          userId: order.userId,
-          drawId: order.drawId,
-          drawName: order.drawName || draw.name,
-          displayName: safeDisplayName,
-          ticketStatus: 'ACTIVE',
-          resultStatus: 'PENDING',
-          qrPayload,
-          ticketPrice: order.unitPrice,
-          currency: expectedCurrency,
-          paymentMethod: order.paymentMethod || 'YOUPI_UPI',
-          paymentRef: (safeUtr || safePaymentId).slice(0, 80),
-          paymentStatus: 'PAID',
-          youpiOrderId: orderId.slice(0, 80),
-          youpiPaymentId: safePaymentId,
-          ...(safeUtr ? { utrNumber: safeUtr } : {}),
-        };
-
-        createdTickets.push(ticketRecord);
-        tx.set(doc(db, 'tickets', ticketId), {
-          ...ticketRecord,
-          entryDate: serverTimestamp(),
-        });
-      }
-
-      const newUserTotalCount = prevUserCount + qty;
-      if (existingEntrySnap.exists()) {
-        tx.update(entryRef, {
-          ticketId: batchTicketIds[0],
-          displayName: safeDisplayName,
-          ticketCount: newUserTotalCount,
-          lastBatchTickets: batchTicketIds,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        tx.set(entryRef, {
-          entryId,
-          userId: order.userId,
-          drawId: order.drawId,
-          ticketId: batchTicketIds[0],
-          displayName: safeDisplayName,
-          ticketCount: newUserTotalCount,
-          lastBatchTickets: batchTicketIds,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-
-      tx.update(txRef, {
-        status: 'PAYMENT_SUCCESSFUL',
-        ...(safeUtr ? { utrNumber: safeUtr } : {}),
-        youpiPaymentId: safePaymentId,
-        ticketsIssued: true,
-        issuedTicketIds: batchTicketIds,
-        escalatedToAdmin: false,
-        lastReconciledAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-
-      return {
-        tickets: createdTickets,
-        alreadyIssued: false,
-        drawClosedAutomatically: reachedLimit,
-        userId: order.userId,
-        drawName: order.drawName || draw.name,
-        drawId: order.drawId,
-      };
-    });
-
-    if (!outcome.alreadyIssued && outcome.tickets.length > 0) {
-      const ticketSummary =
-        outcome.tickets.length > 1
-          ? `${outcome.tickets.length} tickets (${outcome.tickets[0].ticketId} – ${outcome.tickets[outcome.tickets.length - 1].ticketId})`
-          : `Ticket ${outcome.tickets[0].ticketId}`;
-      const notifId = `ntf-yp-${Date.now()}-${outcome.userId.slice(0, 6)}`;
-      await setDoc(doc(db, 'notifications', notifId), {
-        notificationId: notifId,
-        userId: outcome.userId,
-        title: 'UPI Payment Verified · Tickets Issued!',
-        message: `${ticketSummary} issued for "${outcome.drawName}" after Youpi PG UTR verification.`,
-        type: 'DRAW_UPDATE',
-        read: false,
-        createdAt: serverTimestamp(),
-      });
-      await logAdminAction(
-        actorUid,
-        actorEmail,
-        'VERIFY_YOUPI_PAYMENT',
-        'paymentTransactions',
-        orderId,
-        `Verified Youpi PG order ${orderId} (UTR: ${utrNumber || 'N/A'}) and issued ${outcome.tickets.map((t) => t.ticketId).join(', ')}.`,
-      );
-    }
-
-    return {
-      tickets: outcome.tickets,
-      alreadyIssued: outcome.alreadyIssued,
-      drawClosedAutomatically: outcome.drawClosedAutomatically,
-    };
-  } catch (error) {
-    if (error instanceof Error && (error.message.includes('not found') || error.message.includes('capacity') || error.message.includes('already owns'))) {
-      throw error;
-    }
-    return handleFirestoreError(error, OperationType.WRITE, `paymentTransactions/${orderId}`);
-  }
-}
-
 export async function adminFetchDrawTickets(drawId: string): Promise<TicketRecord[]> {
   try {
     const q = query(collection(db, 'tickets'), where('drawId', '==', drawId), limit(500));
@@ -1830,44 +1657,6 @@ export async function adminSaveAdminRole(
   }
 }
 
-export async function fetchUserPaymentTransactions(
-  uid: string,
-): Promise<PaymentTransactionRecord[]> {
-  try {
-    const q = query(
-      collection(db, 'paymentTransactions'),
-      where('userId', '==', uid),
-      limit(100),
-    );
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => d.data() as PaymentTransactionRecord);
-  } catch (error) {
-    return handleFirestoreError(error, OperationType.LIST, 'paymentTransactions');
-  }
-}
-
-export async function adminFetchAllPaymentTransactions(): Promise<PaymentTransactionRecord[]> {
-  try {
-    const q = query(collection(db, 'paymentTransactions'), limit(500));
-    const snap = await getDocs(q);
-    return snap.docs.map((d) => d.data() as PaymentTransactionRecord);
-  } catch (error) {
-    return handleFirestoreError(error, OperationType.LIST, 'paymentTransactions');
-  }
-}
-
-export async function markTransactionProcessing(orderId: string): Promise<void> {
-  if (!orderId) return;
-  try {
-    await updateDoc(doc(db, 'paymentTransactions', orderId), {
-      status: 'PAYMENT_PROCESSING',
-      updatedAt: serverTimestamp(),
-    });
-  } catch {
-    // Non-blocking best-effort status transition before gateway popup opens
-  }
-}
-
 export async function fetchUserSessions(uid: string): Promise<UserSessionRecord[]> {
   try {
     const q = query(collection(db, 'users', uid, 'sessions'), limit(30));
@@ -1951,5 +1740,244 @@ export async function revokeOtherUserSessions(
     return targets.length;
   } catch (error) {
     return handleFirestoreError(error, OperationType.UPDATE, `users/${uid}/sessions`);
+  }
+}
+
+export async function fetchUserPaymentTransactions(
+  uid: string,
+): Promise<PaymentTransactionRecord[]> {
+  try {
+    const q = query(
+      collection(db, 'paymentTransactions'),
+      where('userId', '==', uid),
+      limit(50),
+    );
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => d.data() as PaymentTransactionRecord)
+      .sort((a, b) => (b.createdAtIso || '').localeCompare(a.createdAtIso || ''));
+  } catch (error) {
+    return handleFirestoreError(error, OperationType.LIST, 'paymentTransactions');
+  }
+}
+
+export async function adminFetchAllPaymentTransactions(): Promise<PaymentTransactionRecord[]> {
+  try {
+    const q = query(collection(db, 'paymentTransactions'), limit(300));
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => d.data() as PaymentTransactionRecord)
+      .sort((a, b) => (b.createdAtIso || '').localeCompare(a.createdAtIso || ''));
+  } catch (error) {
+    return handleFirestoreError(error, OperationType.LIST, 'paymentTransactions');
+  }
+}
+
+export async function adminIssuePaidTicketsForOrder(params: {
+  orderId: string;
+  actorUid: string;
+  actorEmail: string;
+}): Promise<{ tickets: TicketRecord[]; drawClosedAutomatically: boolean }> {
+  const safeOrderId = params.orderId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+  if (!safeOrderId) {
+    throw new Error('Valid payment orderId is required.');
+  }
+
+  const txRef = doc(db, 'paymentTransactions', safeOrderId);
+  const counterRef = doc(db, 'counters', 'tickets');
+
+  try {
+    const outcome = await runTransaction(db, async (tx) => {
+      const txSnap = await tx.get(txRef);
+      if (!txSnap.exists()) {
+        throw new Error('Payment order not found.');
+      }
+      const order = txSnap.data() as PaymentTransactionRecord;
+      if (order.ticketsIssued) {
+        throw new Error('Tickets have already been issued for this payment order.');
+      }
+      if (order.status !== 'PAYMENT_SUCCESSFUL') {
+        throw new Error(`Order status is ${order.status}. Approve payment before issuing tickets.`);
+      }
+
+      const safeQty = Math.max(1, Math.min(MAX_TICKETS_PER_USER_PER_DRAW, Math.floor(order.quantity || 1)));
+      const drawRef = doc(db, 'demonstrationDraws', order.drawId);
+      const entryId = `${order.drawId}_${order.userId}`;
+      const entryRef = doc(db, 'demonstrationEntries', entryId);
+
+      const [drawSnap, entrySnap, counterSnap] = await Promise.all([
+        tx.get(drawRef),
+        tx.get(entryRef),
+        tx.get(counterRef),
+      ]);
+
+      if (!drawSnap.exists()) {
+        throw new Error(`Draw ${order.drawId} no longer exists.`);
+      }
+      const draw = drawSnap.data() as DemonstrationDraw;
+      if (draw.status !== 'ACTIVE') {
+        throw new Error(`Draw "${draw.name}" is ${draw.status}. Issue a refund if booking closed.`);
+      }
+      if (draw.currentEntries + safeQty > draw.maxEntries) {
+        throw new Error(
+          `Draw "${draw.name}" lacks ${safeQty} open slot(s) (${draw.currentEntries}/${draw.maxEntries}). Issue a refund instead.`,
+        );
+      }
+
+      const prevUserCount = entrySnap.exists()
+        ? Math.max(1, Number(entrySnap.data().ticketCount || 1))
+        : 0;
+      if (prevUserCount + safeQty > MAX_TICKETS_PER_USER_PER_DRAW) {
+        throw new Error(
+          `User already holds ${prevUserCount}/${MAX_TICKETS_PER_USER_PER_DRAW} tickets in ${draw.name}.`,
+        );
+      }
+
+      const prevCount = counterSnap.exists() ? Number(counterSnap.data().count || 0) : 0;
+      const nextCount = prevCount + safeQty;
+      const newEntries = draw.currentEntries + safeQty;
+      const reachedLimit = newEntries >= draw.maxEntries;
+      const countdownEndsAtMs = reachedLimit
+        ? Date.now() + 2 * 60 * 60 * 1000
+        : draw.countdownEndsAtMs;
+
+      if (counterSnap.exists()) {
+        tx.update(counterRef, { count: nextCount });
+      } else {
+        tx.set(counterRef, { count: nextCount });
+      }
+
+      const drawUpdate: Record<string, unknown> = {
+        currentEntries: newEntries,
+        status: reachedLimit ? 'RESULT_PENDING' : 'ACTIVE',
+        updatedAt: serverTimestamp(),
+      };
+      if (reachedLimit) {
+        drawUpdate.lockedAt = serverTimestamp();
+        drawUpdate.countdownEndsAtMs = countdownEndsAtMs;
+      }
+      tx.update(drawRef, drawUpdate);
+
+      const safeDisplayName = (order.displayName || 'Participant').trim().slice(0, 80);
+      const unitPrice = typeof draw.ticketPrice === 'number' ? draw.ticketPrice : order.unitPrice || 0;
+      const cleanUtr = normalizeUtrNumber(order.utrNumber);
+      const createdTickets: TicketRecord[] = [];
+      const batchTicketIds: string[] = [];
+
+      for (let i = 1; i <= safeQty; i++) {
+        const seqNum = prevCount + i;
+        const ticketId = `BG-DEMO-${String(seqNum).padStart(6, '0')}`;
+        batchTicketIds.push(ticketId);
+
+        const qrPayload = JSON.stringify({
+          platform: 'BLACK_GOLD',
+          ticketId,
+          drawId: order.drawId,
+          amount: unitPrice,
+          currency: order.currency || 'INR',
+          orderId: safeOrderId,
+          issuedAt: new Date().toISOString(),
+        }).slice(0, 400);
+
+        const ticketRecord: TicketRecord = {
+          ticketId,
+          userId: order.userId,
+          drawId: order.drawId,
+          drawName: draw.name,
+          displayName: safeDisplayName,
+          ticketStatus: 'ACTIVE',
+          resultStatus: 'PENDING',
+          qrPayload,
+          ticketPrice: unitPrice,
+          currency: order.currency || draw.currency || 'INR',
+          paymentMethod: order.gatewayMode || 'UPI_GATEWAY',
+          paymentRef: cleanUtr || `${safeOrderId}-${i}`.slice(0, 80),
+          paymentStatus: 'PAID',
+          paymentOrderId: safeOrderId,
+          ...(cleanUtr ? { utrNumber: cleanUtr } : {}),
+        };
+
+        createdTickets.push(ticketRecord);
+        tx.set(doc(db, 'tickets', ticketId), {
+          ...ticketRecord,
+          entryDate: serverTimestamp(),
+        });
+      }
+
+      const newUserTotalCount = prevUserCount + safeQty;
+      const anchorTicketId = batchTicketIds[0];
+      if (entrySnap.exists()) {
+        tx.update(entryRef, {
+          ticketId: anchorTicketId,
+          displayName: safeDisplayName,
+          ticketCount: newUserTotalCount,
+          lastBatchTickets: batchTicketIds,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        tx.set(entryRef, {
+          entryId,
+          userId: order.userId,
+          drawId: order.drawId,
+          ticketId: anchorTicketId,
+          displayName: safeDisplayName,
+          ticketCount: newUserTotalCount,
+          lastBatchTickets: batchTicketIds,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      tx.update(txRef, {
+        ticketsIssued: true,
+        issuedTicketIds: batchTicketIds,
+        verifiedByAdmin: params.actorEmail,
+        updatedAtIso: new Date().toISOString(),
+        updatedAt: serverTimestamp(),
+      });
+
+      return {
+        order,
+        tickets: createdTickets,
+        drawClosedAutomatically: reachedLimit,
+      };
+    });
+
+    const notifId = `ntf-${Date.now()}-${outcome.order.userId.slice(0, 8)}`;
+    await setDoc(doc(db, 'notifications', notifId), {
+      notificationId: notifId,
+      userId: outcome.order.userId,
+      title: `Payment Approved & ${outcome.tickets.length} Ticket(s) Issued`,
+      message: `Your payment order ${safeOrderId} was verified and ${outcome.tickets.length} ticket(s) for ${outcome.order.drawName} are now live in your Dashboard.`,
+      type: 'DRAW_UPDATE',
+      read: false,
+      createdAt: serverTimestamp(),
+    });
+
+    await logAdminAction(
+      params.actorUid,
+      params.actorEmail,
+      'ADMIN_ISSUE_PAID_TICKETS',
+      'paymentTransactions',
+      safeOrderId,
+      `Issued ${outcome.tickets.length} ticket(s) for verified order ${safeOrderId} (${outcome.order.displayName || outcome.order.userId}).`,
+    );
+
+    return {
+      tickets: outcome.tickets,
+      drawClosedAutomatically: outcome.drawClosedAutomatically,
+    };
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.message.includes('Payment order') ||
+        error.message.includes('already been issued') ||
+        error.message.includes('Order status') ||
+        error.message.includes('Draw') ||
+        error.message.includes('User already holds'))
+    ) {
+      throw error;
+    }
+    return handleFirestoreError(error, OperationType.WRITE, `paymentTransactions/${safeOrderId}`);
   }
 }

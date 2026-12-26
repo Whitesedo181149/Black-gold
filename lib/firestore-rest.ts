@@ -1,6 +1,5 @@
 import firebaseConfig from '../firebase-applet-config.json';
 import { fetchWithResilience } from './enterprise-resilience';
-import type { PaymentLifecycleStatus, PaymentTransactionRecord } from './types';
 
 export interface FirestoreValue {
   stringValue?: string;
@@ -56,44 +55,147 @@ export function readStrArray(field?: FirestoreValue): string[] {
   return vals.map((v) => readStr(v)).filter(Boolean);
 }
 
-export function parsePaymentTxDoc(doc: FirestoreDocResponse): PaymentTransactionRecord | null {
-  const f = doc.fields;
-  if (!f) return null;
-  const orderId = readStr(f.orderId);
-  if (!orderId) return null;
-  return {
-    orderId,
-    idempotencyKey: readStr(f.idempotencyKey),
-    userId: readStr(f.userId),
-    ...(readStr(f.userEmail) ? { userEmail: readStr(f.userEmail) } : {}),
-    ...(readStr(f.displayName) ? { displayName: readStr(f.displayName) } : {}),
-    drawId: readStr(f.drawId),
-    drawName: readStr(f.drawName),
-    quantity: Math.max(1, Math.floor(readNum(f.quantity) || 1)),
-    unitPrice: readNum(f.unitPrice),
-    amount: readNum(f.amount),
-    currency: readStr(f.currency) || 'INR',
-    status: (readStr(f.status) || 'PAYMENT_PENDING') as PaymentLifecycleStatus,
-    gateway: (readStr(f.gateway) || 'YOUPI_PG') as 'YOUPI_PG' | 'FREE',
-    ...(readStr(f.paymentMethod) ? { paymentMethod: readStr(f.paymentMethod) } : {}),
-    ...(readStr(f.youpiPaymentId) ? { youpiPaymentId: readStr(f.youpiPaymentId) } : {}),
-    ...(readStr(f.utrNumber) ? { utrNumber: readStr(f.utrNumber) } : {}),
-    ...(readStr(f.upiApp) ? { upiApp: readStr(f.upiApp) } : {}),
-    ...(readStr(f.checkoutUrl) ? { checkoutUrl: readStr(f.checkoutUrl) } : {}),
-    ticketsIssued: readBool(f.ticketsIssued),
-    issuedTicketIds: readStrArray(f.issuedTicketIds),
-    ...(readStr(f.failureReason) ? { failureReason: readStr(f.failureReason) } : {}),
-    ...(readStr(f.refundId) ? { refundId: readStr(f.refundId) } : {}),
-    ...(f.refundAmount ? { refundAmount: readNum(f.refundAmount) } : {}),
-    ...(readStr(f.refundReason) ? { refundReason: readStr(f.refundReason) } : {}),
-    ...(readStr(f.refundStatus)
-      ? { refundStatus: readStr(f.refundStatus) as PaymentTransactionRecord['refundStatus'] }
-      : {}),
-    reconcileAttempts: readNum(f.reconcileAttempts),
-    escalatedToAdmin: readBool(f.escalatedToAdmin),
-    createdAt: f.createdAt?.timestampValue || doc.createTime,
-    updatedAt: f.updatedAt?.timestampValue || doc.updateTime,
-  };
+export function toFirestoreValue(val: unknown): FirestoreValue | undefined {
+  if (val === undefined) return undefined;
+  if (val === null) return { nullValue: null };
+  if (typeof val === 'string') return { stringValue: val };
+  if (typeof val === 'boolean') return { booleanValue: val };
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return { integerValue: '0' };
+    return Number.isInteger(val) ? { integerValue: String(val) } : { doubleValue: val };
+  }
+  if (Array.isArray(val)) {
+    const values = val
+      .map((item) => toFirestoreValue(item))
+      .filter((v): v is FirestoreValue => Boolean(v));
+    return { arrayValue: { values } };
+  }
+  return undefined;
+}
+
+export async function getFirestoreDocWithToken(
+  collection: string,
+  docId: string,
+  bearerToken?: string,
+): Promise<FirestoreDocResponse | null> {
+  try {
+    const headers: Record<string, string> = {};
+    if (bearerToken) {
+      headers.Authorization = `Bearer ${bearerToken}`;
+    }
+    const res = await fetchWithResilience(
+      'firestore',
+      getFirestoreDocUrl(collection, docId),
+      { headers },
+      { timeoutMs: 5000, maxRetries: 1, idempotent: true },
+    );
+    if (!res.ok) return null;
+    return (await res.json()) as FirestoreDocResponse;
+  } catch {
+    return null;
+  }
+}
+
+export async function writeFirestoreDocWithToken(
+  collection: string,
+  docId: string,
+  data: Record<string, unknown>,
+  bearerToken: string,
+  options: { mode: 'create' | 'merge'; timestamps?: string[] } = { mode: 'merge' },
+): Promise<{ ok: boolean; status: number; error?: string }> {
+  const fields: Record<string, FirestoreValue> = {};
+  for (const [k, v] of Object.entries(data)) {
+    const encoded = toFirestoreValue(v);
+    if (encoded) fields[k] = encoded;
+  }
+
+  const tsFields = options.timestamps || [];
+  const nowTs = new Date().toISOString();
+  for (const tsKey of tsFields) {
+    fields[tsKey] = { timestampValue: nowTs };
+  }
+
+  const fieldKeys = Object.keys(fields);
+  const url =
+    options.mode === 'create'
+      ? `${getProjectDbBaseUrl()}/${collection}?documentId=${encodeURIComponent(docId)}`
+      : `${getFirestoreDocUrl(collection, docId)}?${fieldKeys
+          .map((k) => `updateMask.fieldPaths=${encodeURIComponent(k)}`)
+          .join('&')}`;
+
+  try {
+    const res = await fetchWithResilience(
+      'firestore',
+      url,
+      {
+        method: options.mode === 'create' ? 'POST' : 'PATCH',
+        headers: {
+          Authorization: `Bearer ${bearerToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ fields }),
+      },
+      { timeoutMs: 6000, maxRetries: options.mode === 'merge' ? 1 : 0, idempotent: options.mode === 'merge' },
+    );
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      return { ok: false, status: res.status, error: txt.slice(0, 300) };
+    }
+    return { ok: true, status: res.status };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 500,
+      error: err instanceof Error ? err.message : 'Firestore write failed',
+    };
+  }
+}
+
+export async function queryPaymentTxByUtr(
+  utrNumber: string,
+  bearerToken: string,
+): Promise<string[]> {
+  try {
+    const res = await fetchWithResilience(
+      'firestore',
+      `${getProjectDbBaseUrl()}:runQuery`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${bearerToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: 'paymentTransactions' }],
+            where: {
+              fieldFilter: {
+                field: { fieldPath: 'utrNumber' },
+                op: 'EQUAL',
+                value: { stringValue: utrNumber },
+              },
+            },
+            limit: 5,
+          },
+        }),
+      },
+      { timeoutMs: 5000, maxRetries: 1, idempotent: true },
+    );
+    if (!res.ok) return [];
+    const rows = (await res.json()) as Array<{ document?: FirestoreDocResponse }>;
+    const ids: string[] = [];
+    for (const row of rows) {
+      const docName = row.document?.name;
+      if (docName) {
+        const parts = docName.split('/');
+        const id = parts[parts.length - 1];
+        if (id) ids.push(id);
+      }
+    }
+    return ids;
+  } catch {
+    return [];
+  }
 }
 
 export async function isVerifiedAdminFromToken(
@@ -114,220 +216,6 @@ export async function isVerifiedAdminFromToken(
     return res.ok;
   } catch {
     return false;
-  }
-}
-
-export async function createPaymentTransactionDoc(
-  bearerToken: string,
-  tx: Omit<PaymentTransactionRecord, 'createdAt' | 'updatedAt'>,
-): Promise<boolean> {
-  const fields: Record<string, FirestoreValue> = {
-    orderId: { stringValue: tx.orderId.slice(0, 128) },
-    idempotencyKey: { stringValue: tx.idempotencyKey.slice(0, 128) },
-    userId: { stringValue: tx.userId.slice(0, 128) },
-    drawId: { stringValue: tx.drawId.slice(0, 128) },
-    drawName: { stringValue: tx.drawName.slice(0, 140) },
-    quantity: { integerValue: String(Math.max(1, Math.min(10, Math.floor(tx.quantity)))) },
-    unitPrice: { doubleValue: tx.unitPrice },
-    amount: { doubleValue: tx.amount },
-    currency: { stringValue: tx.currency.slice(0, 10) },
-    status: { stringValue: tx.status },
-    gateway: { stringValue: tx.gateway },
-    ticketsIssued: { booleanValue: false },
-    refundStatus: { stringValue: 'NONE' },
-    reconcileAttempts: { integerValue: '0' },
-    escalatedToAdmin: { booleanValue: false },
-  };
-  if (tx.userEmail) fields.userEmail = { stringValue: tx.userEmail.slice(0, 200) };
-  if (tx.displayName) fields.displayName = { stringValue: tx.displayName.slice(0, 80) };
-  if (tx.paymentMethod) fields.paymentMethod = { stringValue: tx.paymentMethod.slice(0, 40) };
-  if (tx.youpiPaymentId) fields.youpiPaymentId = { stringValue: tx.youpiPaymentId.slice(0, 80) };
-  if (tx.utrNumber) fields.utrNumber = { stringValue: tx.utrNumber.slice(0, 40) };
-  if (tx.upiApp) fields.upiApp = { stringValue: tx.upiApp.slice(0, 40) };
-  if (tx.checkoutUrl) fields.checkoutUrl = { stringValue: tx.checkoutUrl.slice(0, 500) };
-
-  const res = await fetchWithResilience(
-    'firestore',
-    `${getProjectDbBaseUrl()}:commit`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${bearerToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        writes: [
-          {
-            currentDocument: { exists: false },
-            update: {
-              name: getDocResourceName('paymentTransactions', tx.orderId),
-              fields,
-            },
-            updateTransforms: [
-              { fieldPath: 'createdAt', setToServerValue: 'REQUEST_TIME' },
-              { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
-            ],
-          },
-        ],
-      }),
-    },
-    { timeoutMs: 6000, idempotent: false },
-  );
-
-  return res.ok;
-}
-
-export async function updatePaymentTransactionDoc(
-  bearerToken: string,
-  orderId: string,
-  fieldsPatch: Record<string, FirestoreValue>,
-  setLastReconciled = false,
-): Promise<{ ok: boolean; status: number; errorText?: string }> {
-  const fieldPaths = [...Object.keys(fieldsPatch)];
-  const updateTransforms: Array<{ fieldPath: string; setToServerValue: 'REQUEST_TIME' }> = [
-    { fieldPath: 'updatedAt', setToServerValue: 'REQUEST_TIME' },
-  ];
-  if (setLastReconciled) {
-    updateTransforms.push({ fieldPath: 'lastReconciledAt', setToServerValue: 'REQUEST_TIME' });
-  }
-
-  const res = await fetchWithResilience(
-    'firestore',
-    `${getProjectDbBaseUrl()}:commit`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${bearerToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        writes: [
-          {
-            currentDocument: { exists: true },
-            update: {
-              name: getDocResourceName('paymentTransactions', orderId),
-              fields: fieldsPatch,
-            },
-            updateMask: { fieldPaths },
-            updateTransforms,
-          },
-        ],
-      }),
-    },
-    { timeoutMs: 6000, idempotent: false },
-  );
-
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    return { ok: false, status: res.status, errorText: errText };
-  }
-  return { ok: true, status: res.status };
-}
-
-export async function getPaymentTransactionDoc(
-  bearerToken: string,
-  orderId: string,
-): Promise<PaymentTransactionRecord | null> {
-  const res = await fetchWithResilience(
-    'firestore',
-    getFirestoreDocUrl('paymentTransactions', orderId),
-    { headers: { Authorization: `Bearer ${bearerToken}` } },
-    { timeoutMs: 5000, maxRetries: 1, idempotent: true },
-  );
-  if (!res.ok) return null;
-  const json = (await res.json()) as FirestoreDocResponse;
-  return parsePaymentTxDoc(json);
-}
-
-export async function queryUserPaymentTransactionsRest(
-  bearerToken: string,
-  uid: string,
-): Promise<PaymentTransactionRecord[]> {
-  const res = await fetchWithResilience(
-    'firestore',
-    `${getProjectDbBaseUrl()}:runQuery`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${bearerToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        structuredQuery: {
-          from: [{ collectionId: 'paymentTransactions' }],
-          where: {
-            fieldFilter: {
-              field: { fieldPath: 'userId' },
-              op: 'EQUAL',
-              value: { stringValue: uid },
-            },
-          },
-          limit: 50,
-        },
-      }),
-    },
-    { timeoutMs: 6000, maxRetries: 1, idempotent: true },
-  );
-
-  if (!res.ok) return [];
-  const rows = (await res.json()) as Array<{ document?: FirestoreDocResponse }>;
-  return rows
-    .map((r) => (r.document ? parsePaymentTxDoc(r.document) : null))
-    .filter((x): x is PaymentTransactionRecord => Boolean(x));
-}
-
-export async function queryAllPendingTransactionsRest(
-  bearerToken: string,
-): Promise<PaymentTransactionRecord[]> {
-  const res = await fetchWithResilience(
-    'firestore',
-    `${getProjectDbBaseUrl()}:runQuery`,
-    {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${bearerToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        structuredQuery: {
-          from: [{ collectionId: 'paymentTransactions' }],
-          limit: 200,
-        },
-      }),
-    },
-    { timeoutMs: 7000, maxRetries: 1, idempotent: true },
-  );
-
-  if (!res.ok) return [];
-  const rows = (await res.json()) as Array<{ document?: FirestoreDocResponse }>;
-  return rows
-    .map((r) => (r.document ? parsePaymentTxDoc(r.document) : null))
-    .filter((x): x is PaymentTransactionRecord => Boolean(x));
-}
-
-export async function fetchWebsiteSettingsRest(): Promise<{
-  youpiPayeeVpa?: string;
-  youpiPayeeName?: string;
-}> {
-  try {
-    const res = await fetchWithResilience(
-      'firestore',
-      getFirestoreDocUrl('websiteSettings', 'main'),
-      {},
-      { timeoutMs: 3500, maxRetries: 1, idempotent: true },
-    );
-    if (!res.ok) return {};
-    const doc = (await res.json()) as FirestoreDocResponse;
-    const f = doc.fields;
-    if (!f) return {};
-    const youpiPayeeVpa = readStr(f.youpiPayeeVpa);
-    const youpiPayeeName = readStr(f.youpiPayeeName);
-    return {
-      ...(youpiPayeeVpa ? { youpiPayeeVpa } : {}),
-      ...(youpiPayeeName ? { youpiPayeeName } : {}),
-    };
-  } catch {
-    return {};
   }
 }
 

@@ -92,4 +92,21 @@ export const DIRTY_DOZEN_SECURITY_CASES = [
     actor: 'u1',
     expected: 'PERMISSION_DENIED',
   },
+  {
+    id: 'DD-13',
+    name: 'Reject exceeding 10 tickets per user per draw',
+    collection: 'demonstrationEntries/draw1_u1',
+    operation: 'update',
+    payload: { ticketCount: 11 },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-14',
+    name: 'Reject non-admin refund mutation or unpaid ticket issuance',
+    collection: 'paymentTransactions/ord1',
+    operation: 'update',
+    actor: 'u1',
+    payload: { status: 'REFUND_COMPLETED' },
+    expected: 'PERMISSION_DENIED',
+  },
 ] as const;

@@ -6,7 +6,6 @@ import {
   recordRouteMetric,
 } from '@/lib/enterprise-resilience';
 import { checkFirestoreHealth } from '@/lib/firestore-rest';
-import { getRuntimeYoupiPgConfig } from '@/lib/youpi-pg';
 
 export const dynamic = 'force-dynamic';
 
@@ -14,10 +13,7 @@ export async function GET() {
   const start = performance.now();
   const done = beginTrackedRequest();
   try {
-    const [dbHealth, ypCfg] = await Promise.all([
-      checkFirestoreHealth(),
-      getRuntimeYoupiPgConfig(),
-    ]);
+    const dbHealth = await checkFirestoreHealth();
     const telemetry = getTelemetrySnapshot();
 
     const healthy = dbHealth.ok && telemetry.circuits.firestore?.state !== 'OPEN';
@@ -34,14 +30,6 @@ export async function GET() {
           provider: 'Firebase Firestore',
           reachable: dbHealth.ok,
           latencyMs: dbHealth.latencyMs,
-        },
-        gateway: {
-          provider: 'Youpi PG',
-          configured: ypCfg.configured,
-          mode: ypCfg.mode,
-          verificationMode: ypCfg.verificationMode,
-          webhookSecretConfigured: ypCfg.webhookSecretConfigured,
-          circuitState: telemetry.circuits.youpi_pg?.state || 'CLOSED',
         },
         cache: {
           redisConfigured: isRedisConfigured(),

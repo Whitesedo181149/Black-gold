@@ -119,17 +119,12 @@ export async function middleware(req: NextRequest) {
       : `req-${Date.now().toString(36)}`);
   const pathname = req.nextUrl.pathname;
 
-  if (pathname.startsWith('/api/') && !pathname.startsWith('/api/youpi-pg/webhook')) {
+  if (pathname.startsWith('/api/')) {
     const ip = getClientIp(req);
     const isAuthMutation = pathname.startsWith('/api/auth/') && req.method === 'POST';
-    const isPaymentMutation = pathname.startsWith('/api/youpi-pg/') && req.method === 'POST';
 
-    const bucket = isAuthMutation
-      ? `mw:auth:${ip}`
-      : isPaymentMutation
-        ? `mw:pay:${ip}`
-        : `mw:api:${ip}`;
-    const limit = isAuthMutation ? 60 : isPaymentMutation ? 40 : 300;
+    const bucket = isAuthMutation ? `mw:auth:${ip}` : `mw:api:${ip}`;
+    const limit = isAuthMutation ? 60 : 300;
     const rl = await checkEdgeRateLimit(bucket, limit, 60_000);
 
     if (!rl.allowed) {
