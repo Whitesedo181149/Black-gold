@@ -95,9 +95,12 @@ export type PaymentLifecycleStatus =
   | 'PAYMENT_PROCESSING'
   | 'PAYMENT_SUCCESSFUL'
   | 'PAYMENT_FAILED'
+  | 'PAYMENT_CANCELLED'
   | 'REFUND_INITIATED'
   | 'REFUND_COMPLETED'
   | 'REFUND_FAILED';
+
+export type TicketGenerationStatus = 'NOT_REQUIRED' | 'PENDING' | 'ISSUED' | 'FAILED_RETRY';
 
 export interface PaymentTransactionRecord {
   orderId: string;
@@ -120,8 +123,12 @@ export interface PaymentTransactionRecord {
   gatewayVerifiedSig?: string;
   ticketsIssued: boolean;
   issuedTicketIds?: string[];
+  ticketGenerationStatus?: TicketGenerationStatus;
+  ticketErrorReason?: string;
   escalatedToAdmin?: boolean;
   failureReason?: string;
+  cancelledAtIso?: string;
+  paymentConfirmedAtIso?: string;
   verifiedByAdmin?: string;
   refundId?: string;
   refundAmount?: number;
@@ -138,21 +145,28 @@ export interface PaymentTransactionRecord {
 
 export interface TicketRecord {
   ticketId: string;
+  ticketNumber?: string;
   userId: string;
+  userEmail?: string;
   drawId: string;
   drawName: string;
   displayName: string;
   ticketStatus: TicketStatus;
   resultStatus: ResultStatus;
   qrPayload: string;
+  qrCodeData?: string;
   ticketPrice?: number;
+  amount?: number;
   currency?: string;
   paymentMethod?: string;
+  paymentId?: string;
   paymentRef?: string;
+  orderId?: string;
   paymentOrderId?: string;
   utrNumber?: string;
   paymentStatus?: 'PAID' | 'FREE';
   entryDate?: unknown;
+  createdAt?: unknown;
 }
 
 export interface DemonstrationWinner {

@@ -100,6 +100,7 @@
         "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
         "ticketCount": { "type": "number", "minimum": 1, "maximum": 10 },
         "lastBatchTickets": { "type": "array", "maxItems": 10, "items": { "type": "string" } },
+        "lastOrderId": { "type": "string", "maxLength": 128 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
@@ -111,21 +112,28 @@
       "type": "object",
       "properties": {
         "ticketId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ticketNumber": { "type": "string", "minLength": 1, "maxLength": 64 },
         "userId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userEmail": { "type": "string", "maxLength": 200 },
         "drawId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "drawName": { "type": "string", "minLength": 1, "maxLength": 140 },
         "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
         "ticketStatus": { "type": "string", "enum": ["ACTIVE", "LOCKED", "FINALIZED"] },
         "resultStatus": { "type": "string", "enum": ["PENDING", "WINNER_1ST", "WINNER_2ND", "WINNER_3RD", "NOT_SELECTED"] },
         "qrPayload": { "type": "string", "minLength": 10, "maxLength": 400 },
+        "qrCodeData": { "type": "string", "maxLength": 500 },
         "ticketPrice": { "type": "number" },
+        "amount": { "type": "number" },
         "currency": { "type": "string", "maxLength": 10 },
         "paymentMethod": { "type": "string", "maxLength": 40 },
+        "paymentId": { "type": "string", "maxLength": 128 },
         "paymentRef": { "type": "string", "maxLength": 80 },
+        "orderId": { "type": "string", "maxLength": 128 },
         "paymentOrderId": { "type": "string", "maxLength": 128 },
         "utrNumber": { "type": "string", "maxLength": 40 },
         "paymentStatus": { "type": "string", "enum": ["PAID", "FREE"] },
-        "entryDate": { "type": "string", "format": "date-time" }
+        "entryDate": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ticketId", "userId", "drawId", "drawName", "displayName", "ticketStatus", "resultStatus", "qrPayload", "entryDate"]
     },
@@ -204,7 +212,7 @@
         "currency": { "type": "string", "maxLength": 10 },
         "status": {
           "type": "string",
-          "enum": ["PAYMENT_PENDING", "PAYMENT_PROCESSING", "PAYMENT_SUCCESSFUL", "PAYMENT_FAILED", "REFUND_INITIATED", "REFUND_COMPLETED", "REFUND_FAILED"]
+          "enum": ["PAYMENT_PENDING", "PAYMENT_PROCESSING", "PAYMENT_SUCCESSFUL", "PAYMENT_FAILED", "PAYMENT_CANCELLED", "REFUND_INITIATED", "REFUND_COMPLETED", "REFUND_FAILED"]
         },
         "gatewayMode": { "type": "string", "maxLength": 60 },
         "gatewayOrderId": { "type": "string", "maxLength": 128 },
@@ -215,8 +223,12 @@
         "gatewayVerifiedSig": { "type": "string", "maxLength": 256 },
         "ticketsIssued": { "type": "boolean" },
         "issuedTicketIds": { "type": "array", "maxItems": 10, "items": { "type": "string" } },
+        "ticketGenerationStatus": { "type": "string", "enum": ["NOT_REQUIRED", "PENDING", "ISSUED", "FAILED_RETRY"] },
+        "ticketErrorReason": { "type": "string", "maxLength": 300 },
         "escalatedToAdmin": { "type": "boolean" },
         "failureReason": { "type": "string", "maxLength": 300 },
+        "cancelledAtIso": { "type": "string", "maxLength": 60 },
+        "paymentConfirmedAtIso": { "type": "string", "maxLength": 60 },
         "verifiedByAdmin": { "type": "string", "maxLength": 200 },
         "refundId": { "type": "string", "maxLength": 128 },
         "refundAmount": { "type": "number" },

@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import { motion, AnimatePresence } from 'motion/react';
 import {
   ArrowRight,
@@ -20,11 +21,9 @@ import { SiteHeader } from './SiteHeader';
 import { SiteFooter } from './SiteFooter';
 import { AuthModal } from './AuthModal';
 import { CountdownClock } from './CountdownClock';
-import { TicketPassModal } from './TicketPassModal';
-import { TicketBuyModal } from './TicketBuyModal';
 import { formatDrawTiming, formatTicketPrice } from '@/lib/image-compress';
 import { DEFAULT_LOGO_URL } from '@/lib/default-cms';
-import type { DemonstrationDraw, DemonstrationWinner, TicketRecord } from '@/lib/types';
+import type { DemonstrationDraw, DemonstrationWinner } from '@/lib/types';
 
 interface GroupedWinnerBoard {
   drawId: string;
@@ -33,6 +32,7 @@ interface GroupedWinnerBoard {
 }
 
 export function HomeClient() {
+  const router = useRouter();
   const {
     user,
     isEmailVerified,
@@ -41,13 +41,10 @@ export function HomeClient() {
     draws,
     winners,
     openAuthModal,
-    refreshPlatformData,
   } = usePlatform();
 
   const [drawFilter, setDrawFilter] = useState<'ALL' | 'ACTIVE' | 'RESULT_PENDING' | 'COMPLETED'>('ALL');
   const [actionMessage, setActionMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-  const [checkoutDraw, setCheckoutDraw] = useState<DemonstrationDraw | null>(null);
-  const [issuedTicket, setIssuedTicket] = useState<TicketRecord | null>(null);
   const [expandedDrawIds, setExpandedDrawIds] = useState<Record<string, boolean>>({});
 
   const featuredActiveDraw = useMemo(
@@ -116,7 +113,7 @@ export function HomeClient() {
       });
       return;
     }
-    setCheckoutDraw(draw);
+    router.push(`/payment/checkout?drawId=${encodeURIComponent(draw.drawId)}`);
   };
 
   const getRankBadgeLabel = (position: 1 | 2 | 3) => {
@@ -129,29 +126,6 @@ export function HomeClient() {
     <>
       <SiteHeader />
       <AuthModal />
-      <TicketBuyModal
-        draw={checkoutDraw}
-        uid={user?.uid ?? null}
-        displayName={publicUser?.displayName || user?.displayName || 'Participant'}
-        onClose={() => setCheckoutDraw(null)}
-        onPurchased={async (ticket, drawClosedAutomatically, allTickets) => {
-          setCheckoutDraw(null);
-          setIssuedTicket(ticket);
-          const count = allTickets?.length || 1;
-          const ticketLabel =
-            count > 1
-              ? `${count} tickets (${allTickets![0].ticketId} – ${allTickets![count - 1].ticketId})`
-              : `Ticket ${ticket.ticketId}`;
-          setActionMessage({
-            type: 'ok',
-            text: drawClosedAutomatically
-              ? `${ticketLabel} purchased! Draw reached capacity and started the 2-hour verification countdown.`
-              : `${ticketLabel} purchased and generated for ${ticket.drawName}.`,
-          });
-          await refreshPlatformData();
-        }}
-      />
-      <TicketPassModal ticket={issuedTicket} onClose={() => setIssuedTicket(null)} />
 
       <main className="flex-1">
         {/* HERO SECTION */}

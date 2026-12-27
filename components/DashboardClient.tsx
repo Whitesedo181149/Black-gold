@@ -1,6 +1,8 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import {
   Award,
   BadgeCheck,
@@ -10,6 +12,9 @@ import {
   CheckCircle2,
   Clock,
   CreditCard,
+  Download,
+  ExternalLink,
+  Gift,
   History,
   Landmark,
   Laptop,
@@ -19,6 +24,7 @@ import {
   LogOut,
   MailCheck,
   Menu,
+  Printer,
   RefreshCw,
   Search,
   Shield,
@@ -33,13 +39,15 @@ import { usePlatform } from '@/components/PlatformProvider';
 import { SiteHeader } from '@/components/SiteHeader';
 import { SiteFooter } from '@/components/SiteFooter';
 import { AuthModal } from '@/components/AuthModal';
-import { TicketPassModal } from '@/components/TicketPassModal';
-import { TicketBuyModal } from '@/components/TicketBuyModal';
+import {
+  TicketPassModal,
+  downloadTicketPassHtml,
+  printTicketPdf,
+} from '@/components/TicketPassModal';
 import { CountdownClock } from '@/components/CountdownClock';
 import {
   calculateAgeFromDob,
   deleteAllUserAccountData,
-  enterDemonstrationDraw,
   fetchUserNotifications,
   fetchUserPaymentTransactions,
   fetchUserSessions,
@@ -98,7 +106,39 @@ const SIDEBAR_ITEMS: Array<{
   { id: 'support', label: 'Support Center', icon: LifeBuoy },
 ];
 
+const VALID_DASHBOARD_TABS = new Set<DashboardTab>(SIDEBAR_ITEMS.map((i) => i.id));
+
+function getTicketSequenceNumber(ticketId: string): number {
+  const match = ticketId.match(/(\d+)$/);
+  return match ? Number(match[1]) : 0;
+}
+
+function formatTicketDateLabel(entryDate: unknown): string {
+  if (!entryDate) return 'Instant Issue';
+  let d: Date | null = null;
+  if (typeof entryDate === 'object') {
+    const obj = entryDate as { toDate?: () => Date; seconds?: number };
+    if (typeof obj.toDate === 'function') d = obj.toDate();
+    else if (typeof obj.seconds === 'number') d = new Date(obj.seconds * 1000);
+    else if (entryDate instanceof Date) d = entryDate;
+  } else if (typeof entryDate === 'number' && Number.isFinite(entryDate)) {
+    d = new Date(entryDate);
+  } else if (typeof entryDate === 'string') {
+    const p = Date.parse(entryDate);
+    if (Number.isFinite(p)) d = new Date(p);
+  }
+  if (!d || Number.isNaN(d.getTime())) return 'Instant Issue';
+  return d.toLocaleString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
 export default function UserDashboardPage() {
+  const router = useRouter();
   const {
     user,
     authReady,
@@ -115,7 +155,6 @@ export default function UserDashboardPage() {
     handleCheckEmailVerification,
     handleForgotPassword,
     handleSignOut,
-    refreshPlatformData,
     refreshUserData,
   } = usePlatform();
 
@@ -155,13 +194,30 @@ export default function UserDashboardPage() {
   const [activeTab, setActiveTab] = useState<DashboardTab>('overview');
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const applyTabFromUrl = () => {
+      const rawTab = new URLSearchParams(window.location.search).get('tab')?.trim() as
+        | DashboardTab
+        | undefined;
+      if (rawTab && VALID_DASHBOARD_TABS.has(rawTab)) {
+        setActiveTab(rawTab);
+      }
+    };
+    const timer = Promise.resolve().then(applyTabFromUrl);
+    void timer;
+    window.addEventListener('popstate', applyTabFromUrl);
+    return () => {
+      window.removeEventListener('popstate', applyTabFromUrl);
+    };
+  }, []);
+
   const [tickets, setTickets] = useState<TicketRecord[]>([]);
   const [paymentTxs, setPaymentTxs] = useState<PaymentTransactionRecord[]>([]);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const [supportRequests, setSupportRequests] = useState<SupportRequest[]>([]);
   const [sessions, setSessions] = useState<UserSessionRecord[]>([]);
   const [loadingData, setLoadingData] = useState(false);
-  const [syncingOrderId, setSyncingOrderId] = useState<string | null>(null);
   const [revokingSessionId, setRevokingSessionId] = useState<string | null>(null);
 
   // Ticket filtering/sorting
@@ -169,10 +225,11 @@ export default function UserDashboardPage() {
   const [ticketStatusFilter, setTicketStatusFilter] = useState<'ALL' | 'ACTIVE' | 'FINALIZED'>('ALL');
   const [ticketSort, setTicketSort] = useState<'NEWEST' | 'ID_ASC'>('NEWEST');
   const [selectedTicket, setSelectedTicket] = useState<TicketRecord | null>(null);
-  const [checkoutDraw, setCheckoutDraw] = useState<DemonstrationDraw | null>(null);
 
   // Action feedback
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [recoveringOrderId, setRecoveringOrderId] = useState('');
+  const autoRecoveredOrdersRef = useRef<Set<string>>(new Set());
 
   // Profile form overrides
   const [profileEdits, setProfileEdits] = useState<{
@@ -293,14 +350,24 @@ export default function UserDashboardPage() {
       if (!q) return true;
       return (
         t.ticketId.toLowerCase().includes(q) ||
+        (t.ticketNumber || '').toLowerCase().includes(q) ||
         t.drawId.toLowerCase().includes(q) ||
-        t.drawName.toLowerCase().includes(q)
+        t.drawName.toLowerCase().includes(q) ||
+        (t.orderId || t.paymentOrderId || '').toLowerCase().includes(q) ||
+        (t.paymentId || t.paymentRef || '').toLowerCase().includes(q) ||
+        (t.utrNumber || '').toLowerCase().includes(q)
       );
     });
     if (ticketSort === 'ID_ASC') {
-      return [...list].sort((a, b) => a.ticketId.localeCompare(b.ticketId));
+      return [...list].sort((a, b) => {
+        const diff = getTicketSequenceNumber(a.ticketId) - getTicketSequenceNumber(b.ticketId);
+        return diff !== 0 ? diff : a.ticketId.localeCompare(b.ticketId);
+      });
     }
-    return [...list].reverse();
+    return [...list].sort((a, b) => {
+      const diff = getTicketSequenceNumber(b.ticketId) - getTicketSequenceNumber(a.ticketId);
+      return diff !== 0 ? diff : b.ticketId.localeCompare(a.ticketId);
+    });
   }, [tickets, ticketQuery, ticketStatusFilter, ticketSort]);
 
   const stats = useMemo(() => {
@@ -331,88 +398,108 @@ export default function UserDashboardPage() {
       openAuthModal('verify');
       return;
     }
-    setFeedback(null);
-    setCheckoutDraw(draw);
-  };
-
-  const handleSyncAndIssueOrder = async (tx: PaymentTransactionRecord) => {
-    if (!user || syncingOrderId) return;
-    if (!isOnline) {
+    if (publicUser.accountStatus === 'SUSPENDED') {
       setFeedback({
         type: 'err',
-        text: 'Internet connection is offline. Reconnect before syncing payment status.',
+        text: 'Your participant account is currently suspended. Contact support for help.',
       });
       return;
     }
-    setSyncingOrderId(tx.orderId);
     setFeedback(null);
-    try {
-      const token = await user.getIdToken();
-      const recRes = await fetch('/api/payments/reconcile', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({ orderId: tx.orderId }),
-        cache: 'no-store',
-      });
-      const recData = (await recRes.json().catch(() => ({}))) as {
-        error?: string;
-        status?: string;
-        alreadyIssued?: boolean;
-        authorizedForIssuance?: boolean;
-        needsTicketIssuance?: boolean;
-        failureReason?: string;
-        utrNumber?: string;
-      };
-      if (!recRes.ok) {
-        throw new Error(recData.error || 'Unable to sync order status.');
+    router.push(`/payment/checkout?drawId=${encodeURIComponent(draw.drawId)}`);
+  };
+
+  const handleRecoverVerifiedOrder = useCallback(
+    async (tx: PaymentTransactionRecord, silent = false) => {
+      if (!user || !isEmailVerified) return;
+      if (!silent) {
+        setRecoveringOrderId(tx.orderId);
+        setFeedback(null);
       }
-      if (recData.alreadyIssued) {
-        await loadDashboardData();
-        setFeedback({ type: 'ok', text: `Tickets for order ${tx.orderId} are already issued.` });
-        return;
-      }
-      if (recData.authorizedForIssuance && recData.needsTicketIssuance) {
-        const res = await enterDemonstrationDraw(
-          user.uid,
-          tx.drawId,
-          publicUser?.displayName || user.displayName || 'Participant',
-          {
-            method: tx.gatewayMode || 'UPI_GATEWAY',
-            ref: recData.utrNumber || tx.utrNumber || tx.orderId,
-            amount: tx.amount,
-            currency: tx.currency,
-            orderId: tx.orderId,
-            utrNumber: recData.utrNumber || tx.utrNumber,
-            bearerToken: token,
+      try {
+        const token = await user.getIdToken();
+        const res = await fetch('/api/payments/verify-and-issue', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
           },
-          tx.quantity,
-        );
-        setSelectedTicket(res.ticket);
-        await Promise.all([loadDashboardData(), refreshPlatformData()]);
-        setFeedback({
-          type: 'ok',
-          text: `Payment confirmed! Issued ${res.tickets.length} ticket(s) for ${tx.drawName}.`,
+          body: JSON.stringify({
+            orderId: tx.orderId,
+            ...(tx.utrNumber ? { transactionRef: tx.utrNumber } : {}),
+            triggerSource: 'STATUS_PAGE',
+          }),
+          cache: 'no-store',
         });
-        return;
+        const data = (await res.json().catch(() => ({}))) as {
+          ticketsIssued?: boolean;
+          issuedNow?: boolean;
+          tickets?: TicketRecord[];
+          ticketErrorReason?: string;
+          error?: string;
+        };
+        if (data.ticketsIssued || (data.tickets && data.tickets.length > 0)) {
+          await Promise.all([loadDashboardData(), refreshUserData()]);
+          setFeedback({
+            type: 'ok',
+            text: `Verified payment${tx.utrNumber ? ` (Ref ${tx.utrNumber})` : ''} recovered — ${data.tickets?.length || tx.quantity} ticket(s) are now available in My Tickets.`,
+          });
+        } else if (!silent) {
+          setFeedback({
+            type: 'err',
+            text:
+              data.ticketErrorReason ||
+              data.error ||
+              'Ticket recovery is queued for this verified payment. Please do not pay again.',
+          });
+        }
+      } catch {
+        if (!silent) {
+          setFeedback({
+            type: 'err',
+            text: 'Unable to reach ticket recovery service right now. Please try again shortly.',
+          });
+        }
+      } finally {
+        if (!silent) setRecoveringOrderId('');
       }
-      await loadDashboardData();
-      setFeedback({
-        type: recData.status === 'PAYMENT_FAILED' ? 'err' : 'ok',
-        text:
-          recData.status === 'PAYMENT_FAILED'
-            ? recData.failureReason || `Order ${tx.orderId} failed or expired.`
-            : `Order ${tx.orderId} status: ${recData.status || tx.status}.`,
-      });
-    } catch (err) {
-      setFeedback({
-        type: 'err',
-        text: err instanceof Error ? err.message : 'Unable to sync payment order.',
-      });
-    } finally {
-      setSyncingOrderId(null);
+    },
+    [isEmailVerified, loadDashboardData, refreshUserData, user],
+  );
+
+  useEffect(() => {
+    if (!authReady || !user || !isEmailVerified || !isOnline || paymentTxs.length === 0) return;
+    const pendingVerified = paymentTxs.filter(
+      (tx) =>
+        tx.status === 'PAYMENT_SUCCESSFUL' &&
+        !tx.ticketsIssued &&
+        !autoRecoveredOrdersRef.current.has(tx.orderId),
+    );
+    if (pendingVerified.length === 0) return;
+    for (const tx of pendingVerified) {
+      autoRecoveredOrdersRef.current.add(tx.orderId);
+      void handleRecoverVerifiedOrder(tx, true);
+    }
+  }, [authReady, handleRecoverVerifiedOrder, isEmailVerified, isOnline, paymentTxs, user]);
+
+  const handleViewOrderTicket = async (tx: PaymentTransactionRecord) => {
+    if (!user) return;
+    const issuedIds = new Set(tx.issuedTicketIds || []);
+    let matched = tickets.filter(
+      (t) => t.paymentOrderId === tx.orderId || issuedIds.has(t.ticketId),
+    );
+    if (matched.length === 0) {
+      const latestTickets = await fetchUserTickets(user.uid).catch(() => [] as TicketRecord[]);
+      if (latestTickets.length > 0) {
+        setTickets(latestTickets);
+        matched = latestTickets.filter(
+          (t) => t.paymentOrderId === tx.orderId || issuedIds.has(t.ticketId),
+        );
+      }
+    }
+    setActiveTab('tickets');
+    if (matched.length > 0) {
+      setSelectedTicket(matched[0]);
     }
   };
 
@@ -552,31 +639,6 @@ export default function UserDashboardPage() {
     <>
       <SiteHeader />
       <AuthModal />
-      <TicketBuyModal
-        draw={checkoutDraw}
-        uid={user?.uid ?? null}
-        displayName={publicUser?.displayName || user?.displayName || 'Participant'}
-        existingDrawTicketCount={
-          checkoutDraw ? tickets.filter((t) => t.drawId === checkoutDraw.drawId).length : 0
-        }
-        onClose={() => setCheckoutDraw(null)}
-        onPurchased={async (ticket, drawClosedAutomatically, allTickets) => {
-          setCheckoutDraw(null);
-          setSelectedTicket(ticket);
-          const count = allTickets?.length || 1;
-          const ticketLabel =
-            count > 1
-              ? `${count} tickets (${allTickets![0].ticketId} – ${allTickets![count - 1].ticketId})`
-              : `Ticket ${ticket.ticketId}`;
-          setFeedback({
-            type: 'ok',
-            text: drawClosedAutomatically
-              ? `${ticketLabel} purchased! Capacity reached — 2-hour verification countdown started.`
-              : `${ticketLabel} purchased and generated for ${ticket.drawName}.`,
-          });
-          await Promise.all([loadDashboardData(), refreshPlatformData()]);
-        }}
-      />
       <TicketPassModal ticket={selectedTicket} onClose={() => setSelectedTicket(null)} />
 
       <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-8 sm:px-6 lg:px-8">
@@ -933,47 +995,6 @@ export default function UserDashboardPage() {
                 </div>
               )}
 
-              {/* Recovery Banner for Paid/Processing Orders Not Yet Issued */}
-              {paymentTxs.some(
-                (tx) =>
-                  !tx.ticketsIssued &&
-                  (tx.status === 'PAYMENT_SUCCESSFUL' || tx.status === 'PAYMENT_PROCESSING'),
-              ) && (
-                <div className="rounded-2xl border border-emerald-500/45 bg-emerald-950/30 p-4 text-xs text-emerald-100">
-                  <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
-                    <div>
-                      <p className="font-semibold text-emerald-300">
-                        Payment Sync &amp; Ticket Recovery Available
-                      </p>
-                      <p className="mt-0.5 text-[11px] text-emerald-100/85">
-                        You have a verified or processing payment order waiting to issue tickets.
-                        Click to sync or generate your tickets cleanly.
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const target =
-                          paymentTxs.find(
-                            (tx) => !tx.ticketsIssued && tx.status === 'PAYMENT_SUCCESSFUL',
-                          ) ||
-                          paymentTxs.find(
-                            (tx) => !tx.ticketsIssued && tx.status === 'PAYMENT_PROCESSING',
-                          );
-                        if (target) void handleSyncAndIssueOrder(target);
-                      }}
-                      disabled={syncingOrderId !== null}
-                      className="gold-cta-btn inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-55"
-                    >
-                      <RefreshCw
-                        className={`h-3.5 w-3.5 ${syncingOrderId ? 'animate-spin' : ''}`}
-                      />
-                      <span>{syncingOrderId ? 'Syncing...' : 'Sync & Issue Tickets'}</span>
-                    </button>
-                  </div>
-                </div>
-              )}
-
               {feedback && (
                 <div
                   className={`rounded-xl border px-4 py-3 text-xs ${
@@ -1054,7 +1075,7 @@ export default function UserDashboardPage() {
                       <>
                         {/* Mobile Cards */}
                         <div className="mt-4 space-y-2.5 sm:hidden">
-                          {tickets.slice(0, 5).map((t) => (
+                          {tickets.slice(0, 10).map((t) => (
                             <div
                               key={t.ticketId}
                               className="flex items-center justify-between gap-3 rounded-xl border border-white/10 bg-black/45 p-3 text-xs"
@@ -1065,16 +1086,27 @@ export default function UserDashboardPage() {
                                 </p>
                                 <p className="mt-0.5 truncate text-[#f3f1eb]">{t.drawName}</p>
                                 <p className="mt-0.5 text-[11px] text-[#a8a49c]">
-                                  {t.ticketStatus} · {t.resultStatus}
+                                  {formatTicketPrice(t.ticketPrice, t.currency)} · {t.ticketStatus} ·{' '}
+                                  {t.resultStatus}
                                 </p>
                               </div>
-                              <button
-                                type="button"
-                                onClick={() => setSelectedTicket(t)}
-                                className="min-h-[38px] shrink-0 rounded-lg border border-[#d4af37]/40 bg-[#d4af37]/10 px-3 py-1.5 text-xs font-semibold text-[#f3d27a]"
-                              >
-                                View
-                              </button>
+                              <div className="flex shrink-0 items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setSelectedTicket(t)}
+                                  className="min-h-[38px] rounded-lg border border-[#d4af37]/40 bg-[#d4af37]/10 px-3 py-1.5 text-xs font-semibold text-[#f3d27a]"
+                                >
+                                  View
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => downloadTicketPassHtml(t)}
+                                  aria-label={`Download ticket ${t.ticketId}`}
+                                  className="inline-flex min-h-[38px] items-center justify-center rounded-lg border border-emerald-500/40 bg-emerald-950/35 px-2.5 py-1.5 text-xs font-semibold text-emerald-300"
+                                >
+                                  <Download className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
                             </div>
                           ))}
                         </div>
@@ -1084,29 +1116,49 @@ export default function UserDashboardPage() {
                           <table className="w-full text-left text-xs">
                             <thead className="border-b border-white/10 text-[#a8a49c]">
                               <tr>
-                                <th className="py-2.5 pr-4">Ticket ID</th>
-                                <th className="py-2.5 pr-4">Draw</th>
+                                <th className="py-2.5 pr-4">Unique Ticket Number</th>
+                                <th className="py-2.5 pr-4">Draw Name</th>
+                                <th className="py-2.5 pr-4">Draw Price</th>
                                 <th className="py-2.5 pr-4">Status</th>
-                                <th className="py-2.5 text-right">Pass</th>
+                                <th className="py-2.5 text-right">Actions</th>
                               </tr>
                             </thead>
                             <tbody className="divide-y divide-white/10">
-                              {tickets.slice(0, 5).map((t) => (
+                              {tickets.slice(0, 10).map((t) => (
                                 <tr key={t.ticketId}>
                                   <td className="font-mono-tabular py-3 pr-4 font-semibold text-[#f3d27a]">
                                     {t.ticketId}
                                   </td>
-                                  <td className="py-3 pr-4 text-[#f3f1eb]">{t.drawName}</td>
+                                  <td className="py-3 pr-4 text-[#f3f1eb]">
+                                    <p className="font-medium">{t.drawName}</p>
+                                    <p className="font-mono-tabular text-[10px] text-[#8d8980]">
+                                      {t.drawId}
+                                      {t.utrNumber ? ` · UTR ${t.utrNumber}` : ''}
+                                      {t.paymentMethod === 'ADMIN_GIFT' ? ' · Admin Gift' : ''}
+                                    </p>
+                                  </td>
+                                  <td className="font-mono-tabular py-3 pr-4 text-emerald-300">
+                                    {typeof t.ticketPrice === 'number' && t.ticketPrice > 0
+                                      ? formatTicketPrice(t.ticketPrice, t.currency)
+                                      : 'Free'}
+                                  </td>
                                   <td className="py-3 pr-4 text-[#a8a49c]">
                                     {t.ticketStatus} · {t.resultStatus}
                                   </td>
-                                  <td className="py-3 text-right">
+                                  <td className="py-3 text-right whitespace-nowrap space-x-3">
                                     <button
                                       type="button"
                                       onClick={() => setSelectedTicket(t)}
                                       className="text-xs font-semibold text-[#f3d27a] hover:underline"
                                     >
                                       View Ticket
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => downloadTicketPassHtml(t)}
+                                      className="text-xs font-semibold text-emerald-300 hover:underline"
+                                    >
+                                      Download
                                     </button>
                                   </td>
                                 </tr>
@@ -1126,10 +1178,11 @@ export default function UserDashboardPage() {
                   <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
                     <div>
                       <h2 className="font-display text-xl font-bold text-[#f3f1eb]">
-                        My Tickets
+                        My Tickets ({tickets.length})
                       </h2>
                       <p className="text-xs text-[#a8a49c]">
-                        18+ adults only · Voluntary ticket entries at your own discretion.
+                        All verified tickets with draw details, holder name, payment UTR, and
+                        downloadable passes.
                       </p>
                     </div>
                     <div className="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:flex-wrap sm:items-center">
@@ -1139,7 +1192,7 @@ export default function UserDashboardPage() {
                           type="text"
                           value={ticketQuery}
                           onChange={(e) => setTicketQuery(e.target.value)}
-                          placeholder="Search BG-DEMO ID..."
+                          placeholder="Search ticket, draw, order, UTR..."
                           className="w-full rounded-lg border border-white/15 bg-black/50 py-2 pl-8 pr-3 text-base text-[#f3f1eb] focus:border-[#d4af37] focus:outline-none sm:text-xs"
                         />
                       </div>
@@ -1166,56 +1219,183 @@ export default function UserDashboardPage() {
                   </div>
 
                   {filteredTickets.length === 0 ? (
-                    <p className="mt-6 text-sm text-[#a8a49c]">
-                      No tickets match your current filters.
-                    </p>
+                    <div className="mt-6 rounded-xl border border-white/10 bg-black/35 p-6 text-center">
+                      <p className="text-sm text-[#a8a49c]">
+                        {tickets.length === 0
+                          ? 'No tickets in your account yet. Enter an active draw to get your first ticket.'
+                          : 'No tickets match your current filters.'}
+                      </p>
+                      {tickets.length === 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('draws')}
+                          className="gold-cta-btn mt-4 min-h-[42px] rounded-xl px-4 py-2 text-xs font-semibold"
+                        >
+                          Browse Available Draws
+                        </button>
+                      )}
+                    </div>
                   ) : (
                     <div className="mt-6 grid grid-cols-1 gap-4 md:grid-cols-2">
-                      {filteredTickets.map((t) => (
-                        <div
-                          key={t.ticketId}
-                          className="rounded-xl border border-[#d4af37]/30 bg-black/45 p-4 sm:p-5"
-                        >
-                          <div className="flex flex-wrap items-start justify-between gap-2">
-                            <div className="min-w-0">
-                              <p className="text-[11px] text-[#a8a49c]">Ticket ID</p>
-                              <p className="font-mono-tabular break-all text-base font-bold text-[#f3d27a] sm:text-lg">
-                                {t.ticketId}
-                              </p>
+                      {filteredTickets.map((t) => {
+                        const matchedDraw = draws.find((d) => d.drawId === t.drawId);
+                        const drawPriceText =
+                          typeof t.ticketPrice === 'number' && t.ticketPrice > 0
+                            ? formatTicketPrice(t.ticketPrice, t.currency)
+                            : matchedDraw && typeof matchedDraw.ticketPrice === 'number' && matchedDraw.ticketPrice > 0
+                              ? t.paymentMethod === 'ADMIN_GIFT'
+                                ? `Free Gift (${formatTicketPrice(matchedDraw.ticketPrice, matchedDraw.currency)} Draw)`
+                                : formatTicketPrice(matchedDraw.ticketPrice, matchedDraw.currency)
+                              : 'Free Entry';
+                        return (
+                          <div
+                            key={t.ticketId}
+                            className="flex flex-col justify-between rounded-xl border border-[#d4af37]/30 bg-black/45 p-4 sm:p-5"
+                          >
+                            <div>
+                              <div className="flex flex-wrap items-start justify-between gap-2">
+                                <div className="min-w-0">
+                                  <p className="text-[11px] text-[#a8a49c]">Unique Ticket Number</p>
+                                  <p className="font-mono-tabular break-all text-base font-bold text-[#f3d27a] sm:text-lg">
+                                    {t.ticketNumber || t.ticketId}
+                                  </p>
+                                  {t.ticketNumber && t.ticketNumber !== t.ticketId && (
+                                    <p className="font-mono-tabular truncate text-[10px] text-[#a8a49c]">
+                                      ID: {t.ticketId}
+                                    </p>
+                                  )}
+                                </div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => setSelectedTicket(t)}
+                                    className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-lg border border-[#d4af37]/40 bg-[#d4af37]/10 px-3 py-1.5 text-xs font-semibold text-[#f3d27a] hover:bg-[#d4af37]/20"
+                                  >
+                                    <Ticket className="h-3.5 w-3.5" />
+                                    <span>View Ticket</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void printTicketPdf(t)}
+                                    className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-950/40 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-950/65"
+                                  >
+                                    <Printer className="h-3.5 w-3.5" />
+                                    <span>PDF</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void downloadTicketPassHtml(t)}
+                                    aria-label={`Download ticket ${t.ticketId}`}
+                                    className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 text-xs font-semibold text-[#e7e2d8] hover:border-[#d4af37]/40"
+                                  >
+                                    <Download className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                                <span className="rounded border border-emerald-500/40 bg-emerald-950/45 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
+                                  {t.ticketStatus}
+                                </span>
+                                {t.paymentMethod === 'ADMIN_GIFT' && (
+                                  <span className="inline-flex items-center gap-1 rounded border border-emerald-400/45 bg-emerald-950/55 px-2 py-0.5 text-[10px] font-bold text-emerald-200">
+                                    <Gift className="h-3 w-3" />
+                                    Admin Gift · Free
+                                  </span>
+                                )}
+                                <span className="rounded border border-[#d4af37]/35 bg-[#d4af37]/10 px-2 py-0.5 text-[10px] font-semibold text-[#f3d27a]">
+                                  {t.paymentStatus || 'PAID'} · {drawPriceText}
+                                </span>
+                                <span className="rounded border border-white/15 bg-white/5 px-2 py-0.5 text-[10px] text-[#c9c5bc]">
+                                  Result: {t.resultStatus}
+                                </span>
+                              </div>
+
+                              <div className="mt-3.5 grid grid-cols-2 gap-x-3 gap-y-2.5 border-t border-white/10 pt-3 text-xs">
+                                <div className="min-w-0">
+                                  <p className="text-[10px] text-[#8d8980]">Draw Name</p>
+                                  <p className="truncate font-semibold text-[#f3f1eb]">
+                                    {t.drawName}
+                                  </p>
+                                  <p className="font-mono-tabular truncate text-[11px] text-[#d4af37]">
+                                    {t.drawId}
+                                    {matchedDraw?.prizeTitle ? ` · ${matchedDraw.prizeTitle}` : ''}
+                                  </p>
+                                </div>
+                                <div className="min-w-0">
+                                  <p className="text-[10px] text-[#8d8980]">Draw Price</p>
+                                  <p className="font-mono-tabular truncate font-bold text-emerald-300">
+                                    {drawPriceText}
+                                  </p>
+                                  <p className="text-[11px] text-[#a8a49c]">
+                                    {t.paymentStatus || 'PAID'}
+                                  </p>
+                                </div>
+                                <div className="min-w-0">
+                                  <p className="text-[10px] text-[#8d8980]">Ticket Holder</p>
+                                  <p className="truncate text-[#e7e2d8]">{t.displayName}</p>
+                                </div>
+                                <div className="min-w-0">
+                                  <p className="text-[10px] text-[#8d8980]">Issued On</p>
+                                  <p className="truncate text-[#c9c5bc]">
+                                    {formatTicketDateLabel(t.entryDate)}
+                                  </p>
+                                </div>
+                                {t.paymentOrderId && (
+                                  <div className="min-w-0">
+                                    <p className="text-[10px] text-[#8d8980]">Order ID</p>
+                                    <p className="font-mono-tabular truncate text-[11px] text-[#a8a49c]">
+                                      {t.paymentOrderId}
+                                    </p>
+                                  </div>
+                                )}
+                                {(t.utrNumber || t.paymentRef) && (
+                                  <div className="min-w-0">
+                                    <p className="text-[10px] text-[#8d8980]">
+                                      {t.utrNumber ? 'Verified UTR' : 'Payment Ref'}
+                                    </p>
+                                    <p className="font-mono-tabular truncate text-[11px] text-emerald-300/90">
+                                      {t.utrNumber || t.paymentRef}
+                                    </p>
+                                  </div>
+                                )}
+                                  {matchedDraw &&
+                                    (matchedDraw.closingTime || matchedDraw.finalResultTime) && (
+                                      <div className="col-span-2 min-w-0">
+                                        <p className="text-[10px] text-[#8d8980]">Draw Schedule</p>
+                                        <p className="truncate text-[11px] text-[#c9c5bc]">
+                                          {matchedDraw.closingTime
+                                            ? `Closing: ${formatDrawTiming(matchedDraw.closingTime)}`
+                                            : ''}
+                                          {matchedDraw.closingTime && matchedDraw.finalResultTime
+                                            ? ' · '
+                                            : ''}
+                                          {matchedDraw.finalResultTime
+                                            ? `Result: ${formatDrawTiming(matchedDraw.finalResultTime)}`
+                                            : ''}
+                                        </p>
+                                      </div>
+                                    )}
+                              </div>
                             </div>
-                            <button
-                              type="button"
-                              onClick={() => setSelectedTicket(t)}
-                              className="inline-flex min-h-[40px] shrink-0 items-center gap-1.5 rounded-lg border border-[#d4af37]/40 bg-[#d4af37]/10 px-3 py-1.5 text-xs font-semibold text-[#f3d27a] hover:bg-[#d4af37]/20"
-                            >
-                              <Ticket className="h-3.5 w-3.5" />
-                              <span>View / Download</span>
-                            </button>
                           </div>
-                          <div className="mt-4 space-y-1 text-xs text-[#c9c5bc]">
-                            <p className="truncate">Draw: {t.drawName}</p>
-                            <p className="font-mono-tabular text-[#a8a49c]">
-                              Draw ID: {t.drawId} · {t.ticketStatus} · {t.resultStatus}
-                            </p>
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </section>
               )}
 
-              {/* 2B. PAYMENTS & REFUNDS */}
+              {/* 2B. PAYMENTS & REFUNDS (Status-Only Ledger) */}
               {activeTab === 'payments' && (
                 <section className="gold-border-surface rounded-2xl p-4 sm:p-6">
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div>
                       <h2 className="font-display text-xl font-bold text-[#f3f1eb]">
-                        Payments &amp; Refund History
+                        Payments &amp; Refund Status
                       </h2>
                       <p className="text-xs text-[#a8a49c]">
-                        Track UPI order verification, UTR confirmation, ticket issuance, and any
-                        refunds.
+                        Live payment verification statuses, UTR references, and refund records.
                       </p>
                     </div>
                     <button
@@ -1235,88 +1415,129 @@ export default function UserDashboardPage() {
                     </p>
                   ) : (
                     <div className="mt-5 space-y-3">
-                      {paymentTxs.map((tx) => (
-                        <div
-                          key={tx.orderId}
-                          className="rounded-xl border border-white/10 bg-black/45 p-4 text-xs"
-                        >
-                          <div className="flex flex-wrap items-start justify-between gap-2">
-                            <div>
-                              <p className="font-mono-tabular font-bold text-[#f3d27a]">
-                                {tx.orderId}
-                              </p>
-                              <p className="mt-0.5 font-medium text-[#f3f1eb]">
-                                {tx.drawName} · {tx.quantity} Ticket{tx.quantity > 1 ? 's' : ''}
-                              </p>
-                            </div>
-                            <div className="text-right">
-                              <p className="font-mono-tabular text-sm font-bold text-emerald-300">
-                                {formatTicketPrice(tx.amount, tx.currency)}
-                              </p>
-                              <span
-                                className={`mt-1 inline-block rounded px-2 py-0.5 text-[10px] font-bold ${
-                                  tx.status === 'PAYMENT_SUCCESSFUL'
-                                    ? 'border border-emerald-500/40 bg-emerald-950/40 text-emerald-300'
-                                    : tx.status.startsWith('REFUND_')
-                                      ? 'border border-sky-500/40 bg-sky-950/40 text-sky-200'
-                                      : tx.status === 'PAYMENT_FAILED'
-                                        ? 'border border-red-500/40 bg-red-950/40 text-red-200'
-                                        : 'border border-amber-500/40 bg-amber-950/40 text-amber-200'
-                                }`}
-                              >
-                                {tx.status}
-                              </span>
-                            </div>
-                          </div>
+                      {paymentTxs.map((tx) => {
+                        const statusLabel =
+                          tx.status === 'PAYMENT_SUCCESSFUL'
+                            ? 'PAID & VERIFIED'
+                            : tx.status === 'PAYMENT_PROCESSING'
+                              ? 'PROCESSING'
+                              : tx.status === 'PAYMENT_PENDING'
+                                ? 'PENDING VERIFICATION'
+                                : tx.status === 'PAYMENT_CANCELLED'
+                                  ? 'PAYMENT CANCELLED'
+                                  : tx.status === 'PAYMENT_FAILED'
+                                    ? 'PAYMENT FAILED'
+                                    : tx.status.replace(/_/g, ' ');
 
-                          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-2.5 text-[11px] text-[#a8a49c]">
-                            <div className="space-y-0.5">
-                              {tx.utrNumber && (
-                                <p className="font-mono-tabular">UTR: {tx.utrNumber}</p>
-                              )}
-                              {tx.ticketsIssued && tx.issuedTicketIds && (
-                                <p className="font-mono-tabular text-emerald-300">
-                                  Tickets Issued: {tx.issuedTicketIds.join(', ')}
+                        const isPendingOrRetry =
+                          tx.status === 'PAYMENT_PENDING' ||
+                          tx.status === 'PAYMENT_PROCESSING' ||
+                          (tx.status === 'PAYMENT_SUCCESSFUL' && !tx.ticketsIssued);
+
+                        return (
+                          <div
+                            key={tx.orderId}
+                            className="rounded-xl border border-white/10 bg-black/45 p-4 text-xs"
+                          >
+                            <div className="flex flex-wrap items-start justify-between gap-2">
+                              <div>
+                                <p className="font-mono-tabular font-bold text-[#f3d27a]">
+                                  {tx.orderId}
                                 </p>
-                              )}
-                              {tx.refundId && (
-                                <p className="font-mono-tabular text-sky-300">
-                                  Refund {tx.refundId} ·{' '}
-                                  {formatTicketPrice(tx.refundAmount, tx.currency)} (
-                                  {tx.refundStatus || tx.status})
-                                  {tx.refundUtr ? ` · Refund UTR: ${tx.refundUtr}` : ''}
+                                <p className="mt-0.5 font-medium text-[#f3f1eb]">
+                                  {tx.drawName} · {tx.quantity} Ticket{tx.quantity > 1 ? 's' : ''}
                                 </p>
-                              )}
-                              {tx.failureReason && (
-                                <p className="text-red-300">{tx.failureReason}</p>
-                              )}
+                              </div>
+                              <div className="text-right">
+                                <p className="font-mono-tabular text-sm font-bold text-emerald-300">
+                                  {formatTicketPrice(tx.amount, tx.currency)}
+                                </p>
+                                <span
+                                  className={`mt-1 inline-block rounded px-2 py-0.5 text-[10px] font-bold ${
+                                    tx.status === 'PAYMENT_SUCCESSFUL'
+                                      ? 'border border-emerald-500/40 bg-emerald-950/40 text-emerald-300'
+                                      : tx.status.startsWith('REFUND_')
+                                        ? 'border border-sky-500/40 bg-sky-950/40 text-sky-200'
+                                        : tx.status === 'PAYMENT_FAILED'
+                                          ? 'border border-red-500/40 bg-red-950/40 text-red-200'
+                                          : tx.status === 'PAYMENT_CANCELLED'
+                                            ? 'border border-zinc-500/40 bg-zinc-900 text-zinc-200'
+                                            : 'border border-amber-500/40 bg-amber-950/40 text-amber-200'
+                                  }`}
+                                >
+                                  {statusLabel}
+                                </span>
+                              </div>
                             </div>
 
-                            {!tx.ticketsIssued &&
-                              (tx.status === 'PAYMENT_PENDING' ||
-                                tx.status === 'PAYMENT_PROCESSING' ||
-                                tx.status === 'PAYMENT_SUCCESSFUL') && (
+                            <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-white/10 pt-2.5 text-[11px] text-[#a8a49c]">
+                              <div className="space-y-0.5">
+                                {(tx.gatewayPaymentId || tx.utrNumber) && (
+                                  <p className="font-mono-tabular">
+                                    Ref / UTR: {tx.utrNumber || tx.gatewayPaymentId}
+                                  </p>
+                                )}
+                                {tx.status === 'PAYMENT_SUCCESSFUL' && !tx.ticketsIssued && (
+                                  <p className="text-amber-300">
+                                    Payment verified — automated ticket generation in progress.
+                                  </p>
+                                )}
+                                {tx.refundId && (
+                                  <p className="font-mono-tabular text-sky-300">
+                                    Refund {tx.refundId} ·{' '}
+                                    {formatTicketPrice(tx.refundAmount, tx.currency)} (
+                                    {tx.refundStatus || tx.status})
+                                    {tx.refundUtr ? ` · Refund UTR: ${tx.refundUtr}` : ''}
+                                  </p>
+                                )}
+                                {tx.failureReason && (
+                                  <p className="text-red-300">{tx.failureReason}</p>
+                                )}
+                              </div>
+
+                              {tx.ticketsIssued ? (
                                 <button
                                   type="button"
-                                  disabled={syncingOrderId === tx.orderId}
-                                  onClick={() => void handleSyncAndIssueOrder(tx)}
-                                  className="gold-cta-btn inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+                                  onClick={() => void handleViewOrderTicket(tx)}
+                                  className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-950/45 px-3.5 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-950/65"
                                 >
-                                  <RefreshCw
-                                    className={`h-3 w-3 ${
-                                      syncingOrderId === tx.orderId ? 'animate-spin' : ''
-                                    }`}
-                                  />
-                                  <span>
-                                    {tx.status === 'PAYMENT_SUCCESSFUL'
-                                      ? 'Issue Tickets Now'
-                                      : 'Sync Payment'}
-                                  </span>
+                                  <Ticket className="h-3.5 w-3.5" />
+                                  <span>View Ticket</span>
                                 </button>
-                              )}
+                              ) : isPendingOrRetry ? (
+                                <div className="flex flex-wrap items-center gap-2">
+                                  {tx.status === 'PAYMENT_SUCCESSFUL' && (
+                                    <button
+                                      type="button"
+                                      disabled={recoveringOrderId === tx.orderId}
+                                      onClick={() => void handleRecoverVerifiedOrder(tx)}
+                                      className="gold-cta-btn inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold disabled:opacity-50"
+                                    >
+                                      <RefreshCw
+                                        className={`h-3.5 w-3.5 ${
+                                          recoveringOrderId === tx.orderId ? 'animate-spin' : ''
+                                        }`}
+                                      />
+                                      <span>
+                                        {recoveringOrderId === tx.orderId
+                                          ? 'Issuing...'
+                                          : 'Complete Ticket Issue'}
+                                      </span>
+                                    </button>
+                                  )}
+                                  <Link
+                                    href={`/payment/${encodeURIComponent(tx.orderId)}`}
+                                    className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg border border-[#d4af37]/40 bg-[#d4af37]/10 px-3 py-1.5 text-xs font-semibold text-[#f3d27a] hover:bg-[#d4af37]/20"
+                                  >
+                                    <span>View Payment Status</span>
+                                    <ExternalLink className="h-3 w-3" />
+                                  </Link>
+                                </div>
+                              ) : null}
+                            </div>
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </section>

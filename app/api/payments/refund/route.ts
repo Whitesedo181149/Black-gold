@@ -97,7 +97,7 @@ export async function POST(req: NextRequest) {
     const cfg = getPaymentGatewayConfig();
     if (cfg.externalGatewayConfigured) {
       const gwRefund = await callExternalPaymentGateway<Record<string, unknown>>(
-        '/api/orders/refund',
+        '/orders/refund',
         {
           method: 'POST',
           body: {

@@ -3,6 +3,7 @@
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -16,7 +17,7 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { db, deleteCurrentAuthUser } from './firebase';
+import { auth, db, deleteCurrentAuthUser } from './firebase';
 import { handleFirestoreError, OperationType } from './firestore-errors';
 import {
   ADMIN_BOOTSTRAP_EMAIL,
@@ -318,11 +319,45 @@ export async function fetchDemonstrationWinners(): Promise<DemonstrationWinner[]
   }
 }
 
+function getTicketSortScore(ticket: TicketRecord): { timeMs: number; seq: number } {
+  let timeMs = 0;
+  const raw = ticket.entryDate as
+    | { toMillis?: () => number; seconds?: number }
+    | Date
+    | string
+    | number
+    | undefined;
+  if (raw && typeof raw === 'object') {
+    if (typeof (raw as { toMillis?: unknown }).toMillis === 'function') {
+      timeMs = Number((raw as { toMillis: () => number }).toMillis()) || 0;
+    } else if (typeof (raw as { seconds?: unknown }).seconds === 'number') {
+      timeMs = Number((raw as { seconds: number }).seconds) * 1000;
+    } else if (raw instanceof Date) {
+      timeMs = raw.getTime() || 0;
+    }
+  } else if (typeof raw === 'number' && Number.isFinite(raw)) {
+    timeMs = raw;
+  } else if (typeof raw === 'string') {
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed)) timeMs = parsed;
+  }
+  const match = ticket.ticketId.match(/(\d+)$/);
+  const seq = match ? Number(match[1]) : 0;
+  return { timeMs, seq };
+}
+
 export async function fetchUserTickets(uid: string): Promise<TicketRecord[]> {
   try {
-    const q = query(collection(db, 'tickets'), where('userId', '==', uid), limit(100));
+    const q = query(collection(db, 'tickets'), where('userId', '==', uid), limit(500));
     const snap = await getDocs(q);
-    return snap.docs.map((d) => d.data() as TicketRecord);
+    const items = snap.docs.map((d) => d.data() as TicketRecord);
+    return items.sort((a, b) => {
+      const sa = getTicketSortScore(a);
+      const sb = getTicketSortScore(b);
+      if (sb.seq !== sa.seq) return sb.seq - sa.seq;
+      if (sb.timeMs !== sa.timeMs) return sb.timeMs - sa.timeMs;
+      return b.ticketId.localeCompare(a.ticketId);
+    });
   } catch (error) {
     return handleFirestoreError(error, OperationType.LIST, 'tickets');
   }
@@ -516,7 +551,7 @@ export async function enterDemonstrationDraw(
   tickets: TicketRecord[];
   drawClosedAutomatically: boolean;
 }> {
-  const safeDisplayName = (displayName || 'Participant').trim().slice(0, 80);
+  const safeDisplayName = (displayName || '').trim().slice(0, 80) || 'Participant';
   const safeQty = Number.isFinite(quantity) ? Math.floor(quantity) : 1;
   if (safeQty < 1 || safeQty > MAX_TICKETS_PER_USER_PER_DRAW) {
     throw new Error(`Select between 1 and ${MAX_TICKETS_PER_USER_PER_DRAW} tickets per purchase.`);
@@ -535,7 +570,7 @@ export async function enterDemonstrationDraw(
   const preUnitPrice = typeof preDraw.ticketPrice === 'number' ? preDraw.ticketPrice : 0;
 
   let reconciledAuthorized = preUnitPrice === 0;
-  let reconciledUtr = normalizeUtrNumber(payment?.utrNumber);
+  let reconciledUtr = normalizeUtrNumber(payment?.utrNumber).slice(0, 40);
   const orderId = (payment?.orderId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
 
   if (preUnitPrice > 0) {
@@ -571,7 +606,7 @@ export async function enterDemonstrationDraw(
     }
     reconciledAuthorized = true;
     if (typeof reconcileData.utrNumber === 'string' && reconcileData.utrNumber) {
-      reconciledUtr = normalizeUtrNumber(reconcileData.utrNumber);
+      reconciledUtr = normalizeUtrNumber(reconcileData.utrNumber).slice(0, 40);
     }
   }
 
@@ -590,8 +625,13 @@ export async function enterDemonstrationDraw(
         throw new Error('Draw not found. Ask an Admin to initialize live draws.');
       }
 
+      const rawExistingCount = existingEntrySnap.exists()
+        ? Number(existingEntrySnap.data().ticketCount)
+        : 0;
       const prevUserCount = existingEntrySnap.exists()
-        ? Math.max(1, Number(existingEntrySnap.data().ticketCount || 1))
+        ? Number.isFinite(rawExistingCount) && rawExistingCount >= 1
+          ? Math.floor(rawExistingCount)
+          : 1
         : 0;
 
       if (prevUserCount >= MAX_TICKETS_PER_USER_PER_DRAW) {
@@ -646,17 +686,21 @@ export async function enterDemonstrationDraw(
           );
         }
         if (txData.utrNumber && !reconciledUtr) {
-          reconciledUtr = normalizeUtrNumber(txData.utrNumber);
+          reconciledUtr = normalizeUtrNumber(txData.utrNumber).slice(0, 40);
         }
       }
 
-      const prevCount = counterSnap.exists() ? Number(counterSnap.data().count || 0) : 0;
+      const prevCount = counterSnap.exists()
+        ? Math.max(0, Math.floor(Number(counterSnap.data().count || 0)))
+        : 0;
       const nextCount = prevCount + safeQty;
       const newEntries = draw.currentEntries + safeQty;
       const reachedLimit = newEntries >= draw.maxEntries;
       const countdownEndsAtMs = reachedLimit
-        ? Date.now() + 2 * 60 * 60 * 1000
-        : draw.countdownEndsAtMs;
+        ? Math.floor(Date.now() + 2 * 60 * 60 * 1000)
+        : typeof draw.countdownEndsAtMs === 'number' && Number.isFinite(draw.countdownEndsAtMs)
+          ? Math.floor(draw.countdownEndsAtMs)
+          : undefined;
 
       if (counterSnap.exists()) {
         tx.update(counterRef, { count: nextCount });
@@ -678,12 +722,17 @@ export async function enterDemonstrationDraw(
       const paymentMethod =
         payment?.method?.trim().slice(0, 40) || (expectedUnitPrice > 0 ? 'UPI_GATEWAY' : 'FREE');
 
+      const orderTagRaw = orderId
+        ? orderId.replace(/[^a-zA-Z0-9]/g, '').slice(-6).toUpperCase()
+        : `${Date.now().toString(36).slice(-4)}${Math.random().toString(36).slice(2, 4)}`.toUpperCase();
+      const orderTag = orderTagRaw || 'TKT';
+
       const createdTickets: TicketRecord[] = [];
       const batchTicketIds: string[] = [];
 
       for (let i = 1; i <= safeQty; i++) {
         const seqNum = prevCount + i;
-        const ticketId = `BG-DEMO-${String(seqNum).padStart(6, '0')}`;
+        const ticketId = `BG-DEMO-${orderTag}-${String(seqNum).padStart(6, '0')}`;
         batchTicketIds.push(ticketId);
 
         const qrPayload = JSON.stringify({
@@ -701,11 +750,12 @@ export async function enterDemonstrationDraw(
           payment?.ref?.trim().slice(0, 80) ||
           (orderId ? `${orderId}-${i}`.slice(0, 80) : `FREE-${ticketId}`);
 
+        const safeDrawName = (draw.name || '').trim().slice(0, 140) || drawId;
         const ticketRecord: TicketRecord = {
           ticketId,
           userId: uid,
           drawId,
-          drawName: draw.name,
+          drawName: safeDrawName,
           displayName: safeDisplayName,
           ticketStatus: 'ACTIVE',
           resultStatus: 'PENDING',
@@ -729,11 +779,17 @@ export async function enterDemonstrationDraw(
       const newUserTotalCount = prevUserCount + safeQty;
       const anchorTicketId = batchTicketIds[0];
       if (existingEntrySnap.exists()) {
+        const hasPrevOrderId = Boolean(existingEntrySnap.data()?.lastOrderId);
         tx.update(entryRef, {
           ticketId: anchorTicketId,
           displayName: safeDisplayName,
           ticketCount: newUserTotalCount,
           lastBatchTickets: batchTicketIds,
+          ...(expectedUnitPrice > 0 && orderId
+            ? { lastOrderId: orderId }
+            : hasPrevOrderId
+              ? { lastOrderId: deleteField() }
+              : {}),
           updatedAt: serverTimestamp(),
         });
       } else {
@@ -745,6 +801,7 @@ export async function enterDemonstrationDraw(
           displayName: safeDisplayName,
           ticketCount: newUserTotalCount,
           lastBatchTickets: batchTicketIds,
+          ...(expectedUnitPrice > 0 && orderId ? { lastOrderId: orderId } : {}),
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
@@ -772,19 +829,23 @@ export async function enterDemonstrationDraw(
         ? outcome.ticket.ticketId
         : `${outcome.tickets[0].ticketId} – ${outcome.tickets[outcome.tickets.length - 1].ticketId} (${outcome.tickets.length} tickets)`;
 
-    await setDoc(doc(db, 'notifications', notifId), {
-      notificationId: notifId,
-      userId: uid,
-      title: outcome.drawClosedAutomatically
-        ? `${outcome.tickets.length} Ticket(s) Confirmed & Draw Capacity Reached`
-        : `${outcome.tickets.length} Ticket(s) Confirmed`,
-      message: outcome.drawClosedAutomatically
-        ? `${ticketSummary} issued. Draw ${drawId} reached 100% capacity and entered verification countdown.`
-        : `${ticketSummary} for ${outcome.ticket.drawName} confirmed.`,
-      type: 'DRAW_UPDATE',
-      read: false,
-      createdAt: serverTimestamp(),
-    });
+    try {
+      await setDoc(doc(db, 'notifications', notifId), {
+        notificationId: notifId,
+        userId: uid,
+        title: outcome.drawClosedAutomatically
+          ? `${outcome.tickets.length} Ticket(s) Confirmed & Draw Capacity Reached`
+          : `${outcome.tickets.length} Ticket(s) Confirmed`,
+        message: outcome.drawClosedAutomatically
+          ? `${ticketSummary} issued. Draw ${drawId} reached 100% capacity and entered verification countdown.`
+          : `${ticketSummary} for ${outcome.ticket.drawName} confirmed.`,
+        type: 'DRAW_UPDATE',
+        read: false,
+        createdAt: serverTimestamp(),
+      });
+    } catch (notifErr) {
+      console.warn('Non-blocking notification creation skipped:', notifErr);
+    }
 
     return {
       ticket: outcome.ticket,
@@ -982,51 +1043,122 @@ export async function saveDemonstrationDraw(
   actorEmail: string,
   isNew: boolean,
 ): Promise<void> {
+  const safeDrawId = (draw.drawId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 128);
+  if (!safeDrawId) {
+    throw new Error('A valid Draw ID is required.');
+  }
+
+  const parsedCloseMs = draw.closingTime ? Date.parse(draw.closingTime) : NaN;
+  const rawCountdown =
+    draw.countdownEndsAtMs ?? (!Number.isNaN(parsedCloseMs) ? parsedCloseMs : undefined);
+  const computedCountdown =
+    typeof rawCountdown === 'number' && Number.isFinite(rawCountdown) && rawCountdown > 0
+      ? Math.floor(rawCountdown)
+      : undefined;
+
+  const safeMaxEntries = Math.max(
+    3,
+    Math.min(1_000_000_000, Math.floor(Number(draw.maxEntries) || 1000)),
+  );
+  const safeCurrentEntries = Math.max(
+    0,
+    Math.min(safeMaxEntries, Math.floor(Number(draw.currentEntries) || 0)),
+  );
+  const safeTicketPrice =
+    typeof draw.ticketPrice === 'number' && Number.isFinite(draw.ticketPrice)
+      ? Math.max(0, Math.min(10_000_000, Math.round(draw.ticketPrice * 100) / 100))
+      : 199;
+
+  const normalizedDraw: Record<string, unknown> = {
+    drawId: safeDrawId,
+    name: (draw.name || '').trim().slice(0, 140),
+    description: (draw.description ?? '').trim().slice(0, 1200),
+    prizeTitle: (draw.prizeTitle || '').trim().slice(0, 140),
+    prizeDescription: (draw.prizeDescription || '').trim().slice(0, 1200),
+    prizeImageUrl: (draw.prizeImageUrl || '').trim().slice(0, 200000),
+    ticketPrice: safeTicketPrice,
+    currency: (draw.currency || 'INR').trim().toUpperCase().slice(0, 10) || 'INR',
+    maxEntries: safeMaxEntries,
+    currentEntries: safeCurrentEntries,
+    startDate: (draw.startDate || '').trim().slice(0, 40) || new Date().toISOString().slice(0, 10),
+    ...(draw.closingTime ? { closingTime: draw.closingTime.trim().slice(0, 60) } : {}),
+    ...(draw.finalResultTime ? { finalResultTime: draw.finalResultTime.trim().slice(0, 60) } : {}),
+    status: draw.status,
+    ...(computedCountdown ? { countdownEndsAtMs: computedCountdown } : {}),
+    ...(draw.auditHash ? { auditHash: draw.auditHash.trim().slice(0, 128) } : {}),
+  };
+
   try {
-    const ref = doc(db, 'demonstrationDraws', draw.drawId);
-    const existingSnap = await getDoc(ref);
-    const parsedCloseMs = draw.closingTime ? Date.parse(draw.closingTime) : NaN;
-    const computedCountdown =
-      draw.countdownEndsAtMs ?? (!Number.isNaN(parsedCloseMs) ? parsedCloseMs : undefined);
+    const idToken = auth.currentUser ? await auth.currentUser.getIdToken().catch(() => '') : '';
+    let savedViaServer = false;
+    let actuallyNew = isNew;
 
-    const payload: Record<string, unknown> = {
-      drawId: draw.drawId,
-      name: draw.name,
-      description: draw.description ?? '',
-      prizeTitle: draw.prizeTitle,
-      prizeDescription: draw.prizeDescription,
-      prizeImageUrl: draw.prizeImageUrl,
-      ticketPrice: typeof draw.ticketPrice === 'number' ? draw.ticketPrice : 199,
-      currency: draw.currency || 'INR',
-      maxEntries: draw.maxEntries,
-      currentEntries: draw.currentEntries,
-      startDate: draw.startDate,
-      ...(draw.closingTime ? { closingTime: draw.closingTime } : {}),
-      ...(draw.finalResultTime ? { finalResultTime: draw.finalResultTime } : {}),
-      status: draw.status,
-      ...(computedCountdown ? { countdownEndsAtMs: computedCountdown } : {}),
-      ...(draw.auditHash ? { auditHash: draw.auditHash } : {}),
-      updatedAt: serverTimestamp(),
-    };
-
-    if (!existingSnap.exists()) {
-      await setDoc(ref, {
-        ...payload,
-        createdAt: serverTimestamp(),
+    if (idToken) {
+      const apiRes = await fetch('/api/admin/draws', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`,
+        },
+        body: JSON.stringify(normalizedDraw),
+        cache: 'no-store',
       });
-    } else {
-      await updateDoc(ref, payload);
+      const apiData = (await apiRes.json().catch(() => ({}))) as {
+        saved?: boolean;
+        isNew?: boolean;
+        error?: string;
+      };
+      if (apiRes.status === 400 || apiRes.status === 401 || apiRes.status === 403) {
+        throw new Error(apiData.error || 'Admin privileges required to modify draws.');
+      }
+      if (apiRes.ok && apiData.saved) {
+        savedViaServer = true;
+        actuallyNew = Boolean(apiData.isNew);
+      }
     }
+
+    if (!savedViaServer) {
+      const ref = doc(db, 'demonstrationDraws', safeDrawId);
+      const existingSnap = await getDoc(ref);
+      const hasCreatedAt = Boolean(existingSnap.exists() && existingSnap.data()?.createdAt);
+      const payload: Record<string, unknown> = {
+        ...normalizedDraw,
+        updatedAt: serverTimestamp(),
+      };
+
+      if (!existingSnap.exists()) {
+        actuallyNew = true;
+        await setDoc(ref, {
+          ...payload,
+          createdAt: serverTimestamp(),
+        });
+      } else {
+        actuallyNew = false;
+        await updateDoc(ref, {
+          ...payload,
+          ...(!hasCreatedAt ? { createdAt: serverTimestamp() } : {}),
+        });
+      }
+    }
+
     await logAdminAction(
       actorUid,
       actorEmail,
-      isNew || !existingSnap.exists() ? 'CREATE_DRAW' : 'UPDATE_DRAW',
+      isNew || actuallyNew ? 'CREATE_DRAW' : 'UPDATE_DRAW',
       'demonstrationDraws',
-      draw.drawId,
-      `${isNew ? 'Created' : 'Updated'} draw "${draw.name}" (Price: ${payload.currency} ${payload.ticketPrice}, ${draw.status}, ${draw.currentEntries}/${draw.maxEntries}).`,
+      safeDrawId,
+      `${isNew || actuallyNew ? 'Created' : 'Updated'} draw "${normalizedDraw.name}" (Price: ${normalizedDraw.currency} ${normalizedDraw.ticketPrice}, ${draw.status}, ${safeCurrentEntries}/${safeMaxEntries}).`,
     );
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `demonstrationDraws/${draw.drawId}`);
+    if (
+      error instanceof Error &&
+      (error.message.includes('Admin privileges') ||
+        error.message.includes('at least 2 characters') ||
+        error.message.includes('Valid drawId'))
+    ) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.WRITE, `demonstrationDraws/${safeDrawId}`);
   }
 }
 
@@ -1069,7 +1201,7 @@ export async function adminFetchAllUsers(): Promise<
   Array<{ pub: UserPublic; priv?: UserPrivateProfile }>
 > {
   try {
-    const q = query(collection(db, 'users'), limit(100));
+    const q = query(collection(db, 'users'), limit(250));
     const snap = await getDocs(q);
     const results = await Promise.all(
       snap.docs.map(async (d) => {
@@ -1145,7 +1277,7 @@ export async function adminGiftFreeTickets(params: {
     throw new Error('Please select a recipient user first.');
   }
   if (!drawId) {
-    throw new Error('Please select an active draw first.');
+    throw new Error('Please select a draw first.');
   }
   if (safeQty < 1 || safeQty > 10) {
     throw new Error('You can gift between 1 and 10 tickets per user per draw.');
@@ -1169,9 +1301,9 @@ export async function adminGiftFreeTickets(params: {
       }
 
       const draw = drawSnap.data() as DemonstrationDraw;
-      if (draw.status !== 'ACTIVE') {
+      if (draw.status === 'COMPLETED') {
         throw new Error(
-          `Draw "${draw.name}" is currently ${draw.status}. Activate booking first before gifting tickets.`,
+          `Draw "${draw.name}" is already COMPLETED with finalized winners. Select any open, upcoming, draft, or pending draw.`,
         );
       }
 
@@ -1187,19 +1319,14 @@ export async function adminGiftFreeTickets(params: {
           `${safeDisplayName} already owns ${prevUserCount} ticket(s) in this draw. You can gift at most ${10 - prevUserCount} more.`,
         );
       }
-      if (draw.currentEntries + safeQty > draw.maxEntries) {
-        const slotsLeft = Math.max(0, draw.maxEntries - draw.currentEntries);
-        throw new Error(
-          slotsLeft === 0
-            ? 'This draw has reached maximum capacity. Increase max entries first.'
-            : `Only ${slotsLeft} ticket slot(s) remaining in this draw.`,
-        );
-      }
 
-      const prevCount = counterSnap.exists() ? Number(counterSnap.data().count || 0) : 0;
+      const prevCount = counterSnap.exists()
+        ? Math.max(0, Math.floor(Number(counterSnap.data().count || 0)))
+        : 0;
       const nextCount = prevCount + safeQty;
       const newEntries = draw.currentEntries + safeQty;
-      const reachedLimit = newEntries >= draw.maxEntries;
+      const nextMaxEntries = Math.max(draw.maxEntries, newEntries);
+      const reachedLimit = draw.status === 'ACTIVE' && newEntries >= nextMaxEntries;
       const countdownEndsAtMs = reachedLimit
         ? Date.now() + 2 * 60 * 60 * 1000
         : draw.countdownEndsAtMs;
@@ -1212,7 +1339,8 @@ export async function adminGiftFreeTickets(params: {
 
       const drawUpdate: Record<string, unknown> = {
         currentEntries: newEntries,
-        status: reachedLimit ? 'RESULT_PENDING' : 'ACTIVE',
+        maxEntries: nextMaxEntries,
+        status: reachedLimit ? 'RESULT_PENDING' : draw.status,
         updatedAt: serverTimestamp(),
       };
       if (reachedLimit) {
@@ -1224,11 +1352,12 @@ export async function adminGiftFreeTickets(params: {
       const expectedCurrency = draw.currency || 'INR';
       const batchTicketIds: string[] = [];
       const createdTickets: TicketRecord[] = [];
+      const giftTag = `${Date.now().toString(36).slice(-4)}${Math.random().toString(36).slice(2, 4)}`.toUpperCase();
       const giftRef = `GIFT-${Date.now().toString(36).toUpperCase()}`.slice(0, 40);
 
       for (let i = 1; i <= safeQty; i++) {
         const seqNum = prevCount + i;
-        const ticketId = `BG-DEMO-${String(seqNum).padStart(6, '0')}`;
+        const ticketId = `BG-DEMO-${giftTag}-${String(seqNum).padStart(6, '0')}`;
         batchTicketIds.push(ticketId);
 
         const qrPayload = JSON.stringify({
@@ -1833,7 +1962,9 @@ export async function adminIssuePaidTicketsForOrder(params: {
         );
       }
 
-      const prevCount = counterSnap.exists() ? Number(counterSnap.data().count || 0) : 0;
+      const prevCount = counterSnap.exists()
+        ? Math.max(0, Math.floor(Number(counterSnap.data().count || 0)))
+        : 0;
       const nextCount = prevCount + safeQty;
       const newEntries = draw.currentEntries + safeQty;
       const reachedLimit = newEntries >= draw.maxEntries;
@@ -1863,10 +1994,11 @@ export async function adminIssuePaidTicketsForOrder(params: {
       const cleanUtr = normalizeUtrNumber(order.utrNumber);
       const createdTickets: TicketRecord[] = [];
       const batchTicketIds: string[] = [];
+      const orderTagRaw = safeOrderId.replace(/[^a-zA-Z0-9]/g, '').slice(-6).toUpperCase() || 'TKT';
 
       for (let i = 1; i <= safeQty; i++) {
         const seqNum = prevCount + i;
-        const ticketId = `BG-DEMO-${String(seqNum).padStart(6, '0')}`;
+        const ticketId = `BG-DEMO-${orderTagRaw}-${String(seqNum).padStart(6, '0')}`;
         batchTicketIds.push(ticketId);
 
         const qrPayload = JSON.stringify({

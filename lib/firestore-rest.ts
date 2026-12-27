@@ -104,42 +104,75 @@ export async function writeFirestoreDocWithToken(
   options: { mode: 'create' | 'merge'; timestamps?: string[] } = { mode: 'merge' },
 ): Promise<{ ok: boolean; status: number; error?: string }> {
   const fields: Record<string, FirestoreValue> = {};
+  const tsFields = options.timestamps || [];
+  const tsSet = new Set(tsFields);
+
   for (const [k, v] of Object.entries(data)) {
+    if (tsSet.has(k)) continue;
     const encoded = toFirestoreValue(v);
     if (encoded) fields[k] = encoded;
   }
 
-  const tsFields = options.timestamps || [];
-  const nowTs = new Date().toISOString();
-  for (const tsKey of tsFields) {
-    fields[tsKey] = { timestampValue: nowTs };
+  const fieldKeys = Object.keys(fields);
+  const docName = getDocResourceName(collection, docId);
+  const fieldTransforms = tsFields.map((fieldPath) => ({
+    fieldPath,
+    setToServerValue: 'REQUEST_TIME',
+  }));
+
+  let writeOp: Record<string, unknown>;
+  if (options.mode === 'create') {
+    writeOp = {
+      update: {
+        name: docName,
+        fields,
+      },
+      currentDocument: { exists: false },
+      ...(fieldTransforms.length > 0 ? { updateTransforms: fieldTransforms } : {}),
+    };
+  } else if (fieldKeys.length > 0) {
+    writeOp = {
+      update: {
+        name: docName,
+        fields,
+      },
+      updateMask: { fieldPaths: fieldKeys },
+      currentDocument: { exists: true },
+      ...(fieldTransforms.length > 0 ? { updateTransforms: fieldTransforms } : {}),
+    };
+  } else {
+    writeOp = {
+      transform: {
+        document: docName,
+        fieldTransforms,
+      },
+      currentDocument: { exists: true },
+    };
   }
 
-  const fieldKeys = Object.keys(fields);
-  const url =
-    options.mode === 'create'
-      ? `${getProjectDbBaseUrl()}/${collection}?documentId=${encodeURIComponent(docId)}`
-      : `${getFirestoreDocUrl(collection, docId)}?${fieldKeys
-          .map((k) => `updateMask.fieldPaths=${encodeURIComponent(k)}`)
-          .join('&')}`;
+  const url = `${getProjectDbBaseUrl()}:commit`;
 
   try {
     const res = await fetchWithResilience(
       'firestore',
       url,
       {
-        method: options.mode === 'create' ? 'POST' : 'PATCH',
+        method: 'POST',
         headers: {
           Authorization: `Bearer ${bearerToken}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ fields }),
+        body: JSON.stringify({ writes: [writeOp] }),
       },
-      { timeoutMs: 6000, maxRetries: options.mode === 'merge' ? 1 : 0, idempotent: options.mode === 'merge' },
+      {
+        timeoutMs: 6000,
+        maxRetries: options.mode === 'merge' ? 1 : 0,
+        idempotent: options.mode === 'merge',
+      },
     );
     if (!res.ok) {
       const txt = await res.text().catch(() => '');
-      return { ok: false, status: res.status, error: txt.slice(0, 300) };
+      return { ok: false, status: res.status, error: txt.slice(0, 400) };
     }
     return { ok: true, status: res.status };
   } catch (err) {
@@ -154,8 +187,34 @@ export async function writeFirestoreDocWithToken(
 export async function queryPaymentTxByUtr(
   utrNumber: string,
   bearerToken: string,
+  ownerUid?: string,
 ): Promise<string[]> {
   try {
+    const utrFilter = {
+      fieldFilter: {
+        field: { fieldPath: 'utrNumber' },
+        op: 'EQUAL',
+        value: { stringValue: utrNumber },
+      },
+    };
+    const whereClause = ownerUid
+      ? {
+          compositeFilter: {
+            op: 'AND',
+            filters: [
+              {
+                fieldFilter: {
+                  field: { fieldPath: 'userId' },
+                  op: 'EQUAL',
+                  value: { stringValue: ownerUid },
+                },
+              },
+              utrFilter,
+            ],
+          },
+        }
+      : utrFilter;
+
     const res = await fetchWithResilience(
       'firestore',
       `${getProjectDbBaseUrl()}:runQuery`,
@@ -168,13 +227,7 @@ export async function queryPaymentTxByUtr(
         body: JSON.stringify({
           structuredQuery: {
             from: [{ collectionId: 'paymentTransactions' }],
-            where: {
-              fieldFilter: {
-                field: { fieldPath: 'utrNumber' },
-                op: 'EQUAL',
-                value: { stringValue: utrNumber },
-              },
-            },
+            where: whereClause,
             limit: 5,
           },
         }),
@@ -232,5 +285,262 @@ export async function checkFirestoreHealth(): Promise<{ ok: boolean; latencyMs: 
     return { ok: res.ok || res.status === 404, latencyMs };
   } catch {
     return { ok: false, latencyMs: Math.round((performance.now() - start) * 10) / 10 };
+  }
+}
+
+export function readTimestampIso(field?: FirestoreValue): string {
+  if (typeof field?.timestampValue === 'string') return field.timestampValue;
+  if (typeof field?.stringValue === 'string') return field.stringValue;
+  return '';
+}
+
+export async function beginFirestoreTransaction(
+  bearerToken: string,
+): Promise<{ ok: boolean; transaction?: string; status: number; error?: string }> {
+  try {
+    const res = await fetchWithResilience(
+      'firestore',
+      `${getProjectDbBaseUrl()}:beginTransaction`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${bearerToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ options: { readWrite: {} } }),
+      },
+      { timeoutMs: 6000, maxRetries: 0, idempotent: false },
+    );
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      return { ok: false, status: res.status, error: txt.slice(0, 400) };
+    }
+    const json = (await res.json()) as { transaction?: string };
+    if (!json.transaction) {
+      return { ok: false, status: 500, error: 'Missing transaction token from Firestore.' };
+    }
+    return { ok: true, transaction: json.transaction, status: res.status };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 500,
+      error: err instanceof Error ? err.message : 'beginTransaction failed',
+    };
+  }
+}
+
+export async function rollbackFirestoreTransaction(
+  transaction: string,
+  bearerToken: string,
+): Promise<void> {
+  if (!transaction) return;
+  try {
+    await fetch(`${getProjectDbBaseUrl()}:rollback`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${bearerToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ transaction }),
+    });
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+export async function batchGetFirestoreDocs(
+  docNames: string[],
+  bearerToken: string,
+  transaction?: string,
+): Promise<{
+  ok: boolean;
+  docs: Map<string, FirestoreDocResponse | null>;
+  status: number;
+  error?: string;
+}> {
+  const docs = new Map<string, FirestoreDocResponse | null>();
+  try {
+    const res = await fetchWithResilience(
+      'firestore',
+      `${getProjectDbBaseUrl()}:batchGet`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${bearerToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          documents: docNames,
+          ...(transaction ? { transaction } : {}),
+        }),
+      },
+      { timeoutMs: 6000, maxRetries: 0, idempotent: true },
+    );
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      return { ok: false, docs, status: res.status, error: txt.slice(0, 400) };
+    }
+    const rows = (await res.json()) as Array<{
+      found?: FirestoreDocResponse;
+      missing?: string;
+    }>;
+    for (const row of rows) {
+      if (row.found?.name) {
+        docs.set(row.found.name, row.found);
+      } else if (row.missing) {
+        docs.set(row.missing, null);
+      }
+    }
+    return { ok: true, docs, status: res.status };
+  } catch (err) {
+    return {
+      ok: false,
+      docs,
+      status: 500,
+      error: err instanceof Error ? err.message : 'batchGet failed',
+    };
+  }
+}
+
+export interface FirestoreRestWriteOp {
+  collection: string;
+  docId: string;
+  mode: 'create' | 'merge';
+  data: Record<string, unknown>;
+  timestamps?: string[];
+  updateMaskFieldPaths?: string[];
+}
+
+export async function commitFirestoreTransaction(
+  transaction: string,
+  ops: FirestoreRestWriteOp[],
+  bearerToken: string,
+): Promise<{ ok: boolean; status: number; error?: string }> {
+  const writes = ops.map((op) => {
+    const fields: Record<string, FirestoreValue> = {};
+    const tsFields = op.timestamps || [];
+    const tsSet = new Set(tsFields);
+    for (const [k, v] of Object.entries(op.data)) {
+      if (tsSet.has(k)) continue;
+      const encoded = toFirestoreValue(v);
+      if (encoded) fields[k] = encoded;
+    }
+    const docName = getDocResourceName(op.collection, op.docId);
+    const fieldTransforms = tsFields.map((fieldPath) => ({
+      fieldPath,
+      setToServerValue: 'REQUEST_TIME',
+    }));
+
+    if (op.mode === 'create') {
+      return {
+        update: { name: docName, fields },
+        currentDocument: { exists: false },
+        ...(fieldTransforms.length > 0 ? { updateTransforms: fieldTransforms } : {}),
+      };
+    }
+
+    const maskPaths = op.updateMaskFieldPaths || Object.keys(fields);
+    if (maskPaths.length > 0) {
+      return {
+        update: { name: docName, fields },
+        updateMask: { fieldPaths: maskPaths },
+        currentDocument: { exists: true },
+        ...(fieldTransforms.length > 0 ? { updateTransforms: fieldTransforms } : {}),
+      };
+    }
+
+    return {
+      transform: {
+        document: docName,
+        fieldTransforms,
+      },
+      currentDocument: { exists: true },
+    };
+  });
+
+  try {
+    const res = await fetchWithResilience(
+      'firestore',
+      `${getProjectDbBaseUrl()}:commit`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${bearerToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ transaction, writes }),
+      },
+      { timeoutMs: 8000, maxRetries: 0, idempotent: false },
+    );
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      return { ok: false, status: res.status, error: txt.slice(0, 500) };
+    }
+    return { ok: true, status: res.status };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 500,
+      error: err instanceof Error ? err.message : 'Transaction commit failed',
+    };
+  }
+}
+
+export async function queryTicketsByOrderId(
+  orderId: string,
+  ownerUid: string,
+  bearerToken: string,
+  isAdmin = false,
+): Promise<FirestoreDocResponse[]> {
+  try {
+    const orderFilter = {
+      fieldFilter: {
+        field: { fieldPath: 'paymentOrderId' },
+        op: 'EQUAL',
+        value: { stringValue: orderId },
+      },
+    };
+    const whereClause = isAdmin
+      ? orderFilter
+      : {
+          compositeFilter: {
+            op: 'AND',
+            filters: [
+              {
+                fieldFilter: {
+                  field: { fieldPath: 'userId' },
+                  op: 'EQUAL',
+                  value: { stringValue: ownerUid },
+                },
+              },
+              orderFilter,
+            ],
+          },
+        };
+
+    const res = await fetchWithResilience(
+      'firestore',
+      `${getProjectDbBaseUrl()}:runQuery`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${bearerToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: 'tickets' }],
+            where: whereClause,
+            limit: 15,
+          },
+        }),
+      },
+      { timeoutMs: 5000, maxRetries: 1, idempotent: true },
+    );
+    if (!res.ok) return [];
+    const rows = (await res.json()) as Array<{ document?: FirestoreDocResponse }>;
+    return rows.map((r) => r.document).filter((d): d is FirestoreDocResponse => Boolean(d?.fields));
+  } catch {
+    return [];
   }
 }

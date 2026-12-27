@@ -18,7 +18,8 @@ import {
   writeFirestoreDocWithToken,
 } from '@/lib/firestore-rest';
 import {
-  callExternalPaymentGateway,
+  checkPayQOrderStatus,
+  getOrderCheckoutMeta,
   getPaymentGatewayConfig,
   getServerPaymentConfirmation,
   recordServerPaymentConfirmation,
@@ -27,7 +28,6 @@ import {
   verifyGatewayVerifiedProof,
 } from '@/lib/payment-gateway';
 import {
-  normalizeUtrNumber,
   PAYMENT_ESCALATION_AGE_MS,
   sanitizeOrderId,
 } from '@/lib/payment-shared';
@@ -58,7 +58,10 @@ export async function POST(req: NextRequest) {
       return finish({ error: 'Valid orderId is required.' }, 400);
     }
 
-    const txDoc = await getFirestoreDocWithToken('paymentTransactions', orderId, bearerToken);
+    const [txDoc, checkoutMeta] = await Promise.all([
+      getFirestoreDocWithToken('paymentTransactions', orderId, bearerToken),
+      getOrderCheckoutMeta(orderId),
+    ]);
     if (!txDoc?.fields) {
       return finish({ error: 'Payment order not found.' }, 404);
     }
@@ -74,23 +77,42 @@ export async function POST(req: NextRequest) {
     const ticketsIssued = readBool(f.ticketsIssued);
     const issuedTicketIds = readStrArray(f.issuedTicketIds);
     const drawId = readStr(f.drawId);
+    const drawName = readStr(f.drawName);
     const quantity = Math.max(1, readNum(f.quantity));
+    const unitPrice = readNum(f.unitPrice);
     const amount = readNum(f.amount);
     const currency = readStr(f.currency) || 'INR';
     const utrNumber = readStr(f.utrNumber);
+    const gatewayMode = readStr(f.gatewayMode) || 'PAYQ_UPI_API';
+    const gatewayOrderId = readStr(f.gatewayOrderId);
     const verifiedByAdmin = readStr(f.verifiedByAdmin);
     const gatewayVerifiedSig = readStr(f.gatewayVerifiedSig);
     const expiresAtMs = readNum(f.expiresAtMs);
     const createdAtIso = readStr(f.createdAtIso);
     const escalated = readBool(f.escalatedToAdmin);
 
+    const baseSummary = {
+      orderId,
+      drawId,
+      drawName,
+      quantity,
+      unitPrice,
+      amount,
+      currency,
+      gatewayMode,
+      utrNumber,
+      expiresAtMs,
+      createdAtIso,
+      checkoutUrl: checkoutMeta?.checkoutUrl || '',
+    };
+
     if (ticketsIssued) {
       return finish({
+        ...baseSummary,
         reconciled: true,
         alreadyIssued: true,
         authorizedForIssuance: false,
         needsTicketIssuance: false,
-        orderId,
         status: currentStatus,
         issuedTicketIds,
       });
@@ -115,6 +137,7 @@ export async function POST(req: NextRequest) {
         );
         return finish(
           {
+            ...baseSummary,
             error: 'Payment verification proof missing or invalid. Please contact admin or retry verification.',
             authorizedForIssuance: false,
           },
@@ -122,66 +145,75 @@ export async function POST(req: NextRequest) {
         );
       }
       return finish({
+        ...baseSummary,
         reconciled: true,
         alreadyIssued: false,
         authorizedForIssuance: true,
         needsTicketIssuance: true,
-        orderId,
         status: 'PAYMENT_SUCCESSFUL',
       });
     }
 
-    if (currentStatus === 'PAYMENT_FAILED' || currentStatus.startsWith('REFUND_')) {
+    if (
+      currentStatus === 'PAYMENT_FAILED' ||
+      currentStatus === 'PAYMENT_CANCELLED' ||
+      currentStatus.startsWith('REFUND_')
+    ) {
       return finish({
+        ...baseSummary,
         reconciled: true,
         alreadyIssued: false,
         authorizedForIssuance: false,
         needsTicketIssuance: false,
-        orderId,
         status: currentStatus,
         failureReason: readStr(f.failureReason),
       });
     }
 
-    let conf = await getServerPaymentConfirmation(orderId);
+    let conf =
+      (await getServerPaymentConfirmation(orderId)) ||
+      (gatewayOrderId ? await getServerPaymentConfirmation(gatewayOrderId) : null);
+
     const cfg = getPaymentGatewayConfig();
-    if (!conf && cfg.externalGatewayConfigured) {
-      const gwStatusRes = await callExternalPaymentGateway<Record<string, unknown>>(
-        `/api/orders/status?orderId=${encodeURIComponent(orderId)}`,
-        { method: 'GET', idempotent: true },
-      );
-      if (gwStatusRes.ok && gwStatusRes.data) {
-        const d = gwStatusRes.data;
-        const rawGwStatus = String(d.status || '').toUpperCase();
-        const gwAmt = Number(d.amount ?? amount);
-        if (
-          ['SUCCESS', 'COMPLETED', 'PAID', 'CAPTURED', 'PAYMENT_SUCCESSFUL'].includes(rawGwStatus) &&
-          gwAmt >= amount - 0.01
-        ) {
-          conf = {
-            orderId,
-            status: 'PAYMENT_SUCCESSFUL',
-            amount: gwAmt,
-            currency,
-            gatewayOrderId: typeof d.gatewayOrderId === 'string' ? d.gatewayOrderId.slice(0, 128) : undefined,
-            gatewayPaymentId: typeof d.paymentId === 'string' ? d.paymentId.slice(0, 128) : undefined,
-            utrNumber: typeof d.utr === 'string' ? normalizeUtrNumber(d.utr) : undefined,
-            verifiedAtIso: new Date().toISOString(),
-            source: 'EXTERNAL_GATEWAY',
-          };
-          await recordServerPaymentConfirmation(conf);
-        } else if (['FAILED', 'EXPIRED', 'CANCELLED'].includes(rawGwStatus)) {
-          conf = {
-            orderId,
-            status: 'PAYMENT_FAILED',
-            amount,
-            currency,
-            failureReason: typeof d.reason === 'string' ? d.reason.slice(0, 200) : 'Gateway reported payment failure.',
-            verifiedAtIso: new Date().toISOString(),
-            source: 'EXTERNAL_GATEWAY',
-          };
-          await recordServerPaymentConfirmation(conf);
-        }
+    if (!conf && cfg.apiTokenConfigured) {
+      const polled = await checkPayQOrderStatus({
+        orderId,
+        fallbackAmount: amount,
+      });
+      if (polled?.isSuccess && (polled.amount <= 0 || polled.amount >= amount - 0.01)) {
+        conf = {
+          orderId,
+          status: 'PAYMENT_SUCCESSFUL',
+          amount: polled.amount > 0 ? polled.amount : amount,
+          currency,
+          gatewayOrderId: polled.gatewayOrderId || gatewayOrderId || orderId,
+          utrNumber: polled.utrNumber || undefined,
+          verifiedAtIso: new Date().toISOString(),
+          source: 'EXTERNAL_GATEWAY',
+        };
+        await recordServerPaymentConfirmation(conf);
+      } else if (polled?.isCancelled) {
+        conf = {
+          orderId,
+          status: 'PAYMENT_CANCELLED',
+          amount,
+          currency,
+          failureReason: polled.failureReason || 'Payment was cancelled by user.',
+          verifiedAtIso: new Date().toISOString(),
+          source: 'EXTERNAL_GATEWAY',
+        };
+        await recordServerPaymentConfirmation(conf);
+      } else if (polled?.isFailure) {
+        conf = {
+          orderId,
+          status: 'PAYMENT_FAILED',
+          amount,
+          currency,
+          failureReason: polled.failureReason || 'PayQ gateway reported payment failure.',
+          verifiedAtIso: new Date().toISOString(),
+          source: 'EXTERNAL_GATEWAY',
+        };
+        await recordServerPaymentConfirmation(conf);
       }
     }
 
@@ -191,7 +223,10 @@ export async function POST(req: NextRequest) {
     if (conf && conf.status === 'PAYMENT_SUCCESSFUL') {
       if (conf.amount > 0 && conf.amount < amount - 0.01) {
         return finish(
-          { error: `Gateway amount (${conf.amount}) does not cover order total (${amount}).` },
+          {
+            ...baseSummary,
+            error: `Gateway amount (${conf.amount}) does not cover order total (${amount}).`,
+          },
           409,
         );
       }
@@ -234,23 +269,30 @@ export async function POST(req: NextRequest) {
       }
 
       return finish({
+        ...baseSummary,
         reconciled: true,
         authorizedForIssuance: true,
         needsTicketIssuance: true,
-        orderId,
         status: 'PAYMENT_SUCCESSFUL',
         gatewayPaymentId: conf.gatewayPaymentId || readStr(f.gatewayPaymentId),
         utrNumber: conf.utrNumber || utrNumber,
       });
     }
 
-    if (conf && conf.status === 'PAYMENT_FAILED') {
+    if (conf && (conf.status === 'PAYMENT_FAILED' || conf.status === 'PAYMENT_CANCELLED')) {
+      const nextStatus = conf.status;
       await writeFirestoreDocWithToken(
         'paymentTransactions',
         orderId,
         {
-          status: 'PAYMENT_FAILED',
-          failureReason: conf.failureReason || 'Payment failed at gateway.',
+          status: nextStatus,
+          failureReason:
+            conf.failureReason ||
+            (nextStatus === 'PAYMENT_CANCELLED'
+              ? 'Payment cancelled before completion.'
+              : 'Payment failed at PayQ gateway.'),
+          ...(nextStatus === 'PAYMENT_CANCELLED' ? { cancelledAtIso: nowIso } : {}),
+          ticketGenerationStatus: 'NOT_REQUIRED',
           escalatedToAdmin: false,
           updatedAtIso: nowIso,
         },
@@ -259,11 +301,15 @@ export async function POST(req: NextRequest) {
       );
       recordPaymentTelemetry('payment_failed');
       return finish({
+        ...baseSummary,
         reconciled: true,
         needsTicketIssuance: false,
-        orderId,
-        status: 'PAYMENT_FAILED',
-        failureReason: conf.failureReason || 'Payment failed at gateway.',
+        status: nextStatus,
+        failureReason:
+          conf.failureReason ||
+          (nextStatus === 'PAYMENT_CANCELLED'
+            ? 'Payment cancelled before completion.'
+            : 'Payment failed at PayQ gateway.'),
       });
     }
 
@@ -281,9 +327,9 @@ export async function POST(req: NextRequest) {
       );
       recordPaymentTelemetry('payment_failed');
       return finish({
+        ...baseSummary,
         reconciled: true,
         needsTicketIssuance: false,
-        orderId,
         status: 'PAYMENT_FAILED',
         failureReason: 'Payment checkout session expired after 30 minutes.',
       });
@@ -310,9 +356,9 @@ export async function POST(req: NextRequest) {
     }
 
     return finish({
+      ...baseSummary,
       reconciled: true,
       needsTicketIssuance: false,
-      orderId,
       status: currentStatus,
       escalatedToAdmin: escalated || shouldEscalate,
     });

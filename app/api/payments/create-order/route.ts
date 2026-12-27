@@ -17,19 +17,20 @@ import {
   writeFirestoreDocWithToken,
 } from '@/lib/firestore-rest';
 import {
-  callExternalPaymentGateway,
+  createPayQOrder,
   getOrderByIdempotencyKey,
+  getOrderCheckoutMeta,
   getPaymentGatewayConfig,
   getSafePaymentGatewayStatus,
+  saveOrderCheckoutMeta,
   saveOrderIdempotencyKey,
   signOrderIntegrityToken,
 } from '@/lib/payment-gateway';
 import {
-  buildUpiAppDeepLinks,
-  buildUpiIntentUri,
-  isValidUpiVpa,
+  isValidIndianMobile,
   MAX_TICKETS_PER_USER_PER_DRAW,
   PAYMENT_ORDER_EXPIRY_MS,
+  sanitizeIndianMobile,
   sanitizeOrderId,
 } from '@/lib/payment-shared';
 
@@ -41,6 +42,23 @@ function getClientIp(req: NextRequest): string {
     req.headers.get('x-real-ip')?.trim() ||
     'unknown'
   ).slice(0, 64);
+}
+
+function resolvePublicOrigin(req: NextRequest): string {
+  const fwdHost = req.headers.get('x-forwarded-host')?.split(',')[0]?.trim();
+  const fwdProto = req.headers.get('x-forwarded-proto')?.split(',')[0]?.trim() || 'https';
+  if (fwdHost && !fwdHost.includes('localhost') && !fwdHost.startsWith('127.')) {
+    return `https://${fwdHost}`;
+  }
+  const host = req.headers.get('host')?.split(',')[0]?.trim();
+  if (host && !host.includes('localhost') && !host.startsWith('127.')) {
+    return `${fwdProto === 'http' ? 'https' : fwdProto}://${host}`;
+  }
+  const appUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+  if (appUrl.startsWith('https://')) {
+    return appUrl;
+  }
+  return req.nextUrl.origin;
 }
 
 async function readCmsMerchantOverrides() {
@@ -104,12 +122,15 @@ export async function POST(req: NextRequest) {
     const body = (await req.json().catch(() => ({}))) as {
       drawId?: unknown;
       quantity?: unknown;
+      customerMobile?: unknown;
       idempotencyKey?: unknown;
       displayName?: unknown;
     };
 
-    const drawId = typeof body.drawId === 'string' ? body.drawId.trim().replace(/[^a-zA-Z0-9_-]/g, '') : '';
-    const quantity = typeof body.quantity === 'number' ? Math.floor(body.quantity) : Number(body.quantity);
+    const drawId =
+      typeof body.drawId === 'string' ? body.drawId.trim().replace(/[^a-zA-Z0-9_-]/g, '') : '';
+    const quantity =
+      typeof body.quantity === 'number' ? Math.floor(body.quantity) : Number(body.quantity);
     const rawIdem = typeof body.idempotencyKey === 'string' ? body.idempotencyKey : '';
     const idempotencyKey = sanitizeOrderId(rawIdem);
 
@@ -123,7 +144,14 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const userDoc = await getFirestoreDocWithToken('users', authUser.uid, bearerToken);
+    const [userDoc, privateProfileDoc, drawDoc, entryDoc, cmsOverrides] = await Promise.all([
+      getFirestoreDocWithToken('users', authUser.uid, bearerToken),
+      getFirestoreDocWithToken(`users/${authUser.uid}/private`, 'profile', bearerToken),
+      getFirestoreDocWithToken('demonstrationDraws', drawId, bearerToken),
+      getFirestoreDocWithToken('demonstrationEntries', `${drawId}_${authUser.uid}`, bearerToken),
+      readCmsMerchantOverrides(),
+    ]);
+
     if (userDoc?.fields) {
       const acctStatus = readStr(userDoc.fields.accountStatus);
       const isAdult = readBool(userDoc.fields.isAdultConfirmed);
@@ -138,19 +166,13 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const [drawDoc, entryDoc, cmsOverrides] = await Promise.all([
-      getFirestoreDocWithToken('demonstrationDraws', drawId, bearerToken),
-      getFirestoreDocWithToken('demonstrationEntries', `${drawId}_${authUser.uid}`, bearerToken),
-      readCmsMerchantOverrides(),
-    ]);
-
     if (!drawDoc?.fields) {
       return finish({ error: 'Draw not found in Firestore. Please refresh and try again.' }, 404);
     }
 
     const df = drawDoc.fields;
     const drawStatus = readStr(df.status);
-    const drawName = readStr(df.name) || drawId;
+    const drawName = (readStr(df.name) || drawId).slice(0, 140);
     const maxEntries = readNum(df.maxEntries);
     const currentEntries = readNum(df.currentEntries);
     const unitPrice = Math.max(0, readNum(df.ticketPrice));
@@ -194,7 +216,7 @@ export async function POST(req: NextRequest) {
     ).slice(0, 80);
 
     if (totalAmount <= 0) {
-      const freeOrderId = `BG-FREE-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+      const freeOrderId = `ORD_FREE_${Date.now()}_${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
       return finish({
         freeEntryAuthorized: true,
         mode: 'FREE',
@@ -206,6 +228,20 @@ export async function POST(req: NextRequest) {
         amount: 0,
         currency,
       });
+    }
+
+    if (totalAmount < 1) {
+      return finish({ error: 'Minimum payable amount for online UPI checkout is ₹1.00.' }, 400);
+    }
+
+    const customerMobile =
+      sanitizeIndianMobile(typeof body.customerMobile === 'string' ? body.customerMobile : '') ||
+      sanitizeIndianMobile(readStr(privateProfileDoc?.fields?.mobileNumber));
+    if (!isValidIndianMobile(customerMobile)) {
+      return finish(
+        { error: 'Please enter a valid 10-digit mobile number to proceed with payment.' },
+        400,
+      );
     }
 
     const cfg = getPaymentGatewayConfig();
@@ -238,22 +274,10 @@ export async function POST(req: NextRequest) {
             readStr(ef.drawId) === drawId &&
             readNum(ef.quantity) === quantity &&
             existingStatus !== 'PAYMENT_FAILED' &&
+            existingStatus !== 'PAYMENT_CANCELLED' &&
             existingExp > Date.now()
           ) {
-            const vpa =
-              (isValidUpiVpa(cmsOverrides.cmsMerchantUpiVpa)
-                ? cmsOverrides.cmsMerchantUpiVpa
-                : '') || cfg.envMerchantUpiVpa;
-            const upiUri = vpa
-              ? buildUpiIntentUri({
-                  pa: vpa,
-                  pn: cmsOverrides.cmsMerchantPayeeName,
-                  am: totalAmount,
-                  tr: existingOrderId,
-                  tn: `${drawId} x${quantity} Tickets`,
-                  cu: currency,
-                })
-              : '';
+            const cachedMeta = await getOrderCheckoutMeta(existingOrderId);
             return finish({
               deduplicated: true,
               order: {
@@ -273,8 +297,8 @@ export async function POST(req: NextRequest) {
                 createdAtIso: readStr(ef.createdAtIso),
                 updatedAtIso: readStr(ef.updatedAtIso),
               },
-              upiUri,
-              upiLinks: upiUri ? buildUpiAppDeepLinks(upiUri) : [],
+              checkoutUrl: cachedMeta?.checkoutUrl || '',
+              orderStatusUrl: `/payment/${encodeURIComponent(existingOrderId)}`,
               gatewayStatus: getSafePaymentGatewayStatus(cmsOverrides),
             });
           }
@@ -282,80 +306,35 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    const orderId = `BG-ORD-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    const orderId = `ORD_${Date.now()}_${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
     const nowIso = new Date().toISOString();
-    const expiresAtMs = Date.now() + PAYMENT_ORDER_EXPIRY_MS;
+    const expiresAtMs = Math.floor(Date.now() + PAYMENT_ORDER_EXPIRY_MS);
+    const publicOrigin = resolvePublicOrigin(req);
+    const redirectUrl = `${publicOrigin}/payment/${encodeURIComponent(orderId)}?returned=1`;
 
-    const effectiveVpa =
-      (isValidUpiVpa(cmsOverrides.cmsMerchantUpiVpa) ? cmsOverrides.cmsMerchantUpiVpa : '') ||
-      cfg.envMerchantUpiVpa;
-    const payeeName = cmsOverrides.cmsMerchantPayeeName || cfg.envMerchantPayeeName || 'BLACK GOLD';
+    const payqRes = await createPayQOrder({
+      orderId,
+      amount: totalAmount,
+      customerMobile,
+      redirectUrl,
+      remark1: `${drawName.slice(0, 60)} (${quantity} Ticket${quantity > 1 ? 's' : ''})`,
+      remark2: authUser.email || authUser.uid,
+    });
 
-    let gatewayMode = cfg.externalGatewayConfigured
-      ? 'EXTERNAL_GATEWAY_HMAC'
-      : effectiveVpa
-        ? 'DIRECT_UPI_HMAC_WEBHOOK'
-        : 'TOKEN_WEBHOOK_READY';
-    let gatewayOrderId = '';
-    let checkoutUrl = '';
-    let upiUri = effectiveVpa
-      ? buildUpiIntentUri({
-          pa: effectiveVpa,
-          pn: payeeName,
-          am: totalAmount,
-          tr: orderId,
-          tn: `${drawId} x${quantity} Tickets`,
-          cu: currency,
-        })
-      : '';
-
-    if (cfg.externalGatewayConfigured) {
-      const gwRes = await callExternalPaymentGateway<Record<string, unknown>>(
-        '/api/orders/create',
-        {
-          method: 'POST',
-          body: {
-            orderId,
-            amount: totalAmount,
-            currency,
-            drawId,
-            quantity,
-            customerUid: authUser.uid,
-            customerName: safeDisplayName,
-            note: `${drawName} (${quantity} ticket${quantity > 1 ? 's' : ''})`,
-          },
-          idempotent: true,
-        },
+    if (!payqRes.ok || !payqRes.paymentUrl) {
+      recordSystemError(
+        '/api/payments/create-order',
+        'ERROR',
+        `PayQ create-order failed (${payqRes.status}): ${payqRes.error || 'unknown'}`,
       );
-      if (gwRes.ok && gwRes.data) {
-        const d = gwRes.data;
-        if (typeof d.gatewayOrderId === 'string') gatewayOrderId = d.gatewayOrderId.slice(0, 128);
-        else if (typeof d.order_id === 'string') gatewayOrderId = d.order_id.slice(0, 128);
-        if (typeof d.checkoutUrl === 'string' && d.checkoutUrl.startsWith('https://')) {
-          checkoutUrl = d.checkoutUrl.slice(0, 500);
-        } else if (typeof d.payment_url === 'string' && d.payment_url.startsWith('https://')) {
-          checkoutUrl = d.payment_url.slice(0, 500);
-        }
-        if (typeof d.upiUri === 'string' && d.upiUri.startsWith('upi://pay?')) {
-          upiUri = d.upiUri.slice(0, 600);
-        }
-      } else {
-        recordSystemError(
-          '/api/payments/create-order',
-          'WARN',
-          `External gateway unavailable: ${gwRes.error || 'unknown'}`,
-        );
-        if (!upiUri) {
-          return finish(
-            {
-              error:
-                'External payment gateway is temporarily unavailable and no fallback merchant UPI VPA is configured.',
-            },
-            502,
-          );
-        }
-        gatewayMode = 'DIRECT_UPI_FALLBACK';
-      }
+      return finish(
+        {
+          error:
+            payqRes.error ||
+            'Unable to create payment link from PayQ gateway right now. Please try again.',
+        },
+        payqRes.status === 429 ? 429 : 502,
+      );
     }
 
     const paymentSignature = signOrderIntegrityToken({
@@ -379,8 +358,8 @@ export async function POST(req: NextRequest) {
       amount: totalAmount,
       currency,
       status: 'PAYMENT_PENDING',
-      gatewayMode,
-      ...(gatewayOrderId ? { gatewayOrderId } : {}),
+      gatewayMode: 'PAYQ_UPI_API',
+      gatewayOrderId: payqRes.gatewayOrderId || orderId,
       paymentSignature,
       ticketsIssued: false,
       escalatedToAdmin: false,
@@ -415,17 +394,23 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if (idempotencyKey) {
-      await saveOrderIdempotencyKey(authUser.uid, idempotencyKey, orderId, PAYMENT_ORDER_EXPIRY_MS);
-    }
+    await Promise.all([
+      saveOrderCheckoutMeta(orderId, {
+        checkoutUrl: payqRes.paymentUrl,
+        customerMobile,
+        expiresAtMs,
+      }),
+      idempotencyKey
+        ? saveOrderIdempotencyKey(authUser.uid, idempotencyKey, orderId, PAYMENT_ORDER_EXPIRY_MS)
+        : Promise.resolve(),
+    ]);
     recordPaymentTelemetry('order_created');
 
     return finish({
       freeEntryAuthorized: false,
       order: txRecord,
-      upiUri,
-      upiLinks: upiUri ? buildUpiAppDeepLinks(upiUri) : [],
-      checkoutUrl,
+      checkoutUrl: payqRes.paymentUrl,
+      orderStatusUrl: `/payment/${encodeURIComponent(orderId)}`,
       gatewayStatus: getSafePaymentGatewayStatus(cmsOverrides),
     });
   } catch (err) {

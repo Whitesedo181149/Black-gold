@@ -12,9 +12,11 @@ import {
   sanitizeOrderId,
 } from './payment-shared';
 
+const PAYQ_DEFAULT_BASE_URL = 'https://payq.cc/api';
+
 export interface ServerPaymentConfirmation {
   orderId: string;
-  status: 'PAYMENT_SUCCESSFUL' | 'PAYMENT_FAILED';
+  status: 'PAYMENT_SUCCESSFUL' | 'PAYMENT_FAILED' | 'PAYMENT_CANCELLED';
   amount: number;
   currency: string;
   gatewayOrderId?: string;
@@ -25,8 +27,15 @@ export interface ServerPaymentConfirmation {
   source: 'WEBHOOK' | 'EXTERNAL_GATEWAY' | 'ADMIN';
 }
 
+export interface OrderCheckoutMeta {
+  checkoutUrl: string;
+  customerMobile: string;
+  expiresAtMs: number;
+}
+
 interface PaymentStoreState {
   confirmations: Map<string, ServerPaymentConfirmation>;
+  checkoutMeta: Map<string, OrderCheckoutMeta>;
   idempotency: Map<string, { orderId: string; expiresAtMs: number }>;
   utrLocks: Map<string, { orderId: string; userId: string; createdAtMs: number }>;
   webhookEvents: Map<string, number>;
@@ -40,33 +49,44 @@ function getMemStore(): PaymentStoreState {
   if (!global._bgPaymentStore) {
     global._bgPaymentStore = {
       confirmations: new Map(),
+      checkoutMeta: new Map(),
       idempotency: new Map(),
       utrLocks: new Map(),
       webhookEvents: new Map(),
     };
   }
+  if (!global._bgPaymentStore.checkoutMeta) {
+    global._bgPaymentStore.checkoutMeta = new Map();
+  }
   return global._bgPaymentStore;
+}
+
+function resolvePayQBaseUrl(): string {
+  const candidates = [
+    process.env.PAYQ_API_BASE_URL || '',
+    process.env.PAYMENT_GATEWAY_URL || '',
+  ];
+  for (const candidate of candidates) {
+    const cleaned = candidate.trim().replace(/\/+$/, '');
+    if (cleaned.startsWith('https://') && cleaned.toLowerCase().includes('payq.cc')) {
+      return cleaned.endsWith('/api') ? cleaned : `${cleaned}/api`;
+    }
+  }
+  return PAYQ_DEFAULT_BASE_URL;
 }
 
 export function getPaymentGatewayConfig() {
   const apiToken = (
     process.env.PAYMENT_API_TOKEN ||
-    process.env.YOUPI_PG_API_TOKEN ||
+    process.env.PAYQ_API_TOKEN ||
     ''
   ).trim();
   const webhookSecret = (
     process.env.PAYMENT_WEBHOOK_SECRET ||
-    process.env.YOUPI_PG_WEBHOOK_SECRET ||
+    process.env.PAYQ_WEBHOOK_SECRET ||
     ''
   ).trim();
-  const rawGatewayUrl = (
-    process.env.PAYMENT_GATEWAY_URL ||
-    process.env.YOUPI_PG_BASE_URL ||
-    ''
-  )
-    .trim()
-    .replace(/\/+$/, '');
-  const externalGatewayUrl = rawGatewayUrl.startsWith('https://') ? rawGatewayUrl : '';
+  const payqBaseUrl = resolvePayQBaseUrl();
   const rawEnvVpa = (process.env.MERCHANT_UPI_VPA || '').trim();
   const envMerchantUpiVpa = isValidUpiVpa(rawEnvVpa) ? rawEnvVpa : '';
   const envMerchantPayeeName = (process.env.MERCHANT_PAYEE_NAME || 'BLACK GOLD').trim().slice(0, 50);
@@ -74,12 +94,13 @@ export function getPaymentGatewayConfig() {
   return {
     apiToken,
     webhookSecret,
-    externalGatewayUrl,
+    payqBaseUrl,
+    externalGatewayUrl: payqBaseUrl,
     envMerchantUpiVpa,
     envMerchantPayeeName,
     apiTokenConfigured: apiToken.length >= 16,
     webhookSecretConfigured: webhookSecret.length >= 16,
-    externalGatewayConfigured: Boolean(externalGatewayUrl && apiToken.length >= 16),
+    externalGatewayConfigured: apiToken.length >= 16,
   };
 }
 
@@ -103,11 +124,9 @@ export function getSafePaymentGatewayStatus(overrides?: {
   if (!cfg.apiTokenConfigured) missingKeys.push('PAYMENT_API_TOKEN');
   if (!cfg.webhookSecretConfigured) missingKeys.push('PAYMENT_WEBHOOK_SECRET');
 
-  const mode = cfg.externalGatewayConfigured
-    ? 'EXTERNAL_GATEWAY_HMAC'
-    : effectiveVpa
-      ? 'DIRECT_UPI_HMAC_WEBHOOK'
-      : 'TOKEN_WEBHOOK_READY';
+  const mode = cfg.apiTokenConfigured && cfg.webhookSecretConfigured
+    ? 'PAYQ_API_WEBHOOK'
+    : 'TOKEN_REQUIRED';
 
   return {
     configured: cfg.apiTokenConfigured && cfg.webhookSecretConfigured,
@@ -117,6 +136,7 @@ export function getSafePaymentGatewayStatus(overrides?: {
     upiConfigured: Boolean(effectiveVpa),
     maskedVpa: effectiveVpa ? maskUpiVpa(effectiveVpa) : '',
     payeeName: effectivePayeeName,
+    provider: 'PayQ UPI API',
     mode,
     missingKeys,
     apiTokenFingerprint: cfg.apiTokenConfigured ? getSecretFingerprint(cfg.apiToken) : '',
@@ -192,27 +212,54 @@ export function verifyGatewayVerifiedProof(
   }
 }
 
-export function verifyWebhookHmacSignature(
-  rawBody: string,
-  providedSignature: string,
-): boolean {
+export function signTicketAuthenticityToken(params: {
+  ticketId: string;
+  ticketNumber: string;
+  drawId: string;
+  orderId: string;
+  userId: string;
+}): string {
   const cfg = getPaymentGatewayConfig();
-  if (!cfg.webhookSecret || !providedSignature) return false;
+  const key = cfg.webhookSecret || cfg.apiToken || 'blackgold-ticket-integrity';
+  const payload = [
+    'BG-TKT',
+    params.ticketId,
+    params.ticketNumber,
+    params.drawId,
+    params.orderId,
+    params.userId,
+  ].join('|');
+  return crypto.createHmac('sha256', key).update(payload).digest('hex').slice(0, 24);
+}
 
-  const cleanedProvided = providedSignature
-    .trim()
-    .replace(/^sha256=/i, '');
+export function verifyTicketAuthenticityToken(
+  token: string,
+  params: {
+    ticketId: string;
+    ticketNumber: string;
+    drawId: string;
+    orderId: string;
+    userId: string;
+  },
+): boolean {
+  if (!token) return false;
+  const expected = signTicketAuthenticityToken(params);
+  if (expected.length !== token.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(token, 'utf8'), Buffer.from(expected, 'utf8'));
+  } catch {
+    return false;
+  }
+}
 
-  const expectedHex = crypto
-    .createHmac('sha256', cfg.webhookSecret)
-    .update(rawBody)
-    .digest('hex');
-  const expectedB64 = crypto
-    .createHmac('sha256', cfg.webhookSecret)
-    .update(rawBody)
-    .digest('base64');
+function timingSafeHexOrB64Match(secret: string, message: string, providedRaw: string): boolean {
+  const cleanedProvided = providedRaw.trim().replace(/^sha256=/i, '');
+  if (!secret || !cleanedProvided) return false;
 
-  for (const candidate of [expectedHex, expectedB64]) {
+  const expectedHex = crypto.createHmac('sha256', secret).update(message).digest('hex');
+  const expectedB64 = crypto.createHmac('sha256', secret).update(message).digest('base64');
+
+  for (const candidate of [expectedHex, expectedB64, expectedHex.toUpperCase()]) {
     if (candidate.length === cleanedProvided.length) {
       try {
         if (
@@ -229,6 +276,145 @@ export function verifyWebhookHmacSignature(
     }
   }
   return false;
+}
+
+export function verifyWebhookHmacSignature(
+  rawBody: string,
+  providedSignature: string,
+  options?: { signatureV2?: string; timestampHeader?: string },
+): boolean {
+  const cfg = getPaymentGatewayConfig();
+  if (!cfg.webhookSecret) return false;
+
+  if (providedSignature && timingSafeHexOrB64Match(cfg.webhookSecret, rawBody, providedSignature)) {
+    return true;
+  }
+
+  const sigV2 = (options?.signatureV2 || '').trim();
+  const ts = (options?.timestampHeader || '').trim();
+  if (sigV2 && ts && timingSafeHexOrB64Match(cfg.webhookSecret, `${ts}.${rawBody}`, sigV2)) {
+    return true;
+  }
+  if (sigV2 && timingSafeHexOrB64Match(cfg.webhookSecret, rawBody, sigV2)) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Verifies PayQ application/x-www-form-urlencoded webhooks per PayQ documentation:
+ *   $data = $_POST;
+ *   $receivedHash = $data['hash'] ?? '';
+ *   unset($data['hash']);
+ *   $expectedHash = hash_hmac('sha256', http_build_query($data), $webhookSecret);
+ */
+export function verifyPayQFormWebhookHmac(rawBody: string): {
+  verified: boolean;
+  fields: Record<string, string>;
+  nestedResult: Record<string, string>;
+} {
+  const cfg = getPaymentGatewayConfig();
+  const fields: Record<string, string> = {};
+  const nestedResult: Record<string, string> = {};
+  const rawSegmentsWithoutHash: string[] = [];
+  const rebuiltParamsWithoutHash = new URLSearchParams();
+
+  let receivedHash = '';
+  const segments = rawBody.split('&').filter(Boolean);
+
+  for (const segment of segments) {
+    const eqIdx = segment.indexOf('=');
+    const rawKey = eqIdx >= 0 ? segment.slice(0, eqIdx) : segment;
+    const rawVal = eqIdx >= 0 ? segment.slice(eqIdx + 1) : '';
+    let key = rawKey;
+    let val = rawVal;
+    try {
+      key = decodeURIComponent(rawKey.replace(/\+/g, ' '));
+      val = decodeURIComponent(rawVal.replace(/\+/g, ' '));
+    } catch {
+      // keep raw on malformed percent sequence
+    }
+
+    if (key === 'hash') {
+      receivedHash = val.trim();
+      continue;
+    }
+
+    rawSegmentsWithoutHash.push(segment);
+    rebuiltParamsWithoutHash.append(key, val);
+
+    const nestedMatch = /^result\[([^\]]+)\]$/.exec(key);
+    if (nestedMatch) {
+      nestedResult[nestedMatch[1]] = val;
+    } else {
+      fields[key] = val;
+    }
+  }
+
+  if (!cfg.webhookSecret || !receivedHash) {
+    return { verified: false, fields, nestedResult };
+  }
+
+  const candidateMessages = [
+    rawSegmentsWithoutHash.join('&'),
+    rebuiltParamsWithoutHash.toString(),
+    rawSegmentsWithoutHash.join('&').replace(/%20/g, '+'),
+  ];
+
+  let verified = false;
+  for (const msg of candidateMessages) {
+    if (msg && timingSafeHexOrB64Match(cfg.webhookSecret, msg, receivedHash)) {
+      verified = true;
+      break;
+    }
+  }
+
+  return { verified, fields, nestedResult };
+}
+
+export async function saveOrderCheckoutMeta(
+  orderId: string,
+  meta: OrderCheckoutMeta,
+): Promise<void> {
+  const cleanId = sanitizeOrderId(orderId);
+  if (!cleanId) return;
+  const store = getMemStore();
+  store.checkoutMeta.set(cleanId, meta);
+  if (store.checkoutMeta.size > 5000) {
+    const firstKey = store.checkoutMeta.keys().next().value;
+    if (firstKey) store.checkoutMeta.delete(firstKey);
+  }
+  if (isRedisConfigured()) {
+    await redisCommand([
+      'SET',
+      `pay:chk:${cleanId}`,
+      JSON.stringify(meta),
+      'PX',
+      PAYMENT_ORDER_EXPIRY_MS,
+    ]);
+  }
+}
+
+export async function getOrderCheckoutMeta(orderId: string): Promise<OrderCheckoutMeta | null> {
+  const cleanId = sanitizeOrderId(orderId);
+  if (!cleanId) return null;
+  const store = getMemStore();
+  const mem = store.checkoutMeta.get(cleanId);
+  if (mem) return mem;
+  if (isRedisConfigured()) {
+    const raw = await redisCommand<string>(['GET', `pay:chk:${cleanId}`]);
+    if (typeof raw === 'string' && raw) {
+      try {
+        const parsed = JSON.parse(raw) as OrderCheckoutMeta;
+        store.checkoutMeta.set(cleanId, parsed);
+        return parsed;
+      } catch {
+        // ignore invalid json
+      }
+    }
+  }
+  return null;
 }
 
 export async function saveOrderIdempotencyKey(
@@ -355,6 +541,7 @@ export async function recordServerPaymentConfirmation(
 export async function getServerPaymentConfirmation(
   orderId: string,
 ): Promise<ServerPaymentConfirmation | null> {
+  if (!orderId) return null;
   const store = getMemStore();
   const mem = store.confirmations.get(orderId);
   if (mem) return mem;
@@ -373,6 +560,403 @@ export async function getServerPaymentConfirmation(
   return null;
 }
 
+export const GATEWAY_SUCCESS_STATUSES = new Set([
+  'SUCCESS',
+  'COMPLETED',
+  'PAID',
+  'CAPTURED',
+  'PAYMENT_SUCCESSFUL',
+  'SETTLED',
+  'RECONCILED',
+  'OBSERVED_SUCCESS',
+  'VERIFIED',
+  'APPROVED',
+]);
+
+export const GATEWAY_CANCELLED_STATUSES = new Set([
+  'CANCELLED',
+  'CANCELED',
+  'USER_CANCELLED',
+  'ABORTED',
+  'CANCEL',
+  'PAYMENT_CANCELLED',
+]);
+
+export const GATEWAY_FAILURE_STATUSES = new Set([
+  'FAILED',
+  'EXPIRED',
+  'PAYMENT_FAILED',
+  'DECLINED',
+  'REJECTED',
+]);
+
+export interface NormalizedGatewayPayload {
+  orderId: string;
+  gatewayOrderId: string;
+  gatewayPaymentId: string;
+  checkoutUrl: string;
+  upiUri: string;
+  utrNumber: string;
+  rawStatus: string;
+  isSuccess: boolean;
+  isFailure: boolean;
+  isCancelled: boolean;
+  amount: number;
+  failureReason: string;
+}
+
+export function normalizeExternalGatewayPayload(
+  raw: Record<string, unknown>,
+  fallbackAmount = 0,
+): NormalizedGatewayPayload {
+  const nestedData =
+    raw.data && typeof raw.data === 'object' ? (raw.data as Record<string, unknown>) : null;
+  const nestedResult =
+    raw.result && typeof raw.result === 'object' ? (raw.result as Record<string, unknown>) : null;
+  const nestedPayment =
+    raw.payment && typeof raw.payment === 'object' ? (raw.payment as Record<string, unknown>) : null;
+  const nestedOrder =
+    raw.order && typeof raw.order === 'object' ? (raw.order as Record<string, unknown>) : null;
+
+  const d: Record<string, unknown> = {
+    ...raw,
+    ...(nestedOrder || {}),
+    ...(nestedPayment || {}),
+    ...(nestedData || {}),
+    ...(nestedResult || {}),
+  };
+
+  const pickStr = (...vals: unknown[]): string => {
+    for (const v of vals) {
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return '';
+  };
+
+  const orderId = sanitizeOrderId(
+    pickStr(
+      d.order_id,
+      d.orderId,
+      d.merchantOrderId,
+      d.merchant_order_id,
+      d.referenceId,
+    ),
+  );
+  const gatewayOrderId = pickStr(
+    d.gatewayOrderId,
+    d.gateway_order_id,
+    d.orderId,
+    d.order_id,
+    d.sessionId,
+    d.id,
+  ).slice(0, 128);
+  const gatewayPaymentId = pickStr(
+    d.paymentId,
+    d.payment_id,
+    d.transactionId,
+    d.txId,
+    d.id,
+  ).slice(0, 128);
+
+  const rawCheckoutUrl = pickStr(
+    d.payment_url,
+    d.checkoutUrl,
+    d.checkout_url,
+    d.paymentUrl,
+    d.redirectUrl,
+    d.url,
+  );
+  const checkoutUrl = rawCheckoutUrl.startsWith('https://') ? rawCheckoutUrl.slice(0, 500) : '';
+
+  const rawUpi = pickStr(
+    d.upiUri,
+    d.upi_uri,
+    d.upiIntent,
+    d.upi_intent,
+    d.intentUrl,
+    d.upiLink,
+  );
+  const upiUri = rawUpi.startsWith('upi://pay?') ? rawUpi.slice(0, 600) : '';
+
+  const utrNumber = normalizeUtrNumber(
+    pickStr(d.utr, d.utrNumber, d.utr_number, d.bankReference, d.rrn),
+  );
+
+  const rawStatus = pickStr(
+    d.txnStatus,
+    d.status,
+    d.internalStatus,
+    d.event,
+    d.state,
+    d.paymentStatus,
+  ).toUpperCase();
+
+  let amount = fallbackAmount;
+  if (typeof d.amountPaise === 'number' && Number.isFinite(d.amountPaise)) {
+    amount = d.amountPaise / 100;
+  } else if (d.amount !== undefined && d.amount !== null && d.amount !== '') {
+    const n = Number(d.amount);
+    if (Number.isFinite(n)) amount = n;
+  }
+
+  const failureReason = pickStr(
+    d.resultInfo,
+    d.reason,
+    d.failureReason,
+    d.message,
+    d.error,
+  ).slice(0, 200);
+
+  return {
+    orderId,
+    gatewayOrderId,
+    gatewayPaymentId,
+    checkoutUrl,
+    upiUri,
+    utrNumber,
+    rawStatus,
+    isSuccess: GATEWAY_SUCCESS_STATUSES.has(rawStatus),
+    isFailure: GATEWAY_FAILURE_STATUSES.has(rawStatus),
+    isCancelled: GATEWAY_CANCELLED_STATUSES.has(rawStatus),
+    amount,
+    failureReason,
+  };
+}
+
+/**
+ * PayQ Create PayIN Order API:
+ *   POST https://payq.cc/api/create-order
+ *   Content-Type: application/x-www-form-urlencoded
+ */
+export async function createPayQOrder(params: {
+  orderId: string;
+  amount: number;
+  customerMobile: string;
+  redirectUrl: string;
+  remark1?: string;
+  remark2?: string;
+}): Promise<{
+  ok: boolean;
+  status: number;
+  gatewayOrderId?: string;
+  paymentUrl?: string;
+  error?: string;
+}> {
+  const cfg = getPaymentGatewayConfig();
+  if (!cfg.apiTokenConfigured) {
+    return {
+      ok: false,
+      status: 503,
+      error: 'PAYMENT_API_TOKEN is not configured on the server.',
+    };
+  }
+
+  const form = new URLSearchParams({
+    customer_mobile: params.customerMobile,
+    user_token: cfg.apiToken,
+    amount: params.amount.toFixed(2),
+    order_id: params.orderId,
+    redirect_url: params.redirectUrl,
+    remark1: (params.remark1 || 'BLACK GOLD Ticket').slice(0, 120),
+    remark2: (params.remark2 || 'Participant').slice(0, 120),
+  });
+
+  try {
+    const res = await fetchWithResilience(
+      'payment_gateway',
+      `${cfg.payqBaseUrl}/create-order`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: form.toString(),
+      },
+      { timeoutMs: 10000, maxRetries: 1, idempotent: true },
+    );
+
+    const json = (await res.json().catch(() => null)) as {
+      status?: boolean | string;
+      message?: string;
+      error?: string;
+      result?: {
+        orderId?: string;
+        order_id?: string;
+        payment_url?: string;
+        paymentUrl?: string;
+      };
+    } | null;
+
+    const apiOk = json?.status === true || json?.status === 'true';
+    const paymentUrl =
+      (typeof json?.result?.payment_url === 'string' && json.result.payment_url.trim()) ||
+      (typeof json?.result?.paymentUrl === 'string' && json.result.paymentUrl.trim()) ||
+      '';
+    const gatewayOrderId =
+      (typeof json?.result?.orderId === 'string' && json.result.orderId.trim()) ||
+      (typeof json?.result?.order_id === 'string' && json.result.order_id.trim()) ||
+      params.orderId;
+
+    if (!res.ok || !apiOk || !paymentUrl.startsWith('https://')) {
+      const msg =
+        (typeof json?.message === 'string' && json.message) ||
+        (typeof json?.error === 'string' && json.error) ||
+        `Payment gateway rejected order (HTTP ${res.status}).`;
+      return {
+        ok: false,
+        status: res.status === 429 ? 429 : 502,
+        error: msg.slice(0, 220),
+      };
+    }
+
+    return {
+      ok: true,
+      status: res.status,
+      gatewayOrderId: gatewayOrderId.slice(0, 128),
+      paymentUrl: paymentUrl.slice(0, 600),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 502,
+      error: err instanceof Error ? err.message : 'Unable to reach PayQ payment gateway.',
+    };
+  }
+}
+
+/**
+ * PayQ Check Order Status API:
+ *   POST https://payq.cc/api/check-order-status
+ *   Content-Type: application/x-www-form-urlencoded
+ */
+export async function checkPayQOrderStatus(params: {
+  orderId: string;
+  fallbackAmount: number;
+}): Promise<{
+  ok: boolean;
+  isSuccess: boolean;
+  isFailure: boolean;
+  isCancelled: boolean;
+  isPending: boolean;
+  rateLimited?: boolean;
+  rawStatus: string;
+  amount: number;
+  utrNumber: string;
+  gatewayOrderId: string;
+  failureReason: string;
+} | null> {
+  const cfg = getPaymentGatewayConfig();
+  if (!cfg.apiTokenConfigured) return null;
+
+  const form = new URLSearchParams({
+    user_token: cfg.apiToken,
+    order_id: params.orderId,
+  });
+
+  try {
+    const res = await fetchWithResilience(
+      'payment_gateway',
+      `${cfg.payqBaseUrl}/check-order-status`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: form.toString(),
+      },
+      { timeoutMs: 8000, maxRetries: 1, idempotent: true },
+    );
+
+    const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+    if (!json) return null;
+
+    if (res.status === 429) {
+      return {
+        ok: false,
+        isSuccess: false,
+        isFailure: false,
+        isCancelled: false,
+        isPending: true,
+        rateLimited: true,
+        rawStatus: 'RATE_LIMITED',
+        amount: params.fallbackAmount,
+        utrNumber: '',
+        gatewayOrderId: params.orderId,
+        failureReason: '',
+      };
+    }
+
+    const topStatus = typeof json.status === 'string' ? json.status.trim().toUpperCase() : '';
+    const message = typeof json.message === 'string' ? json.message.trim() : '';
+    const result =
+      json.result && typeof json.result === 'object'
+        ? (json.result as Record<string, unknown>)
+        : {};
+
+    const txnStatus =
+      (typeof result.txnStatus === 'string' && result.txnStatus.trim().toUpperCase()) ||
+      (typeof result.status === 'string' && result.status.trim().toUpperCase()) ||
+      topStatus;
+    const resultSubStatus =
+      typeof result.status === 'string' ? result.status.trim().toUpperCase() : '';
+
+    const rawUtr = result.utr ?? json.utr;
+    const utrNumber = normalizeUtrNumber(
+      rawUtr !== undefined && rawUtr !== null ? String(rawUtr) : '',
+    );
+    const gatewayOrderId =
+      (typeof result.orderId === 'string' && result.orderId.trim()) ||
+      (typeof result.order_id === 'string' && result.order_id.trim()) ||
+      params.orderId;
+    const rawAmt = result.amount ?? json.amount;
+    const parsedAmt =
+      rawAmt !== undefined && rawAmt !== null && rawAmt !== ''
+        ? Number(rawAmt)
+        : params.fallbackAmount;
+    const amount = Number.isFinite(parsedAmt) ? parsedAmt : params.fallbackAmount;
+
+    const isSuccess =
+      GATEWAY_SUCCESS_STATUSES.has(txnStatus) ||
+      GATEWAY_SUCCESS_STATUSES.has(topStatus) ||
+      GATEWAY_SUCCESS_STATUSES.has(resultSubStatus);
+
+    const isCancelled =
+      !isSuccess &&
+      (GATEWAY_CANCELLED_STATUSES.has(txnStatus) ||
+        GATEWAY_CANCELLED_STATUSES.has(resultSubStatus) ||
+        message.toLowerCase().includes('cancelled') ||
+        message.toLowerCase().includes('canceled'));
+
+    // PayQ returns topStatus === 'FAILURE' on HTTP 404/429 API errors too, so only treat real transaction failures as failed.
+    const isTxnFailure =
+      !isSuccess &&
+      !isCancelled &&
+      (GATEWAY_FAILURE_STATUSES.has(txnStatus) ||
+        GATEWAY_FAILURE_STATUSES.has(resultSubStatus) ||
+        (topStatus === 'FAILED' && !message.toLowerCase().includes('not found')));
+
+    const failureReason =
+      (typeof result.resultInfo === 'string' && result.resultInfo) ||
+      message ||
+      (isCancelled ? 'Payment was cancelled before completion.' : 'Payment did not complete.');
+
+    return {
+      ok: res.ok,
+      isSuccess,
+      isFailure: isTxnFailure,
+      isCancelled,
+      isPending: !isSuccess && !isTxnFailure && !isCancelled,
+      rawStatus: txnStatus || topStatus || 'PENDING',
+      amount,
+      utrNumber,
+      gatewayOrderId: gatewayOrderId.slice(0, 128),
+      failureReason: failureReason.slice(0, 200),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function callExternalPaymentGateway<T = Record<string, unknown>>(
   path: string,
   options: {
@@ -382,28 +966,33 @@ export async function callExternalPaymentGateway<T = Record<string, unknown>>(
   } = {},
 ): Promise<{ ok: boolean; status: number; data?: T; error?: string }> {
   const cfg = getPaymentGatewayConfig();
-  if (!cfg.externalGatewayUrl || !cfg.apiToken) {
+  if (!cfg.payqBaseUrl || !cfg.apiToken) {
     return {
       ok: false,
       status: 503,
-      error: 'External payment gateway URL or API token not configured.',
+      error: 'PayQ payment gateway API token not configured.',
     };
   }
-  const url = `${cfg.externalGatewayUrl}${path.startsWith('/') ? path : `/${path}`}`;
+  const url = `${cfg.payqBaseUrl}${path.startsWith('/') ? path : `/${path}`}`;
   try {
+    const form = new URLSearchParams();
+    form.set('user_token', cfg.apiToken);
+    if (options.body) {
+      for (const [k, v] of Object.entries(options.body)) {
+        if (v !== undefined && v !== null) form.set(k, String(v));
+      }
+    }
     const res = await fetchWithResilience(
       'payment_gateway',
       url,
       {
         method: options.method || 'POST',
         headers: {
-          Authorization: `Bearer ${cfg.apiToken}`,
-          'X-Api-Token': cfg.apiToken,
-          'Content-Type': 'application/json',
+          'Content-Type': 'application/x-www-form-urlencoded',
         },
-        ...(options.body ? { body: JSON.stringify(options.body) } : {}),
+        ...(options.method === 'GET' ? {} : { body: form.toString() }),
       },
-      { timeoutMs: 7000, maxRetries: options.idempotent ? 2 : 0, idempotent: options.idempotent },
+      { timeoutMs: 8000, maxRetries: options.idempotent ? 1 : 0, idempotent: options.idempotent },
     );
     const json = (await res.json().catch(() => null)) as T | null;
     if (!res.ok) {

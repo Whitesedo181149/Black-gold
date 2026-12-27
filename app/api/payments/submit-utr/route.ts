@@ -17,9 +17,10 @@ import {
   writeFirestoreDocWithToken,
 } from '@/lib/firestore-rest';
 import {
-  callExternalPaymentGateway,
   getPaymentGatewayConfig,
   getServerPaymentConfirmation,
+  checkPayQOrderStatus,
+  recordServerPaymentConfirmation,
   reserveUtrForOrder,
   signGatewayVerifiedProof,
   signOrderIntegrityToken,
@@ -144,51 +145,47 @@ export async function POST(req: NextRequest) {
     const quantity = Math.max(1, readNum(f.quantity));
     const amount = readNum(f.amount);
     const currency = readStr(f.currency) || 'INR';
+    const gatewayOrderId = readStr(f.gatewayOrderId);
 
     let nextStatus = 'PAYMENT_PROCESSING';
     let gatewayPaymentId = readStr(f.gatewayPaymentId);
+    let resolvedGatewayOrderId = gatewayOrderId;
     let webhookConfirmed = false;
 
-    const webhookConf = await getServerPaymentConfirmation(orderId);
+    const webhookConf =
+      (await getServerPaymentConfirmation(orderId)) ||
+      (gatewayOrderId ? await getServerPaymentConfirmation(gatewayOrderId) : null);
     if (
       webhookConf &&
       webhookConf.status === 'PAYMENT_SUCCESSFUL' &&
-      webhookConf.amount >= amount - 0.01
+      (webhookConf.amount <= 0 || webhookConf.amount >= amount - 0.01)
     ) {
       nextStatus = 'PAYMENT_SUCCESSFUL';
       gatewayPaymentId = webhookConf.gatewayPaymentId || gatewayPaymentId;
+      resolvedGatewayOrderId = webhookConf.gatewayOrderId || resolvedGatewayOrderId;
       webhookConfirmed = true;
     }
 
     const cfg = getPaymentGatewayConfig();
-    if (!webhookConfirmed && cfg.externalGatewayConfigured) {
-      const gwCheck = await callExternalPaymentGateway<Record<string, unknown>>(
-        '/api/orders/verify-utr',
-        {
-          method: 'POST',
-          body: {
-            orderId,
-            gatewayOrderId: readStr(f.gatewayOrderId) || undefined,
-            utrNumber,
-            amount,
-            currency,
-          },
-          idempotent: true,
-        },
-      );
-      if (gwCheck.ok && gwCheck.data) {
-        const gwStatus = String(gwCheck.data.status || '').toUpperCase();
-        const gwAmt = Number(gwCheck.data.amount ?? amount);
-        if (
-          ['SUCCESS', 'COMPLETED', 'PAID', 'CAPTURED', 'PAYMENT_SUCCESSFUL'].includes(gwStatus) &&
-          gwAmt >= amount - 0.01
-        ) {
-          nextStatus = 'PAYMENT_SUCCESSFUL';
-          if (typeof gwCheck.data.paymentId === 'string') {
-            gatewayPaymentId = gwCheck.data.paymentId.slice(0, 128);
-          }
-          webhookConfirmed = true;
-        }
+    if (!webhookConfirmed && cfg.apiTokenConfigured) {
+      const polled = await checkPayQOrderStatus({
+        orderId,
+        fallbackAmount: amount,
+      });
+      if (polled?.isSuccess && (polled.amount <= 0 || polled.amount >= amount - 0.01)) {
+        nextStatus = 'PAYMENT_SUCCESSFUL';
+        resolvedGatewayOrderId = polled.gatewayOrderId || resolvedGatewayOrderId;
+        webhookConfirmed = true;
+        await recordServerPaymentConfirmation({
+          orderId,
+          status: 'PAYMENT_SUCCESSFUL',
+          amount,
+          currency,
+          gatewayOrderId: resolvedGatewayOrderId || undefined,
+          utrNumber: polled.utrNumber || utrNumber,
+          verifiedAtIso: new Date().toISOString(),
+          source: 'EXTERNAL_GATEWAY',
+        });
       }
     }
 
@@ -219,6 +216,7 @@ export async function POST(req: NextRequest) {
         status: nextStatus,
         utrNumber,
         upiApp,
+        ...(resolvedGatewayOrderId ? { gatewayOrderId: resolvedGatewayOrderId } : {}),
         ...(gatewayPaymentId ? { gatewayPaymentId } : {}),
         ...(gatewayVerifiedSig ? { gatewayVerifiedSig } : {}),
         paymentSignature,

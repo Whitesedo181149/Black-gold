@@ -52,7 +52,6 @@ import {
   adminFetchDrawTickets,
   adminFetchLogsAndSupport,
   adminGiftFreeTickets,
-  adminIssuePaidTicketsForOrder,
   adminPublishSimulatedWinners,
   adminResolveSupportRequest,
   adminSaveAdminRole,
@@ -333,15 +332,19 @@ export default function SuperAdminPage() {
   const [txStatusFilter, setTxStatusFilter] = useState<
     | 'ALL'
     | 'NEEDS_ACTION'
+    | 'TICKET_RETRY'
     | 'PAYMENT_PENDING'
     | 'PAYMENT_PROCESSING'
     | 'PAYMENT_SUCCESSFUL'
+    | 'PAYMENT_CANCELLED'
     | 'PAYMENT_FAILED'
     | 'REFUNDED'
   >('ALL');
   const [txSearch, setTxSearch] = useState('');
   const [bankSmsText, setBankSmsText] = useState('');
   const [txBusyId, setTxBusyId] = useState('');
+  const [recoverRefInput, setRecoverRefInput] = useState('');
+  const [recoverRefBusy, setRecoverRefBusy] = useState(false);
   const [refundTargetTx, setRefundTargetTx] = useState<PaymentTransactionRecord | null>(null);
   const [refundAmountInput, setRefundAmountInput] = useState('');
   const [refundReasonInput, setRefundReasonInput] = useState('');
@@ -353,6 +356,10 @@ export default function SuperAdminPage() {
   const [userBankFilter, setUserBankFilter] = useState<'ALL' | 'BANK_ADDED' | 'BANK_PENDING'>('ALL');
   const [ticketSearch, setTicketSearch] = useState('');
   const [ticketDrawFilter, setTicketDrawFilter] = useState('ALL');
+  const [ticketPaymentFilter, setTicketPaymentFilter] = useState<'ALL' | 'PAID' | 'FREE' | 'ADMIN_GIFT'>('ALL');
+  const [ticketVerificationMap, setTicketVerificationMap] = useState<
+    Record<string, { checking?: boolean; authentic?: boolean; legacy?: boolean; summary?: string }>
+  >({});
 
   // CMS & Settings editable draft
   const [cmsEdits, setCmsEdits] = useState<Partial<WebsiteSettings>>({});
@@ -660,9 +667,12 @@ export default function SuperAdminPage() {
   }, [authReady, user, isAdmin, passcodeUnlocked, activeModule, liveMonitorPolling, loadMonitoringSnapshot]);
 
   const openGiftTicketModal = (presetUid?: string) => {
-    const firstActiveDraw = draws.find((d) => d.status === 'ACTIVE') || draws[0];
+    const firstEligibleDraw =
+      draws.find((d) => d.status === 'ACTIVE') ||
+      draws.find((d) => d.status !== 'COMPLETED') ||
+      draws[0];
     setGiftTargetUid(presetUid || usersList[0]?.pub.uid || '');
-    setGiftDrawId(firstActiveDraw?.drawId || '');
+    setGiftDrawId(firstEligibleDraw?.drawId || '');
     setGiftQuantity(1);
     setGiftNote('');
     setGiftUserSearch('');
@@ -678,7 +688,7 @@ export default function SuperAdminPage() {
       return;
     }
     if (!giftDrawId) {
-      setStatusMsg({ type: 'err', text: 'Please select an active draw.' });
+      setStatusMsg({ type: 'err', text: 'Please select a draw.' });
       return;
     }
 
@@ -1084,12 +1094,23 @@ export default function SuperAdminPage() {
 
       let issuedCount = 0;
       if (data.needsTicketIssuance) {
-        const issued = await adminIssuePaidTicketsForOrder({
-          orderId: tx.orderId,
-          actorUid: user.uid,
-          actorEmail: user.email || '',
+        const issueRes = await fetch('/api/payments/verify-and-issue', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ orderId: tx.orderId, triggerSource: 'ADMIN_RETRY' }),
+          cache: 'no-store',
         });
-        issuedCount = issued.tickets.length;
+        const issueData = (await issueRes.json().catch(() => ({}))) as {
+          tickets?: TicketRecord[];
+          error?: string;
+        };
+        if (!issueRes.ok && issueRes.status !== 202) {
+          throw new Error(issueData.error || 'Approved order, but ticket issuance failed.');
+        }
+        issuedCount = issueData.tickets?.length || 0;
       }
 
       await Promise.all([refreshPlatformData(), loadAdminDatasets()]);
@@ -1115,15 +1136,28 @@ export default function SuperAdminPage() {
     setTxBusyId(tx.orderId);
     setStatusMsg(null);
     try {
-      const issued = await adminIssuePaidTicketsForOrder({
-        orderId: tx.orderId,
-        actorUid: user.uid,
-        actorEmail: user.email || '',
+      const token = await user.getIdToken();
+      const res = await fetch('/api/payments/verify-and-issue', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ orderId: tx.orderId, triggerSource: 'ADMIN_RETRY' }),
+        cache: 'no-store',
       });
+      const data = (await res.json().catch(() => ({}))) as {
+        tickets?: TicketRecord[];
+        error?: string;
+        ticketErrorReason?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.ticketErrorReason || data.error || 'Failed to verify and issue tickets.');
+      }
       await Promise.all([refreshPlatformData(), loadAdminDatasets()]);
       setStatusMsg({
         type: 'ok',
-        text: `Issued ${issued.tickets.length} ticket(s) for verified order ${tx.orderId}.`,
+        text: `Issued ${data.tickets?.length || tx.quantity} ticket(s) for verified order ${tx.orderId}.`,
       });
     } catch (err) {
       setStatusMsg({
@@ -1132,6 +1166,125 @@ export default function SuperAdminPage() {
       });
     } finally {
       setTxBusyId('');
+    }
+  };
+
+  const handleAdminRecoverByReference = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    const raw = recoverRefInput.trim();
+    if (!raw) {
+      setStatusMsg({
+        type: 'err',
+        text: 'Enter an Order ID (ORD_...) or 12-digit Transaction Reference / UTR.',
+      });
+      return;
+    }
+    setRecoverRefBusy(true);
+    setStatusMsg(null);
+    try {
+      const token = await user.getIdToken();
+      const looksLikeOrderId = raw.toUpperCase().startsWith('ORD_');
+      const res = await fetch('/api/payments/verify-and-issue', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(
+          looksLikeOrderId
+            ? { orderId: raw, triggerSource: 'ADMIN_RETRY' }
+            : { transactionRef: raw, triggerSource: 'ADMIN_RETRY' },
+        ),
+        cache: 'no-store',
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        orderId?: string;
+        alreadyIssued?: boolean;
+        tickets?: TicketRecord[];
+        error?: string;
+        ticketErrorReason?: string;
+      };
+      if (!res.ok) {
+        throw new Error(
+          data.ticketErrorReason || data.error || 'Could not recover ticket for that reference.',
+        );
+      }
+      await Promise.all([refreshPlatformData(), loadAdminDatasets()]);
+      setRecoverRefInput('');
+      setStatusMsg({
+        type: 'ok',
+        text: data.alreadyIssued
+          ? `Order ${data.orderId || raw} already has ${data.tickets?.length || 1} verified ticket(s) issued.`
+          : `Recovered payment ${data.orderId || raw}: issued ${data.tickets?.length || 1} ticket(s) cleanly.`,
+      });
+    } catch (err) {
+      setStatusMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Ticket recovery failed.',
+      });
+    } finally {
+      setRecoverRefBusy(false);
+    }
+  };
+
+  const handleAdminVerifyTicket = async (ticket: TicketRecord) => {
+    if (!user) return;
+    setTicketVerificationMap((prev) => ({
+      ...prev,
+      [ticket.ticketId]: { checking: true },
+    }));
+    try {
+      const token = await user.getIdToken();
+      const res = await fetch('/api/tickets/verify', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ ticketId: ticket.ticketId }),
+        cache: 'no-store',
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        found?: boolean;
+        authentic?: boolean;
+        signatureMode?: string;
+        error?: string;
+      };
+      if (!res.ok) {
+        setTicketVerificationMap((prev) => ({
+          ...prev,
+          [ticket.ticketId]: {
+            checking: false,
+            authentic: false,
+            summary: data.error || 'Verification request failed.',
+          },
+        }));
+        return;
+      }
+      const isLegacy = data.signatureMode === 'LEGACY_OR_GIFT_RECORD';
+      setTicketVerificationMap((prev) => ({
+        ...prev,
+        [ticket.ticketId]: {
+          checking: false,
+          authentic: Boolean(data.authentic),
+          legacy: isLegacy,
+          summary: data.authentic
+            ? isLegacy
+              ? 'Valid Gift/Legacy Record'
+              : 'HMAC-SHA256 Verified Authentic'
+            : 'Signature Mismatch',
+        },
+      }));
+    } catch {
+      setTicketVerificationMap((prev) => ({
+        ...prev,
+        [ticket.ticketId]: {
+          checking: false,
+          authentic: false,
+          summary: 'Network verification error',
+        },
+      }));
     }
   };
 
@@ -1178,31 +1331,35 @@ export default function SuperAdminPage() {
     setStatusMsg(null);
     try {
       const token = await user.getIdToken();
-      const res = await fetch('/api/payments/reconcile', {
+      const res = await fetch('/api/payments/verify-and-issue', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ orderId: tx.orderId }),
+        body: JSON.stringify({ orderId: tx.orderId, triggerSource: 'ADMIN_RETRY' }),
+        cache: 'no-store',
       });
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         status?: string;
-        needsTicketIssuance?: boolean;
+        ticketsIssued?: boolean;
+        issuedNow?: boolean;
+        tickets?: TicketRecord[];
+        ticketErrorReason?: string;
         error?: string;
       };
-      if (!res.ok) {
+      if (!res.ok && res.status !== 202) {
         throw new Error(data.error || 'Reconciliation failed.');
       }
-      if (data.needsTicketIssuance) {
-        const issued = await adminIssuePaidTicketsForOrder({
-          orderId: tx.orderId,
-          actorUid: user.uid,
-          actorEmail: user.email || '',
-        });
+      if (data.issuedNow) {
         setStatusMsg({
           type: 'ok',
-          text: `Reconciled ${tx.orderId} and issued ${issued.tickets.length} ticket(s).`,
+          text: `Verified ${tx.orderId} and issued ${data.tickets?.length || tx.quantity} ticket(s).`,
+        });
+      } else if (res.status === 202) {
+        setStatusMsg({
+          type: 'err',
+          text: data.ticketErrorReason || data.error || `Paid order ${tx.orderId} failed ticket generation.`,
         });
       } else {
         setStatusMsg({
@@ -1422,6 +1579,11 @@ export default function SuperAdminPage() {
           Boolean(tx.escalatedToAdmin) ||
           (tx.status === 'PAYMENT_SUCCESSFUL' && !tx.ticketsIssued);
         if (!needsAction) return false;
+      } else if (txStatusFilter === 'TICKET_RETRY') {
+        const isTicketRetry =
+          tx.ticketGenerationStatus === 'FAILED_RETRY' ||
+          (tx.status === 'PAYMENT_SUCCESSFUL' && !tx.ticketsIssued);
+        if (!isTicketRetry) return false;
       } else if (txStatusFilter === 'REFUNDED') {
         if (!tx.status.startsWith('REFUND_')) return false;
       } else if (txStatusFilter !== 'ALL' && tx.status !== txStatusFilter) {
@@ -1467,14 +1629,33 @@ export default function SuperAdminPage() {
     const q = ticketSearch.trim().toLowerCase();
     return ticketsList.filter((t) => {
       if (ticketDrawFilter !== 'ALL' && t.drawId !== ticketDrawFilter) return false;
+      if (ticketPaymentFilter === 'ADMIN_GIFT' && t.paymentMethod !== 'ADMIN_GIFT') return false;
+      if (
+        ticketPaymentFilter === 'PAID' &&
+        (t.paymentMethod === 'ADMIN_GIFT' || t.paymentStatus === 'FREE')
+      ) {
+        return false;
+      }
+      if (
+        ticketPaymentFilter === 'FREE' &&
+        (t.paymentStatus !== 'FREE' || t.paymentMethod === 'ADMIN_GIFT')
+      ) {
+        return false;
+      }
       if (!q) return true;
       return (
         t.ticketId.toLowerCase().includes(q) ||
+        (t.ticketNumber || '').toLowerCase().includes(q) ||
         t.userId.toLowerCase().includes(q) ||
-        t.drawId.toLowerCase().includes(q)
+        (t.userEmail || '').toLowerCase().includes(q) ||
+        t.displayName.toLowerCase().includes(q) ||
+        t.drawId.toLowerCase().includes(q) ||
+        (t.paymentId || t.paymentRef || '').toLowerCase().includes(q) ||
+        (t.orderId || t.paymentOrderId || '').toLowerCase().includes(q) ||
+        (t.utrNumber || '').toLowerCase().includes(q)
       );
     });
-  }, [ticketsList, ticketSearch, ticketDrawFilter]);
+  }, [ticketsList, ticketSearch, ticketDrawFilter, ticketPaymentFilter]);
 
   const overviewStats = useMemo(() => {
     const verifiedCount = usersList.filter((u) => u.pub.verifiedStatus === 'VERIFIED').length;
@@ -2823,7 +3004,7 @@ export default function SuperAdminPage() {
                       </div>
 
                       <div className="sm:col-span-2 rounded-xl border border-[#d4af37]/30 bg-[#d4af37]/5 px-4 py-3 text-xs text-[#c9c5bc]">
-                        Paid draws automatically route through the unified secure server checkout (1–10 tickets per order, QR + UPI + UTR verification + HMAC webhook confirmation). Configure your Merchant UPI VPA inside <strong>K. Site Settings</strong>.
+                        Paid draws automatically route through the PayQ UPI API checkout (1–10 tickets per order, instant PayQ payment page, live status check &amp; HMAC webhook confirmation). Configure support &amp; payment metadata inside <strong>K. Site Settings</strong>.
                       </div>
 
                       {/* Draw Prize Image Upload or URL (16:9 Ratio) */}
@@ -3074,10 +3255,11 @@ export default function SuperAdminPage() {
                   <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
                     <div>
                       <h2 className="font-display text-xl font-bold">
-                        Ticket Ledger &amp; Free Gifts
+                        Ticket Ledger &amp; Authenticity Verification
                       </h2>
                       <p className="mt-0.5 text-xs text-[#a8a49c]">
-                        Track purchased &amp; admin-gifted complimentary tickets across all draws.
+                        Search by Ticket ID/Number, User ID/Email, or Payment/Order ID, inspect full
+                        transaction links, and verify cryptographic signatures.
                       </p>
                     </div>
                     <div className="flex flex-wrap gap-2">
@@ -3093,8 +3275,8 @@ export default function SuperAdminPage() {
                         type="text"
                         value={ticketSearch}
                         onChange={(e) => setTicketSearch(e.target.value)}
-                        placeholder="Search Ticket or User ID..."
-                        className="rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-xs"
+                        placeholder="Ticket No/ID, User ID/Email, Payment/Order ID..."
+                        className="min-w-[240px] rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-xs"
                       />
                       <select
                         value={ticketDrawFilter}
@@ -3108,6 +3290,20 @@ export default function SuperAdminPage() {
                           </option>
                         ))}
                       </select>
+                      <select
+                        value={ticketPaymentFilter}
+                        onChange={(e) =>
+                          setTicketPaymentFilter(
+                            e.target.value as 'ALL' | 'PAID' | 'FREE' | 'ADMIN_GIFT',
+                          )
+                        }
+                        className="rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-xs"
+                      >
+                        <option value="ALL">All Payment Types</option>
+                        <option value="PAID">Paid (Gateway Verified)</option>
+                        <option value="FREE">Free Draw Entry</option>
+                        <option value="ADMIN_GIFT">Admin Gift</option>
+                      </select>
                     </div>
                   </div>
 
@@ -3115,29 +3311,50 @@ export default function SuperAdminPage() {
                     <table className="w-full text-left text-xs">
                       <thead className="border-b border-white/10 text-[#a8a49c]">
                         <tr>
-                          <th className="py-2.5 pr-4">Ticket ID</th>
+                          <th className="py-2.5 pr-4">Ticket Number / ID</th>
                           <th className="py-2.5 pr-4">Participant</th>
-                          <th className="py-2.5 pr-4">Draw ID</th>
+                          <th className="py-2.5 pr-4">Draw &amp; Order / Payment</th>
                           <th className="py-2.5 pr-4">Type</th>
-                          <th className="py-2.5 pr-4">Status</th>
-                          <th className="py-2.5">Result</th>
+                          <th className="py-2.5 pr-4">Status / Result</th>
+                          <th className="py-2.5 text-right">Authenticity</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-white/10">
                         {filteredTickets.map((t) => {
                           const isGift = t.paymentMethod === 'ADMIN_GIFT';
+                          const verifyState = ticketVerificationMap[t.ticketId];
                           return (
                             <tr key={t.ticketId}>
-                              <td className="font-mono-tabular py-2.5 pr-4 text-[#f3d27a]">
-                                {t.ticketId}
+                              <td className="font-mono-tabular py-2.5 pr-4">
+                                <p className="font-bold text-[#f3d27a]">
+                                  {t.ticketNumber || t.ticketId}
+                                </p>
+                                {t.ticketNumber && t.ticketNumber !== t.ticketId && (
+                                  <p className="text-[10px] text-[#8d8980]">{t.ticketId}</p>
+                                )}
                               </td>
-                              <td className="py-2.5 pr-4">{t.displayName}</td>
-                              <td className="font-mono-tabular py-2.5 pr-4">{t.drawId}</td>
+                              <td className="py-2.5 pr-4">
+                                <p className="font-medium text-[#f3f1eb]">{t.displayName}</p>
+                                <p className="font-mono-tabular text-[10px] text-[#8d8980]">
+                                  {t.userEmail || t.userId}
+                                </p>
+                              </td>
+                              <td className="py-2.5 pr-4">
+                                <p className="font-mono-tabular text-[#c9c5bc]">{t.drawId}</p>
+                                {(t.orderId || t.paymentOrderId || t.paymentId || t.utrNumber) && (
+                                  <p className="font-mono-tabular text-[10px] text-emerald-300/80">
+                                    {t.orderId || t.paymentOrderId || ''}
+                                    {t.utrNumber || t.paymentId
+                                      ? ` · ${t.utrNumber || t.paymentId}`
+                                      : ''}
+                                  </p>
+                                )}
+                              </td>
                               <td className="py-2.5 pr-4">
                                 {isGift ? (
                                   <span className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-950/40 px-2 py-0.5 text-[10px] font-semibold text-emerald-200">
                                     <Gift className="h-3 w-3" />
-                                    ADMIN GIFT (FREE)
+                                    ADMIN GIFT
                                   </span>
                                 ) : (
                                   <span className="rounded border border-white/15 bg-black/45 px-2 py-0.5 text-[10px] text-[#c9c5bc]">
@@ -3145,8 +3362,33 @@ export default function SuperAdminPage() {
                                   </span>
                                 )}
                               </td>
-                              <td className="py-2.5 pr-4">{t.ticketStatus}</td>
-                              <td className="py-2.5 text-[#e6c25a]">{t.resultStatus}</td>
+                              <td className="py-2.5 pr-4">
+                                <span className="text-[#c9c5bc]">{t.ticketStatus}</span> ·{' '}
+                                <span className="text-[#e6c25a]">{t.resultStatus}</span>
+                              </td>
+                              <td className="py-2.5 text-right whitespace-nowrap">
+                                <div className="inline-flex flex-col items-end gap-1">
+                                  <button
+                                    type="button"
+                                    disabled={verifyState?.checking}
+                                    onClick={() => void handleAdminVerifyTicket(t)}
+                                    className="rounded-lg border border-[#d4af37]/40 bg-[#d4af37]/10 px-2.5 py-1 text-[11px] font-semibold text-[#f3d27a] hover:bg-[#d4af37]/20 disabled:opacity-50"
+                                  >
+                                    {verifyState?.checking ? 'Verifying...' : 'Verify'}
+                                  </button>
+                                  {verifyState?.summary && (
+                                    <span
+                                      className={`text-[10px] font-semibold ${
+                                        verifyState.authentic
+                                          ? 'text-emerald-300'
+                                          : 'text-red-300'
+                                      }`}
+                                    >
+                                      {verifyState.summary}
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
                             </tr>
                           );
                         })}
@@ -4600,6 +4842,37 @@ export default function SuperAdminPage() {
                       </div>
                     </div>
 
+                    {/* Quick Verified Payment Ticket Recovery */}
+                    <form
+                      onSubmit={handleAdminRecoverByReference}
+                      className="mt-5 rounded-xl border border-emerald-500/30 bg-emerald-950/15 p-4"
+                    >
+                      <label className="block text-xs font-semibold text-emerald-300">
+                        Recover Verified Payment &amp; Complete Pending Ticket Issuance
+                      </label>
+                      <p className="mt-0.5 text-[11px] text-[#a8a49c]">
+                        Enter a verified Transaction Reference / UTR (e.g., 636187521986) or Order
+                        ID to idempotently complete ticket generation without re-charging the
+                        customer.
+                      </p>
+                      <div className="mt-2.5 flex flex-wrap gap-2">
+                        <input
+                          type="text"
+                          value={recoverRefInput}
+                          onChange={(e) => setRecoverRefInput(e.target.value)}
+                          placeholder="Transaction Reference (e.g., 636187521986) or Order ID (ORD_...)"
+                          className="min-w-[240px] flex-1 rounded-lg border border-white/15 bg-black/60 px-3 py-2 font-mono text-xs text-[#f3f1eb]"
+                        />
+                        <button
+                          type="submit"
+                          disabled={recoverRefBusy}
+                          className="gold-cta-btn rounded-lg px-4 py-2 text-xs font-semibold disabled:opacity-50"
+                        >
+                          {recoverRefBusy ? 'Recovering...' : 'Recover & Issue Ticket'}
+                        </button>
+                      </div>
+                    </form>
+
                     {/* Bank SMS / Statement UTR Matcher */}
                     <div className="mt-5 rounded-xl border border-[#d4af37]/30 bg-black/50 p-4">
                       <label className="block text-xs font-semibold text-[#f3d27a]">
@@ -4656,6 +4929,15 @@ export default function SuperAdminPage() {
                                       <CheckCircle2 className="h-3.5 w-3.5" />
                                       Already Issued ({matchedOrder.orderId})
                                     </span>
+                                  ) : matchedOrder.status === 'PAYMENT_SUCCESSFUL' ? (
+                                    <button
+                                      type="button"
+                                      disabled={txBusyId === matchedOrder.orderId}
+                                      onClick={() => handleAdminIssueVerifiedOrderTickets(matchedOrder)}
+                                      className="gold-cta-btn rounded-lg px-3 py-1.5 text-[11px] font-semibold disabled:opacity-50"
+                                    >
+                                      Retry Ticket Generation ({matchedOrder.orderId})
+                                    </button>
                                   ) : (
                                     <button
                                       type="button"
@@ -4712,9 +4994,11 @@ export default function SuperAdminPage() {
                       >
                         <option value="ALL">All Statuses</option>
                         <option value="NEEDS_ACTION">Needs Admin Action / Escalated</option>
+                        <option value="TICKET_RETRY">Ticket Generation Failures / Retry</option>
                         <option value="PAYMENT_PROCESSING">UTR Submitted (Processing)</option>
                         <option value="PAYMENT_PENDING">Awaiting Payment</option>
                         <option value="PAYMENT_SUCCESSFUL">Confirmed Paid</option>
+                        <option value="PAYMENT_CANCELLED">Customer Cancelled</option>
                         <option value="PAYMENT_FAILED">Failed / Rejected</option>
                         <option value="REFUNDED">Refunds</option>
                       </select>
@@ -4748,9 +5032,11 @@ export default function SuperAdminPage() {
                                             ? 'border border-amber-500/40 bg-amber-950/40 text-amber-200'
                                             : tx.status === 'PAYMENT_FAILED'
                                               ? 'border border-red-500/40 bg-red-950/40 text-red-300'
-                                              : tx.status.startsWith('REFUND_')
-                                                ? 'border border-sky-500/40 bg-sky-950/40 text-sky-300'
-                                                : 'border border-white/15 bg-white/5 text-[#c9c5bc]'
+                                              : tx.status === 'PAYMENT_CANCELLED'
+                                                ? 'border border-zinc-500/40 bg-zinc-900 text-zinc-200'
+                                                : tx.status.startsWith('REFUND_')
+                                                  ? 'border border-sky-500/40 bg-sky-950/40 text-sky-300'
+                                                  : 'border border-white/15 bg-white/5 text-[#c9c5bc]'
                                       }`}
                                     >
                                       {tx.status}
@@ -4768,7 +5054,9 @@ export default function SuperAdminPage() {
                                     ) : (
                                       tx.status === 'PAYMENT_SUCCESSFUL' && (
                                         <span className="rounded border border-amber-500/45 bg-amber-950/40 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
-                                          PENDING TICKET ISSUANCE
+                                          {tx.ticketGenerationStatus === 'FAILED_RETRY'
+                                            ? 'TICKET GENERATION FAILED · RETRY QUEUE'
+                                            : 'PENDING TICKET ISSUANCE'}
                                         </span>
                                       )
                                     )}
@@ -4787,6 +5075,11 @@ export default function SuperAdminPage() {
                                   {tx.issuedTicketIds && tx.issuedTicketIds.length > 0 && (
                                     <p className="font-mono-tabular text-[11px] text-emerald-300">
                                       Tickets: {tx.issuedTicketIds.join(', ')}
+                                    </p>
+                                  )}
+                                  {tx.ticketErrorReason && (
+                                    <p className="text-[11px] text-amber-300">
+                                      Ticket Failure: {tx.ticketErrorReason}
                                     </p>
                                   )}
                                   {tx.failureReason && (
@@ -4841,7 +5134,7 @@ export default function SuperAdminPage() {
                                       onClick={() => handleAdminIssueVerifiedOrderTickets(tx)}
                                       className="gold-cta-btn rounded-lg px-3 py-1.5 text-[11px] font-semibold disabled:opacity-50"
                                     >
-                                      Issue Paid Tickets
+                                      Retry Ticket Generation
                                     </button>
                                   )}
 
@@ -4930,9 +5223,7 @@ export default function SuperAdminPage() {
                 ? Math.max(0, selectedDraw.maxEntries - selectedDraw.currentEntries)
                 : 0;
               const maxCanGift =
-                selectedDraw && selectedDraw.status === 'ACTIVE'
-                  ? Math.min(userCapRemaining, drawCapRemaining)
-                  : 0;
+                selectedDraw && selectedDraw.status !== 'COMPLETED' ? userCapRemaining : 0;
 
               return (
                 <form onSubmit={handleGiftFreeTicketSubmit} className="mt-5 space-y-4">
@@ -4943,7 +5234,26 @@ export default function SuperAdminPage() {
                     <input
                       type="text"
                       value={giftUserSearch}
-                      onChange={(e) => setGiftUserSearch(e.target.value)}
+                      onChange={(e) => {
+                        const nextSearch = e.target.value;
+                        setGiftUserSearch(nextSearch);
+                        const nextQ = nextSearch.trim().toLowerCase();
+                        const nextMatches = usersList.filter((u) => {
+                          if (!nextQ) return true;
+                          return (
+                            u.pub.displayName.toLowerCase().includes(nextQ) ||
+                            u.pub.uid.toLowerCase().includes(nextQ) ||
+                            (u.priv?.fullName || '').toLowerCase().includes(nextQ) ||
+                            (u.priv?.email || '').toLowerCase().includes(nextQ)
+                          );
+                        });
+                        if (
+                          nextMatches.length > 0 &&
+                          !nextMatches.some((u) => u.pub.uid === giftTargetUid)
+                        ) {
+                          setGiftTargetUid(nextMatches[0].pub.uid);
+                        }
+                      }}
                       placeholder="Filter by name, email, or UID..."
                       className="mt-1.5 w-full rounded-lg border border-white/15 bg-black/50 px-3 py-2 text-xs text-[#f3f1eb]"
                     />
@@ -4976,7 +5286,7 @@ export default function SuperAdminPage() {
 
                   <div>
                     <label className="block text-xs font-medium text-[#c9c5bc]">
-                      Select Active Draw
+                      Select Draw (Any Open / Upcoming / Draft / Locked Draw)
                     </label>
                     <select
                       value={giftDrawId}
@@ -5045,18 +5355,25 @@ export default function SuperAdminPage() {
                     />
                   </div>
 
-                  {selectedDraw && selectedDraw.status !== 'ACTIVE' && (
-                    <div className="rounded-lg border border-amber-500/40 bg-amber-950/40 px-3 py-2 text-xs text-amber-200">
-                      This draw is currently <strong>{selectedDraw.status}</strong>. Activate
-                      booking in <strong>D. Draws</strong> before gifting tickets.
+                  {selectedDraw && selectedDraw.status === 'COMPLETED' && (
+                    <div className="rounded-lg border border-red-500/40 bg-red-950/40 px-3 py-2 text-xs text-red-200">
+                      This draw is <strong>COMPLETED</strong> and winners are already finalized.
+                      Select any Draft, Upcoming, Active, Locked, or Result Pending draw.
                     </div>
                   )}
 
-                  {selectedDraw && selectedDraw.status === 'ACTIVE' && maxCanGift <= 0 && (
+                  {selectedDraw &&
+                    selectedDraw.status !== 'COMPLETED' &&
+                    selectedDraw.status !== 'ACTIVE' && (
+                      <div className="rounded-lg border border-emerald-500/35 bg-emerald-950/30 px-3 py-2 text-xs text-emerald-200">
+                        Gifting into <strong>{selectedDraw.status}</strong> draw is enabled — tickets
+                        will immediately appear in the recipient&apos;s My Tickets section.
+                      </div>
+                    )}
+
+                  {selectedDraw && selectedDraw.status !== 'COMPLETED' && userCapRemaining <= 0 && (
                     <div className="rounded-lg border border-red-500/40 bg-red-950/40 px-3 py-2 text-xs text-red-200">
-                      {userCapRemaining <= 0
-                        ? 'This user already holds the maximum 10 tickets in this draw.'
-                        : 'This draw is full. Increase its max entries in D. Draws first.'}
+                      This user already holds the maximum 10 tickets in this draw.
                     </div>
                   )}
 

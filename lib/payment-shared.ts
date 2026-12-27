@@ -31,6 +31,21 @@ export function sanitizeOrderId(raw?: string | null): string {
   return raw.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
 }
 
+export function sanitizeIndianMobile(raw?: string | null): string {
+  if (typeof raw !== 'string') return '';
+  const digits = raw.replace(/\D/g, '');
+  if (digits.length === 10) return digits;
+  if (digits.length === 12 && digits.startsWith('91')) return digits.slice(2);
+  if (digits.length === 11 && digits.startsWith('0')) return digits.slice(1);
+  if (digits.length > 10) return digits.slice(-10);
+  return '';
+}
+
+export function isValidIndianMobile(raw?: string | null): boolean {
+  const digits = sanitizeIndianMobile(raw);
+  return /^[1-9]\d{9}$/.test(digits);
+}
+
 export function buildUpiIntentUri(params: {
   pa: string;
   pn: string;
