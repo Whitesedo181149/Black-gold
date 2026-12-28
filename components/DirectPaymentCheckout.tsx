@@ -306,7 +306,12 @@ export function DirectPaymentCheckout({ initialDrawId }: { initialDrawId: string
                   <div className="flex flex-wrap gap-2 pt-1">
                     <button
                       type="button"
-                      onClick={() => void printTicketPdf(t)}
+                      onClick={() =>
+                        void printTicketPdf(t, undefined, {
+                          startDate: selectedDraw?.startDate,
+                          closingTime: selectedDraw?.closingTime,
+                        })
+                      }
                       className="gold-cta-btn inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold"
                     >
                       <Download className="h-3.5 w-3.5" />
@@ -314,7 +319,12 @@ export function DirectPaymentCheckout({ initialDrawId }: { initialDrawId: string
                     </button>
                     <button
                       type="button"
-                      onClick={() => void downloadTicketPassHtml(t)}
+                      onClick={() =>
+                        void downloadTicketPassHtml(t, undefined, {
+                          startDate: selectedDraw?.startDate,
+                          closingTime: selectedDraw?.closingTime,
+                        })
+                      }
                       className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-semibold text-[#e7e2d8] hover:border-[#d4af37]/40"
                     >
                       <span>Save Pass</span>

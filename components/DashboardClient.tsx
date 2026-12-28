@@ -639,7 +639,11 @@ export default function UserDashboardPage() {
     <>
       <SiteHeader />
       <AuthModal />
-      <TicketPassModal ticket={selectedTicket} onClose={() => setSelectedTicket(null)} />
+      <TicketPassModal
+        ticket={selectedTicket}
+        draw={selectedTicket ? draws.find((d) => d.drawId === selectedTicket.drawId) || null : null}
+        onClose={() => setSelectedTicket(null)}
+      />
 
       <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-8 sm:px-6 lg:px-8">
         {!authReady ? (
@@ -1100,7 +1104,13 @@ export default function UserDashboardPage() {
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => downloadTicketPassHtml(t)}
+                                  onClick={() => {
+                                    const md = draws.find((d) => d.drawId === t.drawId);
+                                    void downloadTicketPassHtml(t, undefined, {
+                                      startDate: md?.startDate,
+                                      closingTime: md?.closingTime,
+                                    });
+                                  }}
                                   aria-label={`Download ticket ${t.ticketId}`}
                                   className="inline-flex min-h-[38px] items-center justify-center rounded-lg border border-emerald-500/40 bg-emerald-950/35 px-2.5 py-1.5 text-xs font-semibold text-emerald-300"
                                 >
@@ -1155,7 +1165,13 @@ export default function UserDashboardPage() {
                                     </button>
                                     <button
                                       type="button"
-                                      onClick={() => downloadTicketPassHtml(t)}
+                                      onClick={() => {
+                                        const md = draws.find((d) => d.drawId === t.drawId);
+                                        void downloadTicketPassHtml(t, undefined, {
+                                          startDate: md?.startDate,
+                                          closingTime: md?.closingTime,
+                                        });
+                                      }}
                                       className="text-xs font-semibold text-emerald-300 hover:underline"
                                     >
                                       Download
@@ -1276,7 +1292,12 @@ export default function UserDashboardPage() {
                                   </button>
                                   <button
                                     type="button"
-                                    onClick={() => void printTicketPdf(t)}
+                                    onClick={() =>
+                                      void printTicketPdf(t, undefined, {
+                                        startDate: matchedDraw?.startDate,
+                                        closingTime: matchedDraw?.closingTime,
+                                      })
+                                    }
                                     className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-lg border border-emerald-500/45 bg-emerald-950/40 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-950/65"
                                   >
                                     <Printer className="h-3.5 w-3.5" />
@@ -1284,7 +1305,12 @@ export default function UserDashboardPage() {
                                   </button>
                                   <button
                                     type="button"
-                                    onClick={() => void downloadTicketPassHtml(t)}
+                                    onClick={() =>
+                                      void downloadTicketPassHtml(t, undefined, {
+                                        startDate: matchedDraw?.startDate,
+                                        closingTime: matchedDraw?.closingTime,
+                                      })
+                                    }
                                     aria-label={`Download ticket ${t.ticketId}`}
                                     className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 text-xs font-semibold text-[#e7e2d8] hover:border-[#d4af37]/40"
                                   >

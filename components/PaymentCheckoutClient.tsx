@@ -429,7 +429,12 @@ export function PaymentCheckoutClient({ rawOrderId }: { rawOrderId: string }) {
                     <div className="flex flex-wrap gap-2">
                       <button
                         type="button"
-                        onClick={() => void printTicketPdf(ticketsList[0], ticketsList[0].qrImageDataUrl)}
+                        onClick={() =>
+                          void printTicketPdf(ticketsList[0], ticketsList[0].qrImageDataUrl, {
+                            startDate: orderInfo?.drawDate,
+                            closingTime: orderInfo?.drawClosingTime,
+                          })
+                        }
                         className="gold-cta-btn inline-flex min-h-[40px] items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold"
                       >
                         <Printer className="h-3.5 w-3.5" />
@@ -490,7 +495,12 @@ export function PaymentCheckoutClient({ rawOrderId }: { rawOrderId: string }) {
                         <div className="flex flex-wrap gap-2">
                           <button
                             type="button"
-                            onClick={() => void printTicketPdf(ticket, ticket.qrImageDataUrl)}
+                            onClick={() =>
+                              void printTicketPdf(ticket, ticket.qrImageDataUrl, {
+                                startDate: orderInfo?.drawDate,
+                                closingTime: orderInfo?.drawClosingTime,
+                              })
+                            }
                             className="gold-cta-btn inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold"
                           >
                             <Printer className="h-3.5 w-3.5" />
@@ -499,7 +509,10 @@ export function PaymentCheckoutClient({ rawOrderId }: { rawOrderId: string }) {
                           <button
                             type="button"
                             onClick={() =>
-                              void downloadTicketPassHtml(ticket, ticket.qrImageDataUrl)
+                              void downloadTicketPassHtml(ticket, ticket.qrImageDataUrl, {
+                                startDate: orderInfo?.drawDate,
+                                closingTime: orderInfo?.drawClosingTime,
+                              })
                             }
                             className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-semibold text-[#e7e2d8] hover:border-[#d4af37]/40"
                           >
