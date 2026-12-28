@@ -435,8 +435,17 @@ async function verifyAndIssueOrderInternal(params: {
     });
   }
 
-  // 2. If still pending/processing, verify strictly with server confirmation store / PayQ API
-  if (currentStatus === 'PAYMENT_PENDING' || currentStatus === 'PAYMENT_PROCESSING') {
+  // 2. If pending, processing, or expired-timeout failed (admin retry only per firestore.rules), verify strictly with server confirmation store / PayQ API
+  const canCheckGatewayForExpired =
+    isAdmin &&
+    currentStatus === 'PAYMENT_FAILED' &&
+    (failureReason.toLowerCase().includes('expired') || params.triggerSource === 'ADMIN_RETRY');
+
+  if (
+    currentStatus === 'PAYMENT_PENDING' ||
+    currentStatus === 'PAYMENT_PROCESSING' ||
+    canCheckGatewayForExpired
+  ) {
     let conf =
       (await getServerPaymentConfirmation(orderId)) ||
       (gatewayOrderId ? await getServerPaymentConfirmation(gatewayOrderId) : null);
@@ -539,6 +548,7 @@ async function verifyAndIssueOrderInternal(params: {
           ...(conf.utrNumber && !utrNumber ? { utrNumber: conf.utrNumber } : {}),
           paymentSignature: nextSig,
           ...(verifiedProof ? { gatewayVerifiedSig: verifiedProof } : {}),
+          failureReason: '',
           ticketGenerationStatus: 'PENDING',
           paymentConfirmedAtIso: nowIso,
           escalatedToAdmin: false,
@@ -629,6 +639,13 @@ async function verifyAndIssueOrderInternal(params: {
         { mode: 'merge', timestamps: ['updatedAt'] },
       );
       recordPaymentTelemetry('payment_failed');
+      return buildResponse({
+        httpStatus: 200,
+        status: 'PAYMENT_FAILED',
+        failureReason,
+        ticketGenerationStatus: 'NOT_REQUIRED',
+      });
+    } else if (currentStatus === 'PAYMENT_FAILED') {
       return buildResponse({
         httpStatus: 200,
         status: 'PAYMENT_FAILED',

@@ -888,26 +888,57 @@ export async function checkPayQOrderStatus(params: {
 
     const topStatus = typeof json.status === 'string' ? json.status.trim().toUpperCase() : '';
     const message = typeof json.message === 'string' ? json.message.trim() : '';
-    const result =
+    const rawNestedResult =
       json.result && typeof json.result === 'object'
         ? (json.result as Record<string, unknown>)
-        : {};
+        : json.data && typeof json.data === 'object'
+          ? (json.data as Record<string, unknown>)
+          : {};
+    const result: Record<string, unknown> = rawNestedResult;
 
-    const txnStatus =
-      (typeof result.txnStatus === 'string' && result.txnStatus.trim().toUpperCase()) ||
-      (typeof result.status === 'string' && result.status.trim().toUpperCase()) ||
-      topStatus;
-    const resultSubStatus =
-      typeof result.status === 'string' ? result.status.trim().toUpperCase() : '';
+    const pickFieldStr = (...vals: unknown[]): string => {
+      for (const v of vals) {
+        if (typeof v === 'string' && v.trim()) return v.trim();
+      }
+      return '';
+    };
 
-    const rawUtr = result.utr ?? json.utr;
+    const txnStatus = pickFieldStr(
+      result.txnStatus,
+      result.txn_status,
+      result.paymentStatus,
+      result.payment_status,
+      result.status,
+      json.txnStatus,
+      json.txn_status,
+      topStatus,
+    ).toUpperCase();
+    const resultSubStatus = pickFieldStr(
+      result.status,
+      result.payment_status,
+      result.paymentStatus,
+    ).toUpperCase();
+
+    const rawUtr =
+      result.utr ??
+      result.utrNumber ??
+      result.utr_number ??
+      result.bankReference ??
+      result.bank_reference ??
+      result.rrn ??
+      json.utr ??
+      json.utrNumber;
     const utrNumber = normalizeUtrNumber(
       rawUtr !== undefined && rawUtr !== null ? String(rawUtr) : '',
     );
     const gatewayOrderId =
-      (typeof result.orderId === 'string' && result.orderId.trim()) ||
-      (typeof result.order_id === 'string' && result.order_id.trim()) ||
-      params.orderId;
+      pickFieldStr(
+        result.orderId,
+        result.order_id,
+        result.gatewayOrderId,
+        json.orderId,
+        json.order_id,
+      ) || params.orderId;
     const rawAmt = result.amount ?? json.amount;
     const parsedAmt =
       rawAmt !== undefined && rawAmt !== null && rawAmt !== ''

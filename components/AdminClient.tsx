@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -343,6 +343,9 @@ export default function SuperAdminPage() {
   const [txSearch, setTxSearch] = useState('');
   const [bankSmsText, setBankSmsText] = useState('');
   const [txBusyId, setTxBusyId] = useState('');
+  const [bulkRecoverBusy, setBulkRecoverBusy] = useState(false);
+  const [bulkRecoverProgress, setBulkRecoverProgress] = useState('');
+  const autoIssuedPaidOrdersRef = useRef<Set<string>>(new Set());
   const [recoverRefInput, setRecoverRefInput] = useState('');
   const [recoverRefBusy, setRecoverRefBusy] = useState(false);
   const [refundTargetTx, setRefundTargetTx] = useState<PaymentTransactionRecord | null>(null);
@@ -1227,6 +1230,211 @@ export default function SuperAdminPage() {
       setRecoverRefBusy(false);
     }
   };
+
+  const unissuedPaymentCandidates = useMemo(() => {
+    const priorityRank = (tx: PaymentTransactionRecord) => {
+      if (tx.status === 'PAYMENT_SUCCESSFUL') return 0;
+      if (tx.status === 'PAYMENT_PROCESSING') return 1;
+      if (tx.status === 'PAYMENT_PENDING') return 2;
+      return 3;
+    };
+    return paymentTxs
+      .filter(
+        (tx) =>
+          !tx.ticketsIssued &&
+          (tx.status === 'PAYMENT_SUCCESSFUL' ||
+            tx.status === 'PAYMENT_PROCESSING' ||
+            tx.status === 'PAYMENT_PENDING' ||
+            (tx.status === 'PAYMENT_FAILED' &&
+              (tx.failureReason || '').toLowerCase().includes('expired'))),
+      )
+      .sort((a, b) => priorityRank(a) - priorityRank(b));
+  }, [paymentTxs]);
+
+  const paidUnissuedCount = useMemo(
+    () => paymentTxs.filter((tx) => tx.status === 'PAYMENT_SUCCESSFUL' && !tx.ticketsIssued).length,
+    [paymentTxs],
+  );
+
+  const handleAdminBulkIssueAllPaid = useCallback(async () => {
+    if (!user || bulkRecoverBusy) return;
+    if (unissuedPaymentCandidates.length === 0) {
+      setStatusMsg({
+        type: 'ok',
+        text: 'All paid payment orders already have their tickets issued.',
+      });
+      return;
+    }
+
+    setBulkRecoverBusy(true);
+    setStatusMsg(null);
+    let issuedOrders = 0;
+    let issuedTicketsCount = 0;
+    let alreadyIssuedCount = 0;
+    let stillPendingCount = 0;
+    const failedMsgs: string[] = [];
+
+    try {
+      const token = await user.getIdToken();
+      for (let i = 0; i < unissuedPaymentCandidates.length; i++) {
+        const tx = unissuedPaymentCandidates[i];
+        setBulkRecoverProgress(
+          `Checking ${i + 1}/${unissuedPaymentCandidates.length}: ${tx.orderId}`,
+        );
+        try {
+          const res = await fetch('/api/payments/verify-and-issue', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ orderId: tx.orderId, triggerSource: 'ADMIN_RETRY' }),
+            cache: 'no-store',
+          });
+          const data = (await res.json().catch(() => ({}))) as {
+            status?: string;
+            ticketsIssued?: boolean;
+            issuedNow?: boolean;
+            alreadyIssued?: boolean;
+            tickets?: TicketRecord[];
+            ticketErrorReason?: string;
+            error?: string;
+          };
+          if (data.issuedNow) {
+            issuedOrders += 1;
+            issuedTicketsCount += data.tickets?.length || tx.quantity;
+          } else if (data.ticketsIssued || data.alreadyIssued) {
+            alreadyIssuedCount += 1;
+          } else if (data.ticketErrorReason || (!res.ok && res.status !== 202)) {
+            failedMsgs.push(
+              `${tx.orderId}: ${data.ticketErrorReason || data.error || 'Ticket issue failed'}`,
+            );
+          } else {
+            stillPendingCount += 1;
+          }
+        } catch (err) {
+          failedMsgs.push(
+            `${tx.orderId}: ${err instanceof Error ? err.message : 'Network error'}`,
+          );
+        }
+
+        if (i < unissuedPaymentCandidates.length - 1) {
+          await new Promise((r) => setTimeout(r, 200));
+        }
+      }
+
+      await Promise.all([refreshPlatformData(), loadAdminDatasets()]);
+
+      const parts: string[] = [];
+      if (issuedOrders > 0) {
+        parts.push(`Issued ${issuedTicketsCount} ticket(s) across ${issuedOrders} paid order(s)`);
+      }
+      if (alreadyIssuedCount > 0) {
+        parts.push(`${alreadyIssuedCount} already issued`);
+      }
+      if (stillPendingCount > 0) {
+        parts.push(`${stillPendingCount} unpaid / awaiting UPI confirmation`);
+      }
+      if (failedMsgs.length > 0) {
+        parts.push(`Errors: ${failedMsgs.slice(0, 3).join('; ')}`);
+      }
+
+      setStatusMsg({
+        type: failedMsgs.length > 0 && issuedOrders === 0 ? 'err' : 'ok',
+        text:
+          parts.length > 0
+            ? parts.join(' · ')
+            : 'Checked all open payment orders — no new paid tickets to issue.',
+      });
+    } finally {
+      setBulkRecoverBusy(false);
+      setBulkRecoverProgress('');
+    }
+  }, [
+    bulkRecoverBusy,
+    loadAdminDatasets,
+    refreshPlatformData,
+    unissuedPaymentCandidates,
+    user,
+  ]);
+
+  useEffect(() => {
+    if (!authReady || !user || !isAdmin || !passcodeUnlocked || paymentTxs.length === 0) return;
+    const paidQueue = paymentTxs.filter(
+      (tx) =>
+        tx.status === 'PAYMENT_SUCCESSFUL' &&
+        !tx.ticketsIssued &&
+        !autoIssuedPaidOrdersRef.current.has(tx.orderId),
+    );
+    if (paidQueue.length === 0) return;
+
+    for (const tx of paidQueue) {
+      autoIssuedPaidOrdersRef.current.add(tx.orderId);
+    }
+
+    let cancelled = false;
+    void (async () => {
+      let recoveredAny = false;
+      let recoveredTickets = 0;
+      let recoveredOrders = 0;
+      try {
+        const token = await user.getIdToken();
+        for (let i = 0; i < paidQueue.length; i++) {
+          if (cancelled) return;
+          const tx = paidQueue[i];
+          const res = await fetch('/api/payments/verify-and-issue', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ orderId: tx.orderId, triggerSource: 'ADMIN_RETRY' }),
+            cache: 'no-store',
+          }).catch(() => null);
+          if (res?.ok) {
+            const data = (await res.json().catch(() => ({}))) as {
+              issuedNow?: boolean;
+              ticketsIssued?: boolean;
+              tickets?: TicketRecord[];
+            };
+            if (data.issuedNow || data.ticketsIssued) {
+              recoveredAny = true;
+              if (data.issuedNow) {
+                recoveredOrders += 1;
+                recoveredTickets += data.tickets?.length || tx.quantity;
+              }
+            }
+          }
+          if (i < paidQueue.length - 1) {
+            await new Promise((r) => setTimeout(r, 150));
+          }
+        }
+        if (!cancelled && recoveredAny) {
+          await Promise.all([refreshPlatformData(), loadAdminDatasets()]);
+          if (recoveredOrders > 0) {
+            setStatusMsg({
+              type: 'ok',
+              text: `Auto-generated ${recoveredTickets} ticket(s) for ${recoveredOrders} verified paid order(s).`,
+            });
+          }
+        }
+      } catch {
+        // Ignore transient background errors; manual bulk button remains available
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    authReady,
+    isAdmin,
+    loadAdminDatasets,
+    passcodeUnlocked,
+    paymentTxs,
+    refreshPlatformData,
+    user,
+  ]);
 
   const handleAdminVerifyTicket = async (ticket: TicketRecord) => {
     if (!user) return;
@@ -2119,6 +2327,37 @@ export default function SuperAdminPage() {
                       </button>
                     </div>
                   </div>
+
+                  {unissuedPaymentCandidates.length > 0 && (
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/45 bg-amber-950/25 p-4">
+                      <div>
+                        <p className="text-xs font-bold text-amber-200">
+                          {paidUnissuedCount > 0
+                            ? `${paidUnissuedCount} Verified Paid Order(s) Pending Ticket Generation (+ ${unissuedPaymentCandidates.length - paidUnissuedCount} Open UPI Order(s))`
+                            : `${unissuedPaymentCandidates.length} Open / Unissued Payment Order(s) Ready to Verify with PayQ`}
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-[#c9c5bc]">
+                          {bulkRecoverProgress ||
+                            'Sync with PayQ gateway and automatically generate tickets for everyone who has completed payment.'}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={bulkRecoverBusy}
+                        onClick={() => void handleAdminBulkIssueAllPaid()}
+                        className="gold-cta-btn inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 ${bulkRecoverBusy ? 'animate-spin' : ''}`}
+                        />
+                        <span>
+                          {bulkRecoverBusy
+                            ? 'Generating...'
+                            : 'Verify & Generate All Paid Tickets'}
+                        </span>
+                      </button>
+                    </div>
+                  )}
 
                   {/* Real Ticket Purchases: Today vs Yesterday vs Total */}
                   <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
@@ -4792,15 +5031,30 @@ export default function SuperAdminPage() {
                           issue pending paid tickets, or process refunds.
                         </p>
                       </div>
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => loadAdminDatasets()}
-                        className="gold-cta-btn inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-50"
-                      >
-                        <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
-                        <span>Refresh Orders</span>
-                      </button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={bulkRecoverBusy || unissuedPaymentCandidates.length === 0}
+                          onClick={() => void handleAdminBulkIssueAllPaid()}
+                          className="gold-cta-btn inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-50"
+                        >
+                          <Ticket className="h-3.5 w-3.5" />
+                          <span>
+                            {bulkRecoverBusy
+                              ? bulkRecoverProgress || 'Generating...'
+                              : `Verify & Generate All Paid Tickets (${unissuedPaymentCandidates.length})`}
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => loadAdminDatasets()}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-white/15 bg-black/40 px-4 py-2 text-xs font-semibold text-[#f3f1eb] hover:border-[#d4af37]/60 disabled:opacity-50"
+                        >
+                          <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
+                          <span>Refresh Orders</span>
+                        </button>
+                      </div>
                     </div>
 
                     {/* Quick Counters */}
@@ -5127,16 +5381,23 @@ export default function SuperAdminPage() {
                                     </>
                                   )}
 
-                                  {tx.status === 'PAYMENT_SUCCESSFUL' && !tx.ticketsIssued && (
-                                    <button
-                                      type="button"
-                                      disabled={isBusy}
-                                      onClick={() => handleAdminIssueVerifiedOrderTickets(tx)}
-                                      className="gold-cta-btn rounded-lg px-3 py-1.5 text-[11px] font-semibold disabled:opacity-50"
-                                    >
-                                      Retry Ticket Generation
-                                    </button>
-                                  )}
+                                  {!tx.ticketsIssued &&
+                                    (tx.status === 'PAYMENT_SUCCESSFUL' ||
+                                      (tx.status === 'PAYMENT_FAILED' &&
+                                        (tx.failureReason || '')
+                                          .toLowerCase()
+                                          .includes('expired'))) && (
+                                      <button
+                                        type="button"
+                                        disabled={isBusy}
+                                        onClick={() => handleAdminIssueVerifiedOrderTickets(tx)}
+                                        className="gold-cta-btn rounded-lg px-3 py-1.5 text-[11px] font-semibold disabled:opacity-50"
+                                      >
+                                        {tx.status === 'PAYMENT_SUCCESSFUL'
+                                          ? 'Retry Ticket Generation'
+                                          : 'Verify PayQ & Issue'}
+                                      </button>
+                                    )}
 
                                   {(tx.status === 'PAYMENT_SUCCESSFUL' ||
                                     tx.status === 'REFUND_INITIATED') && (

@@ -469,17 +469,45 @@ export default function UserDashboardPage() {
 
   useEffect(() => {
     if (!authReady || !user || !isEmailVerified || !isOnline || paymentTxs.length === 0) return;
-    const pendingVerified = paymentTxs.filter(
+    const nowMs = Date.now();
+    const recentCutoffMs = 48 * 60 * 60 * 1000;
+
+    const paidUnissued = paymentTxs.filter(
       (tx) =>
         tx.status === 'PAYMENT_SUCCESSFUL' &&
         !tx.ticketsIssued &&
         !autoRecoveredOrdersRef.current.has(tx.orderId),
     );
-    if (pendingVerified.length === 0) return;
-    for (const tx of pendingVerified) {
+    const openRecent = paymentTxs
+      .filter((tx) => {
+        if (tx.ticketsIssued || autoRecoveredOrdersRef.current.has(tx.orderId)) return false;
+        if (tx.status !== 'PAYMENT_PENDING' && tx.status !== 'PAYMENT_PROCESSING') return false;
+        const createdMs = tx.createdAtIso ? Date.parse(tx.createdAtIso) : 0;
+        return !createdMs || nowMs - createdMs <= recentCutoffMs;
+      })
+      .slice(0, 5);
+
+    const queue = [...paidUnissued, ...openRecent];
+    if (queue.length === 0) return;
+
+    for (const tx of queue) {
       autoRecoveredOrdersRef.current.add(tx.orderId);
-      void handleRecoverVerifiedOrder(tx, true);
     }
+
+    let cancelled = false;
+    void (async () => {
+      for (let i = 0; i < queue.length; i++) {
+        if (cancelled) return;
+        await handleRecoverVerifiedOrder(queue[i], true);
+        if (i < queue.length - 1) {
+          await new Promise((r) => setTimeout(r, 200));
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
   }, [authReady, handleRecoverVerifiedOrder, isEmailVerified, isOnline, paymentTxs, user]);
 
   const handleViewOrderTicket = async (tx: PaymentTransactionRecord) => {
@@ -1532,25 +1560,25 @@ export default function UserDashboardPage() {
                                 </button>
                               ) : isPendingOrRetry ? (
                                 <div className="flex flex-wrap items-center gap-2">
-                                  {tx.status === 'PAYMENT_SUCCESSFUL' && (
-                                    <button
-                                      type="button"
-                                      disabled={recoveringOrderId === tx.orderId}
-                                      onClick={() => void handleRecoverVerifiedOrder(tx)}
-                                      className="gold-cta-btn inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold disabled:opacity-50"
-                                    >
-                                      <RefreshCw
-                                        className={`h-3.5 w-3.5 ${
-                                          recoveringOrderId === tx.orderId ? 'animate-spin' : ''
-                                        }`}
-                                      />
-                                      <span>
-                                        {recoveringOrderId === tx.orderId
-                                          ? 'Issuing...'
-                                          : 'Complete Ticket Issue'}
-                                      </span>
-                                    </button>
-                                  )}
+                                  <button
+                                    type="button"
+                                    disabled={recoveringOrderId === tx.orderId}
+                                    onClick={() => void handleRecoverVerifiedOrder(tx)}
+                                    className="gold-cta-btn inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold disabled:opacity-50"
+                                  >
+                                    <RefreshCw
+                                      className={`h-3.5 w-3.5 ${
+                                        recoveringOrderId === tx.orderId ? 'animate-spin' : ''
+                                      }`}
+                                    />
+                                    <span>
+                                      {recoveringOrderId === tx.orderId
+                                        ? 'Verifying...'
+                                        : tx.status === 'PAYMENT_SUCCESSFUL'
+                                          ? 'Complete Ticket Issue'
+                                          : 'Verify & Issue Ticket'}
+                                    </span>
+                                  </button>
                                   <Link
                                     href={`/payment/${encodeURIComponent(tx.orderId)}`}
                                     className="inline-flex min-h-[36px] shrink-0 items-center gap-1.5 rounded-lg border border-[#d4af37]/40 bg-[#d4af37]/10 px-3 py-1.5 text-xs font-semibold text-[#f3d27a] hover:bg-[#d4af37]/20"
