@@ -17,6 +17,7 @@ import {
   readStrArray,
   writeFirestoreDocWithToken,
 } from '@/lib/firestore-rest';
+import { getServerToken } from '@/lib/server-token';
 import {
   checkPayQOrderStatus,
   getOrderCheckoutMeta,
@@ -247,6 +248,7 @@ export async function POST(req: NextRequest) {
         currency,
       });
 
+      const serverToken = await getServerToken();
       const writeRes = await writeFirestoreDocWithToken(
         'paymentTransactions',
         orderId,
@@ -260,7 +262,7 @@ export async function POST(req: NextRequest) {
           escalatedToAdmin: false,
           updatedAtIso: nowIso,
         },
-        bearerToken,
+        serverToken,
         { mode: 'merge', timestamps: ['updatedAt'] },
       );
       if (!writeRes.ok) {
@@ -281,6 +283,7 @@ export async function POST(req: NextRequest) {
 
     if (conf && (conf.status === 'PAYMENT_FAILED' || conf.status === 'PAYMENT_CANCELLED')) {
       const nextStatus = conf.status;
+      const serverToken = await getServerToken();
       await writeFirestoreDocWithToken(
         'paymentTransactions',
         orderId,
@@ -296,7 +299,7 @@ export async function POST(req: NextRequest) {
           escalatedToAdmin: false,
           updatedAtIso: nowIso,
         },
-        bearerToken,
+        serverToken,
         { mode: 'merge', timestamps: ['updatedAt'] },
       );
       recordPaymentTelemetry('payment_failed');
@@ -314,6 +317,7 @@ export async function POST(req: NextRequest) {
     }
 
     if (currentStatus === 'PAYMENT_PENDING' && !utrNumber && expiresAtMs > 0 && nowMs > expiresAtMs) {
+      const serverToken = await getServerToken();
       await writeFirestoreDocWithToken(
         'paymentTransactions',
         orderId,
@@ -322,7 +326,7 @@ export async function POST(req: NextRequest) {
           failureReason: 'Payment checkout session expired after 30 minutes.',
           updatedAtIso: nowIso,
         },
-        bearerToken,
+        serverToken,
         { mode: 'merge', timestamps: ['updatedAt'] },
       );
       recordPaymentTelemetry('payment_failed');
@@ -343,6 +347,7 @@ export async function POST(req: NextRequest) {
         ageMs > PAYMENT_ESCALATION_AGE_MS);
 
     if (shouldEscalate) {
+      const serverToken = await getServerToken();
       await writeFirestoreDocWithToken(
         'paymentTransactions',
         orderId,
@@ -350,7 +355,7 @@ export async function POST(req: NextRequest) {
           escalatedToAdmin: true,
           updatedAtIso: nowIso,
         },
-        bearerToken,
+        serverToken,
         { mode: 'merge', timestamps: ['updatedAt'] },
       );
     }

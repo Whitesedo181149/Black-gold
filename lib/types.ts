@@ -236,6 +236,7 @@ export interface WebsiteSettings {
   socialLinks: SocialLinkItem[];
   merchantUpiVpa?: string;
   merchantPayeeName?: string;
+  autoApproveTicketIssuance?: boolean;
   updatedAt?: unknown;
 }
 

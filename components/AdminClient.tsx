@@ -9,6 +9,7 @@ import {
   Bell,
   Camera,
   CheckCircle2,
+  Clock,
   Cpu,
   CreditCard,
   Database,
@@ -85,6 +86,7 @@ import type {
 
 type AdminModule =
   | 'overview'
+  | 'approvals'
   | 'users'
   | 'verification'
   | 'draws'
@@ -200,6 +202,7 @@ const ADMIN_NAV: Array<{
   icon: React.ComponentType<{ className?: string }>;
 }> = [
   { id: 'overview', label: 'A. Overview', icon: LayoutDashboard },
+  { id: 'approvals', label: 'A.1 Ticket Approvals', icon: BadgeCheck },
   { id: 'users', label: 'B. Users', icon: Users },
   { id: 'verification', label: 'C. Email Verify', icon: MailCheck },
   { id: 'draws', label: 'D. Demo Draws', icon: Activity },
@@ -345,6 +348,8 @@ export default function SuperAdminPage() {
   const [txBusyId, setTxBusyId] = useState('');
   const [bulkRecoverBusy, setBulkRecoverBusy] = useState(false);
   const [bulkRecoverProgress, setBulkRecoverProgress] = useState('');
+  const [autoApproveBusy, setAutoApproveBusy] = useState(false);
+  const [approvalSearch, setApprovalSearch] = useState('');
   const autoIssuedPaidOrdersRef = useRef<Set<string>>(new Set());
   const [recoverRefInput, setRecoverRefInput] = useState('');
   const [recoverRefBusy, setRecoverRefBusy] = useState(false);
@@ -353,6 +358,35 @@ export default function SuperAdminPage() {
   const [refundReasonInput, setRefundReasonInput] = useState('');
   const [refundUtrInput, setRefundUtrInput] = useState('');
   const [refundBusy, setRefundBusy] = useState(false);
+
+  const userMapByUid = useMemo(() => {
+    const map = new Map<string, { pub: UserPublic; priv?: UserPrivateProfile }>();
+    for (const entry of usersList) {
+      map.set(entry.pub.uid, entry);
+    }
+    return map;
+  }, [usersList]);
+
+  const openUserDetailByUid = useCallback(
+    (uid: string, fallbackName?: string) => {
+      const matched = userMapByUid.get(uid);
+      if (matched) {
+        setSelectedUserDetail(matched);
+        return;
+      }
+      setSelectedUserDetail({
+        pub: {
+          uid,
+          displayName: fallbackName || 'Participant',
+          verifiedStatus: 'VERIFIED',
+          accountStatus: 'ACTIVE',
+          role: 'USER',
+          isAdultConfirmed: true,
+        },
+      });
+    },
+    [userMapByUid],
+  );
 
   // Search/Filters
   const [userSearch, setUserSearch] = useState('');
@@ -1262,6 +1296,87 @@ export default function SuperAdminPage() {
     [paymentTxs],
   );
 
+  const paidAwaitingApprovalTxs = useMemo(() => {
+    const q = approvalSearch.trim().toLowerCase();
+    return paymentTxs.filter((tx) => {
+      if (tx.status !== 'PAYMENT_SUCCESSFUL' || tx.ticketsIssued) return false;
+      if (!q) return true;
+      const u = userMapByUid.get(tx.userId);
+      const hay = [
+        tx.orderId,
+        tx.displayName,
+        tx.userId,
+        tx.drawName,
+        tx.drawId,
+        tx.utrNumber || '',
+        tx.gatewayPaymentId || '',
+        u?.priv?.email || '',
+        u?.priv?.mobileNumber || '',
+        u?.priv?.fullName || '',
+      ]
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [approvalSearch, paymentTxs, userMapByUid]);
+
+  const openPendingGatewayTxs = useMemo(() => {
+    const q = approvalSearch.trim().toLowerCase();
+    return paymentTxs.filter((tx) => {
+      if (
+        tx.ticketsIssued ||
+        (tx.status !== 'PAYMENT_PROCESSING' && tx.status !== 'PAYMENT_PENDING')
+      ) {
+        return false;
+      }
+      if (!q) return true;
+      const u = userMapByUid.get(tx.userId);
+      const hay = [
+        tx.orderId,
+        tx.displayName,
+        tx.userId,
+        tx.drawName,
+        tx.utrNumber || '',
+        u?.priv?.email || '',
+        u?.priv?.mobileNumber || '',
+      ]
+        .join(' ')
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [approvalSearch, paymentTxs, userMapByUid]);
+
+  const handleToggleAutoApprove = useCallback(async () => {
+    if (!user || autoApproveBusy) return;
+    const nextEnabled = !Boolean(settings.autoApproveTicketIssuance);
+    setAutoApproveBusy(true);
+    setStatusMsg(null);
+    try {
+      await saveWebsiteSettings(
+        { ...settings, autoApproveTicketIssuance: nextEnabled },
+        user.uid,
+        user.email || '',
+      );
+      if (nextEnabled) {
+        autoIssuedPaidOrdersRef.current.clear();
+      }
+      await refreshPlatformData();
+      setStatusMsg({
+        type: 'ok',
+        text: nextEnabled
+          ? 'Auto-Approve turned ON — verified payments will now generate tickets automatically.'
+          : 'Auto-Approve turned OFF — verified payments will wait in Ticket Approvals for Admin approval.',
+      });
+    } catch (err) {
+      setStatusMsg({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Unable to update Auto-Approve setting.',
+      });
+    } finally {
+      setAutoApproveBusy(false);
+    }
+  }, [autoApproveBusy, refreshPlatformData, settings, user]);
+
   const handleAdminBulkIssueAllPaid = useCallback(async () => {
     if (!user || bulkRecoverBusy) return;
     if (unissuedPaymentCandidates.length === 0) {
@@ -1364,8 +1479,19 @@ export default function SuperAdminPage() {
     user,
   ]);
 
+  const autoApproveEnabled = Boolean(settings.autoApproveTicketIssuance);
+
   useEffect(() => {
-    if (!authReady || !user || !isAdmin || !passcodeUnlocked || paymentTxs.length === 0) return;
+    if (
+      !authReady ||
+      !user ||
+      !isAdmin ||
+      !passcodeUnlocked ||
+      !autoApproveEnabled ||
+      paymentTxs.length === 0
+    ) {
+      return;
+    }
     const paidQueue = paymentTxs.filter(
       (tx) =>
         tx.status === 'PAYMENT_SUCCESSFUL' &&
@@ -1420,12 +1546,12 @@ export default function SuperAdminPage() {
           if (recoveredOrders > 0) {
             setStatusMsg({
               type: 'ok',
-              text: `Auto-generated ${recoveredTickets} ticket(s) for ${recoveredOrders} verified paid order(s).`,
+              text: `Auto-Approve generated ${recoveredTickets} ticket(s) for ${recoveredOrders} verified paid order(s).`,
             });
           }
         }
       } catch {
-        // Ignore transient background errors; manual bulk button remains available
+        // Ignore transient background errors; manual button remains available
       }
     })();
 
@@ -1434,6 +1560,7 @@ export default function SuperAdminPage() {
     };
   }, [
     authReady,
+    autoApproveEnabled,
     isAdmin,
     loadAdminDatasets,
     passcodeUnlocked,
@@ -1551,13 +1678,14 @@ export default function SuperAdminPage() {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ orderId: tx.orderId, triggerSource: 'ADMIN_RETRY' }),
+        body: JSON.stringify({ orderId: tx.orderId, triggerSource: 'RECONCILE' }),
         cache: 'no-store',
       });
       const data = (await res.json().catch(() => ({}))) as {
         status?: string;
         ticketsIssued?: boolean;
         issuedNow?: boolean;
+        awaitingAdminApproval?: boolean;
         tickets?: TicketRecord[];
         ticketErrorReason?: string;
         error?: string;
@@ -1568,7 +1696,12 @@ export default function SuperAdminPage() {
       if (data.issuedNow) {
         setStatusMsg({
           type: 'ok',
-          text: `Verified ${tx.orderId} and issued ${data.tickets?.length || tx.quantity} ticket(s).`,
+          text: `Verified ${tx.orderId} and auto-issued ${data.tickets?.length || tx.quantity} ticket(s).`,
+        });
+      } else if (data.awaitingAdminApproval) {
+        setStatusMsg({
+          type: 'ok',
+          text: `Payment verified for ${tx.orderId} — moved to Ticket Approvals queue for Admin approval.`,
         });
       } else if (res.status === 202) {
         setStatusMsg({
@@ -2236,6 +2369,11 @@ export default function SuperAdminPage() {
                     >
                       <Icon className="h-3.5 w-3.5 shrink-0" />
                       <span>{item.label}</span>
+                      {item.id === 'approvals' && paidUnissuedCount > 0 && (
+                        <span className="font-mono-tabular rounded bg-amber-500/25 px-1.5 py-0.5 text-[10px] font-bold text-amber-200">
+                          {paidUnissuedCount}
+                        </span>
+                      )}
                     </button>
                   );
                 })}
@@ -2268,7 +2406,12 @@ export default function SuperAdminPage() {
                       }`}
                     >
                       <Icon className="h-4 w-4 shrink-0" />
-                      <span className="truncate">{item.label}</span>
+                      <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                      {item.id === 'approvals' && paidUnissuedCount > 0 && (
+                        <span className="font-mono-tabular shrink-0 rounded bg-amber-500/25 px-1.5 py-0.5 text-[10px] font-bold text-amber-200">
+                          {paidUnissuedCount}
+                        </span>
+                      )}
                     </button>
                   );
                 })}
@@ -2339,29 +2482,40 @@ export default function SuperAdminPage() {
                       <div>
                         <p className="text-xs font-bold text-amber-200">
                           {paidUnissuedCount > 0
-                            ? `${paidUnissuedCount} Verified Paid Order(s) Pending Ticket Generation (+ ${unissuedPaymentCandidates.length - paidUnissuedCount} Open UPI Order(s))`
+                            ? `${paidUnissuedCount} Verified Paid Order(s) Awaiting Admin Approval (+ ${unissuedPaymentCandidates.length - paidUnissuedCount} Open UPI Order(s))`
                             : `${unissuedPaymentCandidates.length} Open / Unissued Payment Order(s) Ready to Verify with PayQ`}
                         </p>
                         <p className="mt-0.5 text-[11px] text-[#c9c5bc]">
                           {bulkRecoverProgress ||
-                            'Sync with PayQ gateway and automatically generate tickets for everyone who has completed payment.'}
+                            (autoApproveEnabled
+                              ? 'Auto-Approve is ON: verified payments automatically issue tickets.'
+                              : 'Auto-Approve is OFF: tickets are generated ONLY when Admin approves orders in Ticket Approvals.')}
                         </p>
                       </div>
-                      <button
-                        type="button"
-                        disabled={bulkRecoverBusy}
-                        onClick={() => void handleAdminBulkIssueAllPaid()}
-                        className="gold-cta-btn inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-50"
-                      >
-                        <RefreshCw
-                          className={`h-3.5 w-3.5 ${bulkRecoverBusy ? 'animate-spin' : ''}`}
-                        />
-                        <span>
-                          {bulkRecoverBusy
-                            ? 'Generating...'
-                            : 'Verify & Generate All Paid Tickets'}
-                        </span>
-                      </button>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setActiveModule('approvals')}
+                          className="rounded-xl border border-[#d4af37]/45 bg-[#d4af37]/15 px-4 py-2 text-xs font-semibold text-[#f3d27a] hover:bg-[#d4af37]/25"
+                        >
+                          Open Ticket Approvals ({paidUnissuedCount})
+                        </button>
+                        <button
+                          type="button"
+                          disabled={bulkRecoverBusy}
+                          onClick={() => void handleAdminBulkIssueAllPaid()}
+                          className="gold-cta-btn inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-50"
+                        >
+                          <RefreshCw
+                            className={`h-3.5 w-3.5 ${bulkRecoverBusy ? 'animate-spin' : ''}`}
+                          />
+                          <span>
+                            {bulkRecoverBusy
+                              ? 'Approving...'
+                              : 'Approve & Generate All Paid'}
+                          </span>
+                        </button>
+                      </div>
                     </div>
                   )}
 
@@ -2516,6 +2670,347 @@ export default function SuperAdminPage() {
                 </section>
               )}
 
+              {/* A.1 TICKET APPROVALS QUEUE & AUTO-APPROVE CONTROL */}
+              {activeModule === 'approvals' && (
+                <section className="space-y-6">
+                  <div className="gold-border-surface rounded-2xl p-5 sm:p-6 space-y-5">
+                    <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+                      <div>
+                        <h1 className="font-display text-xl font-bold text-[#f3f1eb] sm:text-2xl">
+                          Ticket Approvals &amp; Auto-Approve Control
+                        </h1>
+                        <p className="mt-1 text-xs text-[#a8a49c]">
+                          Completed PayQ payments arrive here with full customer and payment details.
+                          Tickets generate strictly after Admin approval (or automatically when Auto-Approve is ON).
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void Promise.all([refreshPlatformData(), loadAdminDatasets()])}
+                          className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-white/15 bg-black/50 px-3.5 py-2 text-xs font-semibold text-[#f3f1eb] hover:border-[#d4af37]/60 disabled:opacity-50"
+                        >
+                          <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} />
+                          <span>Refresh Queue</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={bulkRecoverBusy || unissuedPaymentCandidates.length === 0}
+                          onClick={() => void handleAdminBulkIssueAllPaid()}
+                          className="gold-cta-btn inline-flex min-h-[40px] items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold disabled:opacity-50"
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          <span>
+                            {bulkRecoverBusy
+                              ? bulkRecoverProgress || 'Approving...'
+                              : `Approve & Issue All Paid (${paidUnissuedCount})`}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Auto-Approve Mode Toggle Card */}
+                    <div
+                      className={`flex flex-col justify-between gap-4 rounded-2xl border p-4 sm:flex-row sm:items-center ${
+                        autoApproveEnabled
+                          ? 'border-emerald-500/45 bg-emerald-950/25'
+                          : 'border-[#d4af37]/40 bg-[#d4af37]/10'
+                      }`}
+                    >
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className={`rounded px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider ${
+                              autoApproveEnabled
+                                ? 'border border-emerald-400/50 bg-emerald-500/20 text-emerald-200'
+                                : 'border border-amber-400/50 bg-amber-500/20 text-amber-200'
+                            }`}
+                          >
+                            {autoApproveEnabled ? 'AUTO-APPROVE ON' : 'MANUAL ADMIN APPROVAL'}
+                          </span>
+                          <p className="text-sm font-bold text-[#f3f1eb]">
+                            {autoApproveEnabled
+                              ? 'Automatic Ticket Approval Active'
+                              : 'Admin Approval Required Before Ticket Creation'}
+                          </p>
+                        </div>
+                        <p className="text-xs text-[#c9c5bc]">
+                          {autoApproveEnabled
+                            ? 'Every verified PayQ payment automatically approves and generates numbered tickets right away.'
+                            : 'Paid orders verify at PayQ first, send all details to this Admin queue, and generate tickets only when you click Approve.'}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={autoApproveBusy}
+                        onClick={() => void handleToggleAutoApprove()}
+                        className={`inline-flex min-h-[44px] shrink-0 items-center justify-center gap-2.5 rounded-xl border px-5 py-2.5 text-xs font-bold transition-all disabled:opacity-50 ${
+                          autoApproveEnabled
+                            ? 'border-emerald-400/60 bg-emerald-500 text-black hover:bg-emerald-400'
+                            : 'gold-cta-btn border-[#d4af37]/60'
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-2.5 w-2.5 rounded-full ${
+                            autoApproveEnabled ? 'bg-black' : 'bg-emerald-400'
+                          }`}
+                        />
+                        <span>
+                          {autoApproveBusy
+                            ? 'Updating Mode...'
+                            : autoApproveEnabled
+                              ? 'Auto-Approve: ON (Click to Turn OFF)'
+                              : 'Auto-Approve: OFF (Click to Turn ON)'}
+                        </span>
+                      </button>
+                    </div>
+
+                    {/* Counters & Search */}
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                      <div className="rounded-xl border border-amber-500/35 bg-amber-950/20 p-3.5">
+                        <p className="text-[11px] text-amber-200">Paid &amp; Waiting Approval</p>
+                        <p className="font-mono-tabular mt-1 text-2xl font-bold text-amber-300">
+                          {paidUnissuedCount}
+                        </p>
+                      </div>
+                      <div className="rounded-xl border border-white/15 bg-black/45 p-3.5">
+                        <p className="text-[11px] text-[#a8a49c]">Open / Pending PayQ Sync</p>
+                        <p className="font-mono-tabular mt-1 text-2xl font-bold text-[#f3f1eb]">
+                          {openPendingGatewayTxs.length}
+                        </p>
+                      </div>
+                      <div className="rounded-xl border border-emerald-500/35 bg-emerald-950/20 p-3.5">
+                        <p className="text-[11px] text-emerald-200">Total Approved &amp; Issued</p>
+                        <p className="font-mono-tabular mt-1 text-2xl font-bold text-emerald-300">
+                          {
+                            paymentTxs.filter(
+                              (t) => t.status === 'PAYMENT_SUCCESSFUL' && t.ticketsIssued,
+                            ).length
+                          }
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="relative">
+                      <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[#8d8980]" />
+                      <input
+                        type="text"
+                        value={approvalSearch}
+                        onChange={(e) => setApprovalSearch(e.target.value)}
+                        placeholder="Search by user name, email, mobile, Order ID, UTR, or draw..."
+                        className="w-full rounded-xl border border-white/15 bg-black/50 py-2.5 pl-9 pr-3 text-xs text-[#f3f1eb]"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Verified Paid Orders Waiting Admin Approval */}
+                  <div className="gold-border-surface rounded-2xl p-5 sm:p-6">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h2 className="font-display text-lg font-bold text-[#f3f1eb]">
+                          1. Verified Paid Orders Awaiting Approval ({paidAwaitingApprovalTxs.length})
+                        </h2>
+                        <p className="mt-0.5 text-xs text-[#a8a49c]">
+                          Click a customer&apos;s photo to inspect their full profile, ticket numbers, and draws. Click Approve &amp; Generate Ticket to issue their ticket(s).
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="mt-4 space-y-3">
+                      {paidAwaitingApprovalTxs.length === 0 ? (
+                        <div className="rounded-xl border border-white/10 bg-black/40 p-6 text-center text-xs text-[#a8a49c]">
+                          No verified paid orders are waiting for approval right now.
+                        </div>
+                      ) : (
+                        paidAwaitingApprovalTxs.map((tx) => {
+                          const userEntry = userMapByUid.get(tx.userId);
+                          const photoUrl = userEntry?.pub.photoUrl;
+                          const customerEmail = userEntry?.priv?.email || 'Email in private profile';
+                          const customerMobile = userEntry?.priv?.mobileNumber || '—';
+                          const fullName = userEntry?.priv?.fullName || tx.displayName;
+                          const isBusy = txBusyId === tx.orderId;
+                          return (
+                            <div
+                              key={tx.orderId}
+                              className="rounded-xl border border-amber-500/35 bg-black/55 p-4 text-xs"
+                            >
+                              <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
+                                <div className="flex min-w-0 items-start gap-3">
+                                  <button
+                                    type="button"
+                                    onClick={() => openUserDetailByUid(tx.userId, fullName)}
+                                    title="Click user photo for full profile & ticket breakdown"
+                                    className="h-12 w-12 shrink-0 overflow-hidden rounded-full border-2 border-[#d4af37]/60 bg-[#141418] transition-transform hover:scale-105 hover:border-[#f3d27a]"
+                                  >
+                                    {photoUrl ? (
+                                      <img
+                                        src={photoUrl}
+                                        alt={fullName}
+                                        className="h-full w-full object-cover"
+                                      />
+                                    ) : (
+                                      <div className="flex h-full w-full items-center justify-center text-[#f3d27a]">
+                                        <UserIcon className="h-5 w-5" />
+                                      </div>
+                                    )}
+                                  </button>
+
+                                  <div className="min-w-0 space-y-1">
+                                    <div className="flex flex-wrap items-center gap-2">
+                                      <span className="font-mono-tabular font-bold text-[#f3d27a]">
+                                        {tx.orderId}
+                                      </span>
+                                      <span className="rounded border border-emerald-500/45 bg-emerald-950/40 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
+                                        PAYMENT VERIFIED · ₹{tx.amount}
+                                      </span>
+                                      <span className="rounded border border-amber-500/45 bg-amber-950/40 px-2 py-0.5 text-[10px] font-bold text-amber-200">
+                                        AWAITING TICKET APPROVAL
+                                      </span>
+                                    </div>
+                                    <p className="text-sm font-semibold text-[#f3f1eb]">
+                                      {fullName}{' '}
+                                      <span className="text-xs font-normal text-[#a8a49c]">
+                                        ({customerEmail} · {customerMobile})
+                                      </span>
+                                    </p>
+                                    <p className="text-[#c9c5bc]">
+                                      Draw: <strong className="text-white">{tx.drawName}</strong> ({tx.drawId}) ·{' '}
+                                      <strong className="text-[#f3d27a]">
+                                        {tx.quantity} Ticket{tx.quantity > 1 ? 's' : ''}
+                                      </strong>
+                                    </p>
+                                    <p className="font-mono-tabular text-[11px] text-[#a8a49c]">
+                                      UTR / Gateway Ref:{' '}
+                                      <span className="text-emerald-300">
+                                        {tx.utrNumber || tx.gatewayPaymentId || tx.gatewayOrderId || 'PayQ Verified'}
+                                      </span>{' '}
+                                      · Paid At:{' '}
+                                      {tx.paymentConfirmedAtIso || tx.updatedAtIso || tx.createdAtIso}
+                                    </p>
+                                  </div>
+                                </div>
+
+                                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => openUserDetailByUid(tx.userId, fullName)}
+                                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-[11px] font-semibold text-[#f3f1eb] hover:border-[#d4af37]/50"
+                                  >
+                                    <Eye className="h-3.5 w-3.5" />
+                                    <span>User &amp; Tickets</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={isBusy}
+                                    onClick={() => void handleAdminIssueVerifiedOrderTickets(tx)}
+                                    className="gold-cta-btn inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-4 py-1.5 text-xs font-bold disabled:opacity-50"
+                                  >
+                                    <CheckCircle2 className="h-3.5 w-3.5" />
+                                    <span>
+                                      {isBusy ? 'Generating...' : 'Approve & Generate Ticket'}
+                                    </span>
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Open / Processing PayQ Orders Ready to Sync */}
+                  <div className="gold-border-surface rounded-2xl p-5 sm:p-6">
+                    <h2 className="font-display text-lg font-bold text-[#f3f1eb]">
+                      2. Open / Pending PayQ Payments ({openPendingGatewayTxs.length})
+                    </h2>
+                    <p className="mt-0.5 text-xs text-[#a8a49c]">
+                      Orders still awaiting PayQ confirmation. Click Sync PayQ to verify payment and move completed payments into the approval list above.
+                    </p>
+                    <div className="mt-4 space-y-3">
+                      {openPendingGatewayTxs.length === 0 ? (
+                        <div className="rounded-xl border border-white/10 bg-black/40 p-5 text-center text-xs text-[#8d8980]">
+                          No open pending PayQ orders right now.
+                        </div>
+                      ) : (
+                        openPendingGatewayTxs.slice(0, 25).map((tx) => {
+                          const userEntry = userMapByUid.get(tx.userId);
+                          const photoUrl = userEntry?.pub.photoUrl;
+                          const fullName = userEntry?.priv?.fullName || tx.displayName;
+                          const isBusy = txBusyId === tx.orderId;
+                          return (
+                            <div
+                              key={tx.orderId}
+                              className="flex flex-col justify-between gap-3 rounded-xl border border-white/10 bg-black/45 p-4 text-xs sm:flex-row sm:items-center"
+                            >
+                              <div className="flex min-w-0 items-center gap-3">
+                                <button
+                                  type="button"
+                                  onClick={() => openUserDetailByUid(tx.userId, fullName)}
+                                  title="Click user photo for full profile & ticket breakdown"
+                                  className="h-10 w-10 shrink-0 overflow-hidden rounded-full border border-[#d4af37]/50 bg-[#141418] hover:ring-2 hover:ring-[#d4af37]"
+                                >
+                                  {photoUrl ? (
+                                    <img
+                                      src={photoUrl}
+                                      alt={fullName}
+                                      className="h-full w-full object-cover"
+                                    />
+                                  ) : (
+                                    <div className="flex h-full w-full items-center justify-center text-[#a8a49c]">
+                                      <UserIcon className="h-4 w-4" />
+                                    </div>
+                                  )}
+                                </button>
+                                <div className="min-w-0">
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-mono-tabular font-bold text-[#f3d27a]">
+                                      {tx.orderId}
+                                    </span>
+                                    <span className="inline-flex items-center gap-1 rounded border border-white/15 bg-white/5 px-2 py-0.5 text-[10px] text-[#c9c5bc]">
+                                      <Clock className="h-3 w-3" />
+                                      {tx.status}
+                                    </span>
+                                  </div>
+                                  <p className="mt-0.5 truncate text-[#f3f1eb]">
+                                    {fullName} · {tx.drawName} · {tx.quantity} Ticket
+                                    {tx.quantity > 1 ? 's' : ''} · ₹{tx.amount}
+                                  </p>
+                                  <p className="font-mono-tabular text-[11px] text-[#8d8980]">
+                                    UTR: {tx.utrNumber || 'Not submitted'} · Created: {tx.createdAtIso}
+                                  </p>
+                                </div>
+                              </div>
+
+                              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleAdminReconcileOrder(tx)}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-[#d4af37]/45 bg-[#d4af37]/10 px-3 py-1.5 text-[11px] font-semibold text-[#f3d27a] hover:bg-[#d4af37]/20 disabled:opacity-50"
+                                >
+                                  <RefreshCw className={`h-3 w-3 ${isBusy ? 'animate-spin' : ''}`} />
+                                  <span>Sync PayQ</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleAdminApproveOrder(tx)}
+                                  className="gold-cta-btn rounded-lg px-3 py-1.5 text-[11px] font-semibold disabled:opacity-50"
+                                >
+                                  Manual Approve &amp; Issue
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                </section>
+              )}
+
               {/* B. USER MANAGEMENT + FULL USER DETAILS (IP, BANK, PERSONAL) */}
               {activeModule === 'users' && (
                 <section className="gold-border-surface rounded-2xl p-4 sm:p-6">
@@ -2573,7 +3068,12 @@ export default function SuperAdminPage() {
                         >
                           <div className="flex items-start justify-between gap-3">
                             <div className="flex min-w-0 items-center gap-2.5">
-                              <div className="h-9 w-9 shrink-0 overflow-hidden rounded-full border border-[#d4af37]/50 bg-[#141418]">
+                              <button
+                                type="button"
+                                onClick={() => setSelectedUserDetail({ pub, priv })}
+                                title="Click user photo for full details & tickets"
+                                className="h-10 w-10 shrink-0 overflow-hidden rounded-full border border-[#d4af37]/60 bg-[#141418] transition-all hover:scale-105 hover:ring-2 hover:ring-[#d4af37]"
+                              >
                                 {pub.photoUrl ? (
                                   <img
                                     src={pub.photoUrl}
@@ -2585,7 +3085,7 @@ export default function SuperAdminPage() {
                                     <UserIcon className="h-4 w-4" />
                                   </div>
                                 )}
-                              </div>
+                              </button>
                               <div className="min-w-0">
                                 <p className="truncate font-semibold text-[#f3f1eb]">
                                   {priv?.fullName || pub.displayName}
@@ -2694,7 +3194,12 @@ export default function SuperAdminPage() {
                             <tr key={pub.uid}>
                               <td className="py-3 pr-4">
                                 <div className="flex items-center gap-2.5">
-                                  <div className="h-8 w-8 shrink-0 overflow-hidden rounded-full border border-[#d4af37]/50 bg-[#141418]">
+                                  <button
+                                    type="button"
+                                    onClick={() => setSelectedUserDetail({ pub, priv })}
+                                    title="Click user photo for full details & tickets"
+                                    className="h-9 w-9 shrink-0 overflow-hidden rounded-full border border-[#d4af37]/60 bg-[#141418] transition-all hover:scale-105 hover:ring-2 hover:ring-[#d4af37]"
+                                  >
                                     {pub.photoUrl ? (
                                       <img
                                         src={pub.photoUrl}
@@ -2706,7 +3211,7 @@ export default function SuperAdminPage() {
                                         <UserIcon className="h-4 w-4" />
                                       </div>
                                     )}
-                                  </div>
+                                  </button>
                                   <div>
                                     <p className="font-medium text-[#f3f1eb]">
                                       {priv?.fullName || pub.displayName}
@@ -2807,220 +3312,6 @@ export default function SuperAdminPage() {
                       </tbody>
                     </table>
                   </div>
-
-                  {/* Full User Details Modal */}
-                  {selectedUserDetail && (
-                    <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/80 p-2.5 backdrop-blur-md sm:items-center sm:p-4">
-                      <div className="gold-border-surface relative my-auto max-h-[92dvh] w-full max-w-2xl overflow-y-auto overscroll-contain rounded-2xl p-5 shadow-2xl sm:p-6">
-                        <button
-                          type="button"
-                          onClick={() => setSelectedUserDetail(null)}
-                          aria-label="Close user details"
-                          className="absolute right-3.5 top-3.5 flex h-10 w-10 items-center justify-center rounded-lg text-[#a8a49c] hover:bg-white/5 hover:text-white"
-                        >
-                          <X className="h-5 w-5" />
-                        </button>
-
-                        <div className="flex items-center gap-4 border-b border-white/10 pb-4">
-                          <div className="h-16 w-16 shrink-0 overflow-hidden rounded-full border border-[#d4af37]/60 bg-[#141418]">
-                            {selectedUserDetail.pub.photoUrl ? (
-                              <img
-                                src={selectedUserDetail.pub.photoUrl}
-                                alt={selectedUserDetail.pub.displayName}
-                                className="h-full w-full object-cover"
-                              />
-                            ) : (
-                              <div className="flex h-full w-full items-center justify-center text-[#a8a49c]">
-                                <UserIcon className="h-7 w-7" />
-                              </div>
-                            )}
-                          </div>
-                          <div>
-                            <h3 className="font-display text-xl font-bold text-[#f3f1eb]">
-                              {selectedUserDetail.priv?.fullName ||
-                                selectedUserDetail.pub.displayName}
-                            </h3>
-                            <p className="text-xs text-[#f3d27a]">
-                              Display: {selectedUserDetail.pub.displayName} · Role:{' '}
-                              {selectedUserDetail.pub.role}
-                            </p>
-                            <p className="font-mono-tabular text-[11px] text-[#8d8980]">
-                              UID: {selectedUserDetail.pub.uid}
-                            </p>
-                          </div>
-                        </div>
-
-                        <div className="mt-4 grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
-                          <div className="rounded-lg border border-white/10 bg-black/45 p-3">
-                            <p className="text-[#8d8980]">Email Address</p>
-                            <p className="mt-0.5 break-all font-medium text-[#f3f1eb]">
-                              {selectedUserDetail.priv?.email || 'Not stored'}
-                            </p>
-                          </div>
-                          <div className="rounded-lg border border-white/10 bg-black/45 p-3">
-                            <p className="text-[#8d8980]">Mobile Number</p>
-                            <p className="mt-0.5 font-medium text-[#f3f1eb]">
-                              {selectedUserDetail.priv?.mobileNumber || 'Not provided'}
-                            </p>
-                          </div>
-                          <div className="rounded-lg border border-white/10 bg-black/45 p-3">
-                            <p className="text-[#8d8980]">Date of Birth &amp; 18+ Status</p>
-                            <p className="mt-0.5 font-medium text-[#f3f1eb]">
-                              {selectedUserDetail.priv?.dateOfBirth || 'Pending'} (
-                              {selectedUserDetail.pub.isAdultConfirmed
-                                ? '18+ Confirmed'
-                                : 'Unconfirmed'}
-                              )
-                            </p>
-                          </div>
-                          <div className="rounded-lg border border-white/10 bg-black/45 p-3">
-                            <p className="text-[#8d8980]">Location (State / City)</p>
-                            <p className="mt-0.5 font-medium text-[#f3f1eb]">
-                              {[selectedUserDetail.priv?.city, selectedUserDetail.priv?.state]
-                                .filter(Boolean)
-                                .join(', ') || 'Not provided'}
-                            </p>
-                          </div>
-                          <div className="rounded-lg border border-white/10 bg-black/45 p-3">
-                            <p className="text-[#8d8980]">Verification Status</p>
-                            <p className="mt-0.5 font-semibold text-emerald-300">
-                              {selectedUserDetail.pub.verifiedStatus}
-                            </p>
-                          </div>
-                          <div className="rounded-lg border border-white/10 bg-black/45 p-3">
-                            <p className="text-[#8d8980]">Account Status</p>
-                            <p className="mt-0.5 font-semibold text-[#f3d27a]">
-                              {selectedUserDetail.pub.accountStatus}
-                            </p>
-                          </div>
-                          <div className="rounded-lg border border-white/10 bg-black/45 p-3 sm:col-span-2">
-                            <p className="text-[#8d8980]">Terms &amp; Conditions</p>
-                            <p className="mt-0.5 font-semibold text-[#f3f1eb]">
-                              {selectedUserDetail.priv?.termsAccepted
-                                ? 'Accepted & Confirmed'
-                                : 'Pending'}
-                            </p>
-                          </div>
-                        </div>
-
-                        {/* Network & IP Details */}
-                        <div className="mt-4 rounded-xl border border-white/15 bg-black/50 p-4">
-                          <h4 className="text-xs font-semibold uppercase tracking-wider text-[#e6c25a]">
-                            Network &amp; IP Address Details
-                          </h4>
-                          <div className="mt-3 grid grid-cols-1 gap-2.5 text-xs sm:grid-cols-2">
-                            <div>
-                              <span className="text-[#8d8980]">Last Login / Active IP: </span>
-                              <span className="font-mono-tabular font-semibold text-[#f3d27a]">
-                                {selectedUserDetail.priv?.lastLoginIp || 'Not recorded'}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="text-[#8d8980]">Signup IP: </span>
-                              <span className="font-mono-tabular font-medium text-[#f3f1eb]">
-                                {selectedUserDetail.priv?.signupIp || 'Not recorded'}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="text-[#8d8980]">Bank Update IP: </span>
-                              <span className="font-mono-tabular font-medium text-[#f3f1eb]">
-                                {selectedUserDetail.priv?.bankUpdatedIp || 'Not updated'}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="text-[#8d8980]">Two-Factor Auth: </span>
-                              <span className="font-medium text-[#f3f1eb]">
-                                {selectedUserDetail.priv?.twoFactorEnabled ? 'Enabled' : 'Standard'}
-                              </span>
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="mt-4 rounded-xl border border-[#d4af37]/30 bg-black/50 p-4">
-                          <h4 className="text-xs font-semibold uppercase tracking-wider text-[#e6c25a]">
-                            Bank Account Details
-                          </h4>
-                          <div className="mt-3 grid grid-cols-1 gap-2.5 text-xs sm:grid-cols-2">
-                            <div>
-                              <span className="text-[#8d8980]">Holder Name: </span>
-                              <span className="font-medium text-[#f3f1eb]">
-                                {selectedUserDetail.priv?.bankHolderName || 'Not provided'}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="text-[#8d8980]">CIF Number: </span>
-                              <span className="font-mono-tabular font-medium text-[#f3f1eb]">
-                                {selectedUserDetail.priv?.bankCifNumber || 'Not provided'}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="text-[#8d8980]">Account Number: </span>
-                              <span className="font-mono-tabular font-medium text-[#f3d27a]">
-                                {selectedUserDetail.priv?.bankAccountNumber || 'Not provided'}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="text-[#8d8980]">IFSC Code: </span>
-                              <span className="font-mono-tabular font-medium text-[#f3f1eb]">
-                                {selectedUserDetail.priv?.bankIfscCode || 'Not provided'}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="text-[#8d8980]">Bank Name: </span>
-                              <span className="font-medium text-[#f3f1eb]">
-                                {selectedUserDetail.priv?.bankName || 'Not provided'}
-                              </span>
-                            </div>
-                            <div>
-                              <span className="text-[#8d8980]">Branch: </span>
-                              <span className="font-medium text-[#f3f1eb]">
-                                {selectedUserDetail.priv?.bankBranch || 'Not provided'}
-                              </span>
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="mt-5">
-                          <h4 className="text-xs font-semibold uppercase tracking-wider text-[#e6c25a]">
-                            User Purchased Tickets
-                          </h4>
-                          <div className="mt-2 max-h-48 overflow-y-auto space-y-2">
-                            {ticketsList.filter(
-                              (t) => t.userId === selectedUserDetail.pub.uid,
-                            ).length === 0 ? (
-                              <p className="text-xs text-[#a8a49c]">
-                                No tickets purchased by this user yet.
-                              </p>
-                            ) : (
-                              ticketsList
-                                .filter((t) => t.userId === selectedUserDetail.pub.uid)
-                                .map((t) => (
-                                  <div
-                                    key={t.ticketId}
-                                    className="flex items-center justify-between rounded-lg border border-white/10 bg-black/50 px-3 py-2 text-xs"
-                                  >
-                                    <div>
-                                      <p className="font-mono-tabular font-semibold text-[#f3d27a]">
-                                        {t.ticketId}
-                                      </p>
-                                      <p className="text-[#c9c5bc]">{t.drawName}</p>
-                                    </div>
-                                    <div className="text-right">
-                                      <p className="font-mono-tabular text-emerald-300">
-                                        {formatTicketPrice(t.ticketPrice, t.currency)}
-                                      </p>
-                                      <p className="text-[11px] text-[#8d8980]">
-                                        {t.ticketStatus} · {t.resultStatus}
-                                      </p>
-                                    </div>
-                                  </div>
-                                ))
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  )}
                 </section>
               )}
 
@@ -3579,10 +3870,32 @@ export default function SuperAdminPage() {
                                 )}
                               </td>
                               <td className="py-2.5 pr-4">
-                                <p className="font-medium text-[#f3f1eb]">{t.displayName}</p>
-                                <p className="font-mono-tabular text-[10px] text-[#8d8980]">
-                                  {t.userEmail || t.userId}
-                                </p>
+                                <div className="flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => openUserDetailByUid(t.userId, t.displayName)}
+                                    title="Click user photo for full profile & tickets"
+                                    className="h-7 w-7 shrink-0 overflow-hidden rounded-full border border-[#d4af37]/50 bg-[#141418] hover:ring-2 hover:ring-[#d4af37]"
+                                  >
+                                    {userMapByUid.get(t.userId)?.pub.photoUrl ? (
+                                      <img
+                                        src={userMapByUid.get(t.userId)!.pub.photoUrl}
+                                        alt={t.displayName}
+                                        className="h-full w-full object-cover"
+                                      />
+                                    ) : (
+                                      <div className="flex h-full w-full items-center justify-center text-[#a8a49c]">
+                                        <UserIcon className="h-3.5 w-3.5" />
+                                      </div>
+                                    )}
+                                  </button>
+                                  <div className="min-w-0">
+                                    <p className="font-medium text-[#f3f1eb]">{t.displayName}</p>
+                                    <p className="font-mono-tabular text-[10px] text-[#8d8980]">
+                                      {t.userEmail || t.userId}
+                                    </p>
+                                  </div>
+                                </div>
                               </td>
                               <td className="py-2.5 pr-4">
                                 <p className="font-mono-tabular text-[#c9c5bc]">{t.drawId}</p>
@@ -5388,12 +5701,32 @@ export default function SuperAdminPage() {
                                       )
                                     )}
                                   </div>
-                                  <p className="text-[#f3f1eb]">
-                                    <strong>{tx.displayName}</strong> · {tx.drawName} ·{' '}
-                                    <span className="font-mono-tabular text-[#f3d27a]">
-                                      {tx.quantity} ticket{tx.quantity > 1 ? 's' : ''} · ₹{tx.amount}
+                                  <div className="flex items-center gap-2 text-[#f3f1eb]">
+                                    <button
+                                      type="button"
+                                      onClick={() => openUserDetailByUid(tx.userId, tx.displayName)}
+                                      title="Click user photo for full profile & tickets"
+                                      className="h-7 w-7 shrink-0 overflow-hidden rounded-full border border-[#d4af37]/50 bg-[#141418] hover:ring-2 hover:ring-[#d4af37]"
+                                    >
+                                      {userMapByUid.get(tx.userId)?.pub.photoUrl ? (
+                                        <img
+                                          src={userMapByUid.get(tx.userId)!.pub.photoUrl}
+                                          alt={tx.displayName}
+                                          className="h-full w-full object-cover"
+                                        />
+                                      ) : (
+                                        <div className="flex h-full w-full items-center justify-center text-[#a8a49c]">
+                                          <UserIcon className="h-3.5 w-3.5" />
+                                        </div>
+                                      )}
+                                    </button>
+                                    <span>
+                                      <strong>{tx.displayName}</strong> · {tx.drawName} ·{' '}
+                                      <span className="font-mono-tabular text-[#f3d27a]">
+                                        {tx.quantity} ticket{tx.quantity > 1 ? 's' : ''} · ₹{tx.amount}
+                                      </span>
                                     </span>
-                                  </p>
+                                  </div>
                                   <p className="font-mono-tabular text-[11px] text-[#a8a49c]">
                                     UTR: {tx.utrNumber || '—'} · Gateway Ref:{' '}
                                     {tx.gatewayPaymentId || tx.gatewayOrderId || '—'} · Mode:{' '}
@@ -5507,6 +5840,300 @@ export default function SuperAdminPage() {
           </div>
         )}
       </main>
+
+      {/* Shared Full User Details Modal (Accessible from any Admin section) */}
+      {selectedUserDetail && (() => {
+        const userTickets = ticketsList.filter(
+          (t) => t.userId === selectedUserDetail.pub.uid,
+        );
+        const drawGroupMap = new Map<
+          string,
+          { drawId: string; drawName: string; tickets: TicketRecord[] }
+        >();
+        let totalTicketSpend = 0;
+        for (const t of userTickets) {
+          totalTicketSpend += Number(t.ticketPrice ?? t.amount ?? 0);
+          const existingGroup = drawGroupMap.get(t.drawId);
+          if (existingGroup) {
+            existingGroup.tickets.push(t);
+          } else {
+            drawGroupMap.set(t.drawId, {
+              drawId: t.drawId,
+              drawName: t.drawName,
+              tickets: [t],
+            });
+          }
+        }
+        const drawGroups = Array.from(drawGroupMap.values());
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/80 p-2.5 backdrop-blur-md sm:items-center sm:p-4">
+            <div className="gold-border-surface relative my-auto max-h-[92dvh] w-full max-w-2xl overflow-y-auto overscroll-contain rounded-2xl p-5 shadow-2xl sm:p-6">
+              <button
+                type="button"
+                onClick={() => setSelectedUserDetail(null)}
+                aria-label="Close user details"
+                className="absolute right-3.5 top-3.5 flex h-10 w-10 items-center justify-center rounded-lg text-[#a8a49c] hover:bg-white/5 hover:text-white"
+              >
+                <X className="h-5 w-5" />
+              </button>
+
+              <div className="flex items-center gap-4 border-b border-white/10 pb-4">
+                <div className="h-16 w-16 shrink-0 overflow-hidden rounded-full border-2 border-[#d4af37]/70 bg-[#141418]">
+                  {selectedUserDetail.pub.photoUrl ? (
+                    <img
+                      src={selectedUserDetail.pub.photoUrl}
+                      alt={selectedUserDetail.pub.displayName}
+                      className="h-full w-full object-cover"
+                    />
+                  ) : (
+                    <div className="flex h-full w-full items-center justify-center text-[#a8a49c]">
+                      <UserIcon className="h-7 w-7" />
+                    </div>
+                  )}
+                </div>
+                <div>
+                  <h3 className="font-display text-xl font-bold text-[#f3f1eb]">
+                    {selectedUserDetail.priv?.fullName || selectedUserDetail.pub.displayName}
+                  </h3>
+                  <p className="text-xs text-[#f3d27a]">
+                    Display: {selectedUserDetail.pub.displayName} · Role:{' '}
+                    {selectedUserDetail.pub.role}
+                  </p>
+                  <p className="font-mono-tabular text-[11px] text-[#8d8980]">
+                    UID: {selectedUserDetail.pub.uid}
+                  </p>
+                </div>
+              </div>
+
+              <div className="mt-4 grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
+                <div className="rounded-lg border border-white/10 bg-black/45 p-3">
+                  <p className="text-[#8d8980]">Email Address</p>
+                  <p className="mt-0.5 break-all font-medium text-[#f3f1eb]">
+                    {selectedUserDetail.priv?.email || 'Not stored'}
+                  </p>
+                </div>
+                <div className="rounded-lg border border-white/10 bg-black/45 p-3">
+                  <p className="text-[#8d8980]">Mobile Number</p>
+                  <p className="mt-0.5 font-medium text-[#f3f1eb]">
+                    {selectedUserDetail.priv?.mobileNumber || 'Not provided'}
+                  </p>
+                </div>
+                <div className="rounded-lg border border-white/10 bg-black/45 p-3">
+                  <p className="text-[#8d8980]">Date of Birth &amp; 18+ Status</p>
+                  <p className="mt-0.5 font-medium text-[#f3f1eb]">
+                    {selectedUserDetail.priv?.dateOfBirth || 'Pending'} (
+                    {selectedUserDetail.pub.isAdultConfirmed ? '18+ Confirmed' : 'Unconfirmed'})
+                  </p>
+                </div>
+                <div className="rounded-lg border border-white/10 bg-black/45 p-3">
+                  <p className="text-[#8d8980]">Location (State / City)</p>
+                  <p className="mt-0.5 font-medium text-[#f3f1eb]">
+                    {[selectedUserDetail.priv?.city, selectedUserDetail.priv?.state]
+                      .filter(Boolean)
+                      .join(', ') || 'Not provided'}
+                  </p>
+                </div>
+                <div className="rounded-lg border border-white/10 bg-black/45 p-3">
+                  <p className="text-[#8d8980]">Verification Status</p>
+                  <p className="mt-0.5 font-semibold text-emerald-300">
+                    {selectedUserDetail.pub.verifiedStatus}
+                  </p>
+                </div>
+                <div className="rounded-lg border border-white/10 bg-black/45 p-3">
+                  <p className="text-[#8d8980]">Account Status</p>
+                  <p className="mt-0.5 font-semibold text-[#f3d27a]">
+                    {selectedUserDetail.pub.accountStatus}
+                  </p>
+                </div>
+                <div className="rounded-lg border border-white/10 bg-black/45 p-3 sm:col-span-2">
+                  <p className="text-[#8d8980]">Terms &amp; Conditions</p>
+                  <p className="mt-0.5 font-semibold text-[#f3f1eb]">
+                    {selectedUserDetail.priv?.termsAccepted ? 'Accepted & Confirmed' : 'Pending'}
+                  </p>
+                </div>
+              </div>
+
+              {/* Network & IP Details */}
+              <div className="mt-4 rounded-xl border border-white/15 bg-black/50 p-4">
+                <h4 className="text-xs font-semibold uppercase tracking-wider text-[#e6c25a]">
+                  Network &amp; IP Address Details
+                </h4>
+                <div className="mt-3 grid grid-cols-1 gap-2.5 text-xs sm:grid-cols-2">
+                  <div>
+                    <span className="text-[#8d8980]">Last Login / Active IP: </span>
+                    <span className="font-mono-tabular font-semibold text-[#f3d27a]">
+                      {selectedUserDetail.priv?.lastLoginIp || 'Not recorded'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[#8d8980]">Signup IP: </span>
+                    <span className="font-mono-tabular font-medium text-[#f3f1eb]">
+                      {selectedUserDetail.priv?.signupIp || 'Not recorded'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[#8d8980]">Bank Update IP: </span>
+                    <span className="font-mono-tabular font-medium text-[#f3f1eb]">
+                      {selectedUserDetail.priv?.bankUpdatedIp || 'Not updated'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[#8d8980]">Two-Factor Auth: </span>
+                    <span className="font-medium text-[#f3f1eb]">
+                      {selectedUserDetail.priv?.twoFactorEnabled ? 'Enabled' : 'Standard'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="mt-4 rounded-xl border border-[#d4af37]/30 bg-black/50 p-4">
+                <h4 className="text-xs font-semibold uppercase tracking-wider text-[#e6c25a]">
+                  Bank Account Details
+                </h4>
+                <div className="mt-3 grid grid-cols-1 gap-2.5 text-xs sm:grid-cols-2">
+                  <div>
+                    <span className="text-[#8d8980]">Holder Name: </span>
+                    <span className="font-medium text-[#f3f1eb]">
+                      {selectedUserDetail.priv?.bankHolderName || 'Not provided'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[#8d8980]">CIF Number: </span>
+                    <span className="font-mono-tabular font-medium text-[#f3f1eb]">
+                      {selectedUserDetail.priv?.bankCifNumber || 'Not provided'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[#8d8980]">Account Number: </span>
+                    <span className="font-mono-tabular font-medium text-[#f3d27a]">
+                      {selectedUserDetail.priv?.bankAccountNumber || 'Not provided'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[#8d8980]">IFSC Code: </span>
+                    <span className="font-mono-tabular font-medium text-[#f3f1eb]">
+                      {selectedUserDetail.priv?.bankIfscCode || 'Not provided'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[#8d8980]">Bank Name: </span>
+                    <span className="font-medium text-[#f3f1eb]">
+                      {selectedUserDetail.priv?.bankName || 'Not provided'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[#8d8980]">Branch: </span>
+                    <span className="font-medium text-[#f3f1eb]">
+                      {selectedUserDetail.priv?.bankBranch || 'Not provided'}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Ticket Summary + Draw-by-Draw Ticket Numbers */}
+              <div className="mt-5 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h4 className="text-xs font-semibold uppercase tracking-wider text-[#e6c25a]">
+                    Tickets &amp; Draw Holdings
+                  </h4>
+                  <span className="font-mono-tabular text-[11px] text-[#c9c5bc]">
+                    {userTickets.length} Ticket{userTickets.length === 1 ? '' : 's'} across{' '}
+                    {drawGroups.length} Draw{drawGroups.length === 1 ? '' : 's'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-3 gap-2.5 text-center text-xs">
+                  <div className="rounded-lg border border-white/10 bg-black/50 p-2.5">
+                    <p className="text-[10px] text-[#8d8980]">Total Tickets</p>
+                    <p className="font-mono-tabular mt-0.5 text-lg font-bold text-[#f3d27a]">
+                      {userTickets.length}
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-white/10 bg-black/50 p-2.5">
+                    <p className="text-[10px] text-[#8d8980]">Draws Joined</p>
+                    <p className="font-mono-tabular mt-0.5 text-lg font-bold text-[#f3f1eb]">
+                      {drawGroups.length}
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-white/10 bg-black/50 p-2.5">
+                    <p className="text-[10px] text-[#8d8980]">Total Value</p>
+                    <p className="font-mono-tabular mt-0.5 text-lg font-bold text-emerald-300">
+                      ₹{totalTicketSpend.toLocaleString('en-IN')}
+                    </p>
+                  </div>
+                </div>
+
+                {drawGroups.length === 0 ? (
+                  <p className="rounded-lg border border-white/10 bg-black/40 p-4 text-center text-xs text-[#a8a49c]">
+                    No approved tickets issued for this user yet.
+                  </p>
+                ) : (
+                  <>
+                    <div className="space-y-2.5">
+                      {drawGroups.map((g) => (
+                        <div
+                          key={g.drawId}
+                          className="rounded-xl border border-[#d4af37]/30 bg-black/50 p-3.5 text-xs"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                              <p className="font-semibold text-[#f3f1eb]">{g.drawName}</p>
+                              <p className="font-mono-tabular text-[10px] text-[#8d8980]">
+                                {g.drawId}
+                              </p>
+                            </div>
+                            <span className="font-mono-tabular rounded border border-[#d4af37]/45 bg-[#d4af37]/15 px-2.5 py-0.5 text-[11px] font-bold text-[#f3d27a]">
+                              {g.tickets.length} Ticket{g.tickets.length > 1 ? 's' : ''}
+                            </span>
+                          </div>
+                          <div className="mt-2.5 flex flex-wrap gap-1.5">
+                            {g.tickets.map((t) => (
+                              <span
+                                key={t.ticketId}
+                                className="font-mono-tabular rounded-md border border-emerald-500/35 bg-emerald-950/35 px-2 py-1 text-[11px] font-semibold text-emerald-200"
+                              >
+                                {t.ticketNumber || t.ticketId}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="max-h-48 space-y-2 overflow-y-auto pt-1">
+                      {userTickets.map((t) => (
+                        <div
+                          key={t.ticketId}
+                          className="flex items-center justify-between rounded-lg border border-white/10 bg-black/50 px-3 py-2 text-xs"
+                        >
+                          <div>
+                            <p className="font-mono-tabular font-semibold text-[#f3d27a]">
+                              {t.ticketNumber || t.ticketId}
+                            </p>
+                            <p className="text-[#c9c5bc]">
+                              {t.drawName}
+                              {t.utrNumber || t.orderId ? ` · Ref: ${t.utrNumber || t.orderId}` : ''}
+                            </p>
+                          </div>
+                          <div className="text-right">
+                            <p className="font-mono-tabular text-emerald-300">
+                              {formatTicketPrice(t.ticketPrice, t.currency)}
+                            </p>
+                            <p className="text-[11px] text-[#8d8980]">
+                              {t.ticketStatus} · {t.resultStatus}
+                            </p>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Gift Free Ticket Modal */}
       {giftModalOpen && (

@@ -24,6 +24,7 @@ import {
   type FirestoreDocResponse,
   type FirestoreRestWriteOp,
 } from './firestore-rest';
+import { getServerToken } from './server-token';
 import {
   checkPayQOrderStatus,
   getOrderCheckoutMeta,
@@ -75,6 +76,7 @@ export interface VerifyAndIssueResult {
   ticketsIssued: boolean;
   alreadyIssued: boolean;
   issuedNow: boolean;
+  awaitingAdminApproval?: boolean;
   ticketGenerationStatus: 'NOT_REQUIRED' | 'PENDING' | 'ISSUED' | 'FAILED_RETRY';
   ticketErrorReason?: string;
   escalatedToAdmin?: boolean;
@@ -349,6 +351,8 @@ async function verifyAndIssueOrderInternal(params: {
     };
   }
 
+  const serverToken = await getServerToken();
+
   let currentStatus = readStr(tf.status);
   const ticketsIssued = readBool(tf.ticketsIssued);
   const issuedTicketIds = readStrArray(tf.issuedTicketIds);
@@ -418,7 +422,7 @@ async function verifyAndIssueOrderInternal(params: {
 
   // 1. Idempotent return if tickets were already generated for this paid transaction
   if (ticketsIssued) {
-    const existingDocs = await queryTicketsByOrderId(orderId, ownerUid, bearerToken, isAdmin);
+    const existingDocs = await queryTicketsByOrderId(orderId, ownerUid, serverToken, isAdmin);
     const parsedTickets = existingDocs
       .map(parseFirestoreTicketDoc)
       .filter((t): t is TicketRecord => Boolean(t));
@@ -554,7 +558,7 @@ async function verifyAndIssueOrderInternal(params: {
           escalatedToAdmin: false,
           updatedAtIso: nowIso,
         },
-        bearerToken,
+        serverToken,
         { mode: 'merge', timestamps: ['updatedAt'] },
       );
 
@@ -591,7 +595,7 @@ async function verifyAndIssueOrderInternal(params: {
           escalatedToAdmin: false,
           updatedAtIso: nowIso,
         },
-        bearerToken,
+        serverToken,
         { mode: 'merge', timestamps: ['updatedAt'] },
       );
       recordPaymentTelemetry('payment_failed');
@@ -614,7 +618,7 @@ async function verifyAndIssueOrderInternal(params: {
           escalatedToAdmin: false,
           updatedAtIso: nowIso,
         },
-        bearerToken,
+        serverToken,
         { mode: 'merge', timestamps: ['updatedAt'] },
       );
       recordPaymentTelemetry('payment_failed');
@@ -635,7 +639,7 @@ async function verifyAndIssueOrderInternal(params: {
           ticketGenerationStatus: 'NOT_REQUIRED',
           updatedAtIso: nowIso,
         },
-        bearerToken,
+        serverToken,
         { mode: 'merge', timestamps: ['updatedAt'] },
       );
       recordPaymentTelemetry('payment_failed');
@@ -664,7 +668,7 @@ async function verifyAndIssueOrderInternal(params: {
           'paymentTransactions',
           orderId,
           { escalatedToAdmin: true, updatedAtIso: nowIso },
-          bearerToken,
+          serverToken,
           { mode: 'merge', timestamps: ['updatedAt'] },
         );
       }
@@ -758,7 +762,7 @@ async function verifyAndIssueOrderInternal(params: {
             ...(reconfirmed.utrNumber && !utrNumber ? { utrNumber: reconfirmed.utrNumber } : {}),
             updatedAtIso: new Date().toISOString(),
           },
-          bearerToken,
+          serverToken,
           { mode: 'merge', timestamps: ['updatedAt'] },
         ).catch(() => null);
         gatewayVerifiedSig = refreshedSig;
@@ -781,13 +785,54 @@ async function verifyAndIssueOrderInternal(params: {
     });
   }
 
+  // 4b. Admin Approval Gate: tickets generate ONLY upon Admin approval (ADMIN_RETRY),
+  //     when Auto-Approve is ON in websiteSettings/main, or when already verifiedByAdmin.
+  const explicitAdminApprove = isAdmin && params.triggerSource === 'ADMIN_RETRY';
+  let autoApproveEnabled = false;
+  if (!explicitAdminApprove && !verifiedByAdmin) {
+    const settingsDoc = await getFirestoreDocWithToken(
+      'websiteSettings',
+      'main',
+      serverToken,
+    ).catch(() => null);
+    autoApproveEnabled = readBool(settingsDoc?.fields?.autoApproveTicketIssuance);
+  }
+
+  if (!explicitAdminApprove && !verifiedByAdmin && !autoApproveEnabled) {
+    const nowIso = new Date().toISOString();
+    if (readStr(tf.ticketGenerationStatus) !== 'PENDING' || !readBool(tf.escalatedToAdmin)) {
+      await writeFirestoreDocWithToken(
+        'paymentTransactions',
+        orderId,
+        {
+          ticketGenerationStatus: 'PENDING',
+          escalatedToAdmin: true,
+          updatedAtIso: nowIso,
+        },
+        serverToken,
+        { mode: 'merge', timestamps: ['updatedAt'] },
+      ).catch(() => null);
+    }
+    return buildResponse({
+      httpStatus: 200,
+      verified: true,
+      status: 'PAYMENT_SUCCESSFUL',
+      ticketsIssued: false,
+      alreadyIssued: false,
+      issuedNow: false,
+      awaitingAdminApproval: true,
+      ticketGenerationStatus: 'PENDING',
+      escalatedToAdmin: true,
+    });
+  }
+
   // 5. Execute Atomic Firestore REST Transaction with retry on optimistic concurrency conflict (409)
   let ownerEmail = ownerUid === authUid ? authEmail : '';
   if (!ownerEmail) {
     const privDoc = await getFirestoreDocWithToken(
       `users/${ownerUid}/private`,
       'profile',
-      bearerToken,
+      serverToken,
     );
     ownerEmail = readStr(privDoc?.fields?.email);
   }
@@ -808,7 +853,7 @@ async function verifyAndIssueOrderInternal(params: {
   let lastFailureMsg = '';
   try {
     for (let attempt = 0; attempt < 3; attempt++) {
-      const txBegin = await beginFirestoreTransaction(bearerToken);
+      const txBegin = await beginFirestoreTransaction(serverToken);
       if (!txBegin.ok || !txBegin.transaction) {
         lastFailureMsg = txBegin.error || 'Could not start atomic database transaction.';
         continue;
@@ -823,26 +868,26 @@ async function verifyAndIssueOrderInternal(params: {
 
       const reads = await batchGetFirestoreDocs(
         [orderDocPath, drawDocPath, entryDocPath, counterDocPath],
-        bearerToken,
+        serverToken,
         txId,
       );
 
       if (!reads.ok) {
-        await rollbackFirestoreTransaction(txId, bearerToken);
+        await rollbackFirestoreTransaction(txId, serverToken);
         lastFailureMsg = reads.error || 'Could not read draw & order state inside transaction.';
         continue;
       }
 
       const freshOrder = reads.docs.get(orderDocPath);
       if (!freshOrder?.fields) {
-        await rollbackFirestoreTransaction(txId, bearerToken);
+        await rollbackFirestoreTransaction(txId, serverToken);
         lastFailureMsg = 'Payment transaction record vanished during ticket issuance.';
         break;
       }
 
       if (readBool(freshOrder.fields.ticketsIssued)) {
-        await rollbackFirestoreTransaction(txId, bearerToken);
-        const existingDocs = await queryTicketsByOrderId(orderId, ownerUid, bearerToken, isAdmin);
+        await rollbackFirestoreTransaction(txId, serverToken);
+        const existingDocs = await queryTicketsByOrderId(orderId, ownerUid, serverToken, isAdmin);
         const parsedTickets = existingDocs
           .map(parseFirestoreTicketDoc)
           .filter((t): t is TicketRecord => Boolean(t));
@@ -862,7 +907,7 @@ async function verifyAndIssueOrderInternal(params: {
 
       const freshDraw = reads.docs.get(drawDocPath);
       if (!freshDraw?.fields) {
-        await rollbackFirestoreTransaction(txId, bearerToken);
+        await rollbackFirestoreTransaction(txId, serverToken);
         lastFailureMsg = `Draw ${drawId} was not found.`;
         break;
       }
@@ -874,12 +919,12 @@ async function verifyAndIssueOrderInternal(params: {
       const freshDrawName = readStr(df.name) || drawName || drawId;
 
       if (drawStatus !== 'ACTIVE') {
-        await rollbackFirestoreTransaction(txId, bearerToken);
+        await rollbackFirestoreTransaction(txId, serverToken);
         lastFailureMsg = `Draw ${freshDrawName} is ${drawStatus}. Admin retry or refund required.`;
         break;
       }
       if (currentEntries + quantity > maxEntries) {
-        await rollbackFirestoreTransaction(txId, bearerToken);
+        await rollbackFirestoreTransaction(txId, serverToken);
         lastFailureMsg = `Draw ${freshDrawName} reached capacity (${currentEntries}/${maxEntries}) while payment settled.`;
         break;
       }
@@ -889,7 +934,7 @@ async function verifyAndIssueOrderInternal(params: {
         ? Math.max(1, readNum(freshEntry.fields.ticketCount))
         : 0;
       if (prevOwned + quantity > MAX_TICKETS_PER_USER_PER_DRAW) {
-        await rollbackFirestoreTransaction(txId, bearerToken);
+        await rollbackFirestoreTransaction(txId, serverToken);
         lastFailureMsg = `User already holds ${prevOwned}/10 tickets in ${freshDrawName}.`;
         break;
       }
@@ -1029,12 +1074,15 @@ async function verifyAndIssueOrderInternal(params: {
           ticketGenerationStatus: 'ISSUED',
           ticketErrorReason: '',
           escalatedToAdmin: false,
+          ...(isAdmin && !verifiedByAdmin
+            ? { verifiedByAdmin: (authEmail || authUid).slice(0, 200) }
+            : {}),
           updatedAtIso: nowIso,
         },
         timestamps: ['updatedAt'],
       });
 
-      const commitRes = await commitFirestoreTransaction(txId, ops, bearerToken);
+      const commitRes = await commitFirestoreTransaction(txId, ops, serverToken);
       if (commitRes.ok) {
         recordPaymentTelemetry('payment_confirmed');
         const enriched = await enrichTicketsWithQr(generatedTickets);
@@ -1043,7 +1091,7 @@ async function verifyAndIssueOrderInternal(params: {
           drawName: freshDrawName,
           orderId,
           ticketNumbers: generatedTickets.map((t) => t.ticketNumber || t.ticketId),
-          bearerToken,
+          bearerToken: serverToken,
         });
         return buildResponse({
           httpStatus: 200,
@@ -1087,7 +1135,7 @@ async function verifyAndIssueOrderInternal(params: {
       escalatedToAdmin: true,
       updatedAtIso: nowIso,
     },
-    bearerToken,
+    serverToken,
     { mode: 'merge', timestamps: ['updatedAt'] },
   ).catch(() => null);
 
@@ -1099,7 +1147,7 @@ async function verifyAndIssueOrderInternal(params: {
     drawName,
     reason: safeReason,
     utrNumber,
-    bearerToken,
+    bearerToken: serverToken,
     isAdmin,
   });
 

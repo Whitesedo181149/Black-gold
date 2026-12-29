@@ -12,6 +12,7 @@ import {
   isVerifiedAdminFromToken,
   writeFirestoreDocWithToken,
 } from '@/lib/firestore-rest';
+import { getServerToken } from '@/lib/server-token';
 import type { DrawStatus } from '@/lib/types';
 
 export const dynamic = 'force-dynamic';
@@ -140,11 +141,12 @@ export async function POST(req: NextRequest) {
       ...(auditHash ? { auditHash } : {}),
     };
 
+    const serverToken = await getServerToken();
     const writeRes = await writeFirestoreDocWithToken(
       'demonstrationDraws',
       drawId,
       payload,
-      bearerToken,
+      serverToken,
       {
         mode: exists ? 'merge' : 'create',
         timestamps: !exists || !hasCreatedAt ? ['createdAt', 'updatedAt'] : ['updatedAt'],

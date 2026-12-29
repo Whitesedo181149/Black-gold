@@ -232,7 +232,11 @@ export async function fetchWebsiteSettings(): Promise<WebsiteSettings> {
       return DEFAULT_WEBSITE_SETTINGS;
     }
     const raw = snap.data() as Partial<WebsiteSettings>;
-    const merged: WebsiteSettings = { ...DEFAULT_WEBSITE_SETTINGS, ...raw };
+    const merged: WebsiteSettings = {
+      ...DEFAULT_WEBSITE_SETTINGS,
+      ...raw,
+      autoApproveTicketIssuance: Boolean(raw.autoApproveTicketIssuance),
+    };
     const hasLegacyText = (val?: string) =>
       typeof val === 'string' &&
       /social experiment|behavioral|non-monetary research|email otp|\bqr\b|qr-sealed|qr-verifiable|qr-verified/i.test(
@@ -1021,6 +1025,7 @@ export async function saveWebsiteSettings(
       socialLinks: Array.isArray(settings.socialLinks) ? settings.socialLinks.slice(0, 10) : [],
       merchantUpiVpa: rawUpi.slice(0, 100),
       merchantPayeeName: (settings.merchantPayeeName || cleanSiteName || 'BLACK GOLD').trim().slice(0, 50),
+      autoApproveTicketIssuance: Boolean(settings.autoApproveTicketIssuance),
       updatedAt: serverTimestamp(),
     };
     await setDoc(doc(db, 'websiteSettings', 'main'), cleanSettings);

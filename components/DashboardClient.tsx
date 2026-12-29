@@ -434,6 +434,8 @@ export default function UserDashboardPage() {
         const data = (await res.json().catch(() => ({}))) as {
           ticketsIssued?: boolean;
           issuedNow?: boolean;
+          awaitingAdminApproval?: boolean;
+          ticketGenerationStatus?: string;
           tickets?: TicketRecord[];
           ticketErrorReason?: string;
           error?: string;
@@ -442,15 +444,23 @@ export default function UserDashboardPage() {
           await Promise.all([loadDashboardData(), refreshUserData()]);
           setFeedback({
             type: 'ok',
-            text: `Verified payment${tx.utrNumber ? ` (Ref ${tx.utrNumber})` : ''} recovered — ${data.tickets?.length || tx.quantity} ticket(s) are now available in My Tickets.`,
+            text: `Verified payment${tx.utrNumber ? ` (Ref ${tx.utrNumber})` : ''} approved — ${data.tickets?.length || tx.quantity} ticket(s) are now available in My Tickets.`,
           });
+        } else if (data.awaitingAdminApproval || data.ticketGenerationStatus === 'PENDING') {
+          await loadDashboardData();
+          if (!silent) {
+            setFeedback({
+              type: 'ok',
+              text: 'Payment verified and sent to Admin Ticket Approvals. Your ticket(s) will appear in My Tickets as soon as Admin approves.',
+            });
+          }
         } else if (!silent) {
           setFeedback({
             type: 'err',
             text:
               data.ticketErrorReason ||
               data.error ||
-              'Ticket recovery is queued for this verified payment. Please do not pay again.',
+              'Ticket issuance is queued for this verified payment. Please do not pay again.',
           });
         }
       } catch {
@@ -1472,7 +1482,11 @@ export default function UserDashboardPage() {
                       {paymentTxs.map((tx) => {
                         const statusLabel =
                           tx.status === 'PAYMENT_SUCCESSFUL'
-                            ? 'PAID & VERIFIED'
+                            ? tx.ticketsIssued
+                              ? 'PAID & VERIFIED'
+                              : tx.ticketGenerationStatus === 'FAILED_RETRY'
+                                ? 'PAID · ISSUANCE QUEUED'
+                                : 'PAID · AWAITING ADMIN APPROVAL'
                             : tx.status === 'PAYMENT_PROCESSING'
                               ? 'PROCESSING'
                               : tx.status === 'PAYMENT_PENDING'
@@ -1533,7 +1547,9 @@ export default function UserDashboardPage() {
                                 )}
                                 {tx.status === 'PAYMENT_SUCCESSFUL' && !tx.ticketsIssued && (
                                   <p className="text-amber-300">
-                                    Payment verified — automated ticket generation in progress.
+                                    {tx.ticketGenerationStatus === 'FAILED_RETRY'
+                                      ? 'Payment verified — ticket issuance retry queued.'
+                                      : 'Payment verified — sent to Admin for ticket approval.'}
                                   </p>
                                 )}
                                 {tx.refundId && (
@@ -1573,10 +1589,10 @@ export default function UserDashboardPage() {
                                     />
                                     <span>
                                       {recoveringOrderId === tx.orderId
-                                        ? 'Verifying...'
+                                        ? 'Checking...'
                                         : tx.status === 'PAYMENT_SUCCESSFUL'
-                                          ? 'Complete Ticket Issue'
-                                          : 'Verify & Issue Ticket'}
+                                          ? 'Check Approval Status'
+                                          : 'Verify Payment'}
                                     </span>
                                   </button>
                                   <Link

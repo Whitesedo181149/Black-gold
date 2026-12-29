@@ -65,6 +65,7 @@ export function PaymentCheckoutClient({ rawOrderId }: { rawOrderId: string }) {
   const [verifying, setVerifying] = useState(false);
   const [error, setError] = useState('');
   const retryAttemptsRef = useRef(0);
+  const approvalPollRef = useRef(0);
   const orderInfoRef = useRef<VerifyAndIssueResult | null>(null);
 
   useEffect(() => {
@@ -160,16 +161,21 @@ export function PaymentCheckoutClient({ rawOrderId }: { rawOrderId: string }) {
     };
   }, [authReady, isEmailVerified, orderId, refreshPlatformData, user]);
 
-  // Poll every 2.5s while payment pending/processing OR during bounded FAILED_RETRY recovery
+  // Poll every 2.5s while payment pending/processing OR 5s while waiting approval / bounded FAILED_RETRY
   const currentStatus = orderInfo?.status;
   const currentGenStatus = orderInfo?.ticketGenerationStatus;
+  const currentAwaitingApproval = orderInfo?.awaitingAdminApproval;
   useEffect(() => {
     if (!user || !isEmailVerified || !orderId) return;
     const isPendingGateway =
       currentStatus === 'PAYMENT_PENDING' || currentStatus === 'PAYMENT_PROCESSING';
     const isRetryQueue =
       currentStatus === 'PAYMENT_SUCCESSFUL' && currentGenStatus === 'FAILED_RETRY';
-    if (!isPendingGateway && !isRetryQueue) return;
+    const isWaitingApproval =
+      currentStatus === 'PAYMENT_SUCCESSFUL' &&
+      !orderInfoRef.current?.ticketsIssued &&
+      (Boolean(currentAwaitingApproval) || currentGenStatus === 'PENDING');
+    if (!isPendingGateway && !isRetryQueue && !isWaitingApproval) return;
 
     const tick = () => {
       const latest = orderInfoRef.current;
@@ -180,15 +186,23 @@ export function PaymentCheckoutClient({ rawOrderId }: { rawOrderId: string }) {
         latest.status === 'PAYMENT_SUCCESSFUL' &&
         latest.ticketGenerationStatus === 'FAILED_RETRY' &&
         retryAttemptsRef.current < 4;
+      const stillAwaitingApproval =
+        latest.status === 'PAYMENT_SUCCESSFUL' &&
+        !latest.ticketsIssued &&
+        (Boolean(latest.awaitingAdminApproval) || latest.ticketGenerationStatus === 'PENDING') &&
+        approvalPollRef.current < 24;
       if (stillPending) {
         void verifyOrder(true);
       } else if (stillRetrying) {
         retryAttemptsRef.current += 1;
         void verifyOrder(true);
+      } else if (stillAwaitingApproval) {
+        approvalPollRef.current += 1;
+        void verifyOrder(true);
       }
     };
 
-    const intervalMs = isRetryQueue ? 5000 : 2500;
+    const intervalMs = isPendingGateway ? 2500 : 5000;
     const interval = setInterval(tick, intervalMs);
     const onVisible = () => {
       if (document.visibilityState === 'visible') tick();
@@ -202,7 +216,7 @@ export function PaymentCheckoutClient({ rawOrderId }: { rawOrderId: string }) {
       window.removeEventListener('online', tick);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [currentGenStatus, currentStatus, isEmailVerified, orderId, user, verifyOrder]);
+  }, [currentAwaitingApproval, currentGenStatus, currentStatus, isEmailVerified, orderId, user, verifyOrder]);
 
   const effectiveLoading =
     authReady && Boolean(user) && isEmailVerified && Boolean(orderId) && loading;
@@ -210,8 +224,13 @@ export function PaymentCheckoutClient({ rawOrderId }: { rawOrderId: string }) {
   const ticketsList: IssuedTicketWithQr[] = orderInfo?.tickets || [];
   const isPaidWithTickets =
     Boolean(orderInfo?.ticketsIssued) && ticketsList.length > 0;
+  const isAwaitingApproval =
+    orderInfo?.status === 'PAYMENT_SUCCESSFUL' &&
+    !isPaidWithTickets &&
+    (Boolean(orderInfo?.awaitingAdminApproval) ||
+      orderInfo?.ticketGenerationStatus === 'PENDING');
   const isPaidPendingRetry =
-    orderInfo?.status === 'PAYMENT_SUCCESSFUL' && !isPaidWithTickets;
+    orderInfo?.status === 'PAYMENT_SUCCESSFUL' && !isPaidWithTickets && !isAwaitingApproval;
   const isFailed = orderInfo?.status === 'PAYMENT_FAILED';
   const isCancelled = orderInfo?.status === 'PAYMENT_CANCELLED';
   const amountLabel = formatTicketPrice(
@@ -343,7 +362,7 @@ export function PaymentCheckoutClient({ rawOrderId }: { rawOrderId: string }) {
                 </p>
                 <span
                   className={`mt-1.5 inline-block rounded-md px-2.5 py-0.5 text-[11px] font-bold ${
-                    isPaidWithTickets || isPaidPendingRetry
+                    isPaidWithTickets || isAwaitingApproval || isPaidPendingRetry
                       ? 'border border-emerald-500/45 bg-emerald-950/50 text-emerald-300'
                       : isFailed
                         ? 'border border-red-500/45 bg-red-950/50 text-red-200'
@@ -354,9 +373,11 @@ export function PaymentCheckoutClient({ rawOrderId }: { rawOrderId: string }) {
                 >
                   {isPaidWithTickets
                     ? 'PAID & TICKETS ISSUED'
-                    : isPaidPendingRetry
-                      ? 'PAYMENT VERIFIED'
-                      : (orderInfo?.status || 'PAYMENT_PENDING').replace(/_/g, ' ')}
+                    : isAwaitingApproval
+                      ? 'PAYMENT VERIFIED · AWAITING APPROVAL'
+                      : isPaidPendingRetry
+                        ? 'PAYMENT VERIFIED'
+                        : (orderInfo?.status || 'PAYMENT_PENDING').replace(/_/g, ' ')}
                 </span>
               </div>
             </div>
@@ -525,8 +546,49 @@ export function PaymentCheckoutClient({ rawOrderId }: { rawOrderId: string }) {
                   </div>
                 </div>
               </motion.div>
+            ) : isAwaitingApproval ? (
+              /* 2A. PAYMENT VERIFIED — AWAITING ADMIN TICKET APPROVAL */
+              <div className="space-y-5">
+                <div className="rounded-2xl border border-emerald-500/45 bg-gradient-to-br from-emerald-950/35 via-amber-950/20 to-black/60 p-5 sm:p-6 space-y-3">
+                  <div className="flex items-start gap-3">
+                    <BadgeCheck className="mt-0.5 h-7 w-7 shrink-0 text-emerald-300" />
+                    <div className="space-y-1.5">
+                      <h2 className="font-display text-lg font-bold text-emerald-200">
+                        Payment Verified — Sent to Admin for Ticket Approval
+                      </h2>
+                      <p className="text-xs leading-relaxed text-emerald-100/90">
+                        Your payment of <span className="font-bold">{amountLabel}</span> (Ref:{' '}
+                        <span className="font-mono-tabular">{transactionRef}</span>) is verified
+                        and your full details have been forwarded to the Admin Ticket Approvals desk.
+                        <strong className="text-white"> Do not pay again.</strong> As soon as Admin
+                        approves your order, your numbered ticket(s) will be generated and appear in{' '}
+                        <strong>My Tickets</strong>.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-3">
+                  <button
+                    type="button"
+                    disabled={verifying || !isOnline}
+                    onClick={() => void verifyOrder(false)}
+                    className="gold-cta-btn inline-flex min-h-[44px] items-center gap-2 rounded-xl px-5 py-2.5 text-xs font-semibold disabled:opacity-55"
+                  >
+                    <RefreshCw className={`h-4 w-4 ${verifying ? 'animate-spin' : ''}`} />
+                    <span>{verifying ? 'Checking Approval...' : 'Check Approval Status'}</span>
+                  </button>
+                  <Link
+                    href="/dashboard?tab=tickets"
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[#d4af37]/40 bg-[#d4af37]/10 px-5 py-2.5 text-xs font-semibold text-[#f3d27a]"
+                  >
+                    <Ticket className="h-4 w-4" />
+                    <span>Go to My Tickets</span>
+                  </Link>
+                </div>
+              </div>
             ) : isPaidPendingRetry ? (
-              /* 2. PAYMENT SUCCEEDED — TICKET RETRY RECOVERY QUEUE */
+              /* 2B. PAYMENT SUCCEEDED — TICKET RETRY RECOVERY QUEUE */
               <div className="space-y-5">
                 <div className="rounded-2xl border border-amber-500/45 bg-amber-950/30 p-5 space-y-3">
                   <div className="flex items-start gap-3">

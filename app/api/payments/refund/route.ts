@@ -14,6 +14,7 @@ import {
   readStr,
   writeFirestoreDocWithToken,
 } from '@/lib/firestore-rest';
+import { getServerToken } from '@/lib/server-token';
 import {
   callExternalPaymentGateway,
   getPaymentGatewayConfig,
@@ -136,6 +137,7 @@ export async function POST(req: NextRequest) {
     }
 
     const nowIso = new Date().toISOString();
+    const serverToken = await getServerToken();
     const patchRes = await writeFirestoreDocWithToken(
       'paymentTransactions',
       orderId,
@@ -149,7 +151,7 @@ export async function POST(req: NextRequest) {
         refundedByAdmin: authUser.email || authUser.uid,
         updatedAtIso: nowIso,
       },
-      bearerToken,
+      serverToken,
       { mode: 'merge', timestamps: ['updatedAt'] },
     );
 

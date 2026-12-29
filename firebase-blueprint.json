@@ -191,6 +191,7 @@
         "contactPhone": { "type": "string", "maxLength": 60 },
         "merchantUpiVpa": { "type": "string", "maxLength": 100 },
         "merchantPayeeName": { "type": "string", "maxLength": 60 },
+        "autoApproveTicketIssuance": { "type": "boolean" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["siteName", "tagline", "heroHeadline", "heroSubheadline", "updatedAt"]

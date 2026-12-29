@@ -97,6 +97,7 @@ export const DEFAULT_WEBSITE_SETTINGS: WebsiteSettings = {
     { label: 'Draw Results', url: '/results' },
     { label: 'Terms & Policies', url: '/terms' },
   ],
+  autoApproveTicketIssuance: false,
 };
 
 export const PREVIEW_DRAWS: DemonstrationDraw[] = [
