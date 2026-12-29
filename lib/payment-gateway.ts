@@ -98,9 +98,9 @@ export function getPaymentGatewayConfig() {
     externalGatewayUrl: payqBaseUrl,
     envMerchantUpiVpa,
     envMerchantPayeeName,
-    apiTokenConfigured: apiToken.length >= 16,
-    webhookSecretConfigured: webhookSecret.length >= 16,
-    externalGatewayConfigured: apiToken.length >= 16,
+    apiTokenConfigured: apiToken.length >= 8,
+    webhookSecretConfigured: webhookSecret.length >= 8,
+    externalGatewayConfigured: apiToken.length >= 8,
   };
 }
 
@@ -124,12 +124,14 @@ export function getSafePaymentGatewayStatus(overrides?: {
   if (!cfg.apiTokenConfigured) missingKeys.push('PAYMENT_API_TOKEN');
   if (!cfg.webhookSecretConfigured) missingKeys.push('PAYMENT_WEBHOOK_SECRET');
 
-  const mode = cfg.apiTokenConfigured && cfg.webhookSecretConfigured
-    ? 'PAYQ_API_WEBHOOK'
+  const mode = cfg.apiTokenConfigured
+    ? cfg.webhookSecretConfigured
+      ? 'PAYQ_API_WEBHOOK'
+      : 'PAYQ_API_POLLING'
     : 'TOKEN_REQUIRED';
 
   return {
-    configured: cfg.apiTokenConfigured && cfg.webhookSecretConfigured,
+    configured: cfg.apiTokenConfigured,
     apiTokenConfigured: cfg.apiTokenConfigured,
     webhookSecretConfigured: cfg.webhookSecretConfigured,
     externalGatewayConfigured: cfg.externalGatewayConfigured,

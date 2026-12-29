@@ -245,12 +245,12 @@ export async function POST(req: NextRequest) {
     }
 
     const cfg = getPaymentGatewayConfig();
-    if (!cfg.apiTokenConfigured || !cfg.webhookSecretConfigured) {
+    if (!cfg.apiTokenConfigured) {
       const safeStatus = getSafePaymentGatewayStatus(cmsOverrides);
       return finish(
         {
           error:
-            'Payment API credentials (PAYMENT_API_TOKEN & PAYMENT_WEBHOOK_SECRET) are not configured on the server yet.',
+            'PAYMENT_API_TOKEN is not configured on this server environment. If you are viewing a Shared or Published URL, please add PAYMENT_API_TOKEN and PAYMENT_WEBHOOK_SECRET in your deployment Secrets/Environment Variables, or test from the Development App URL.',
           gatewayStatus: safeStatus,
         },
         503,
