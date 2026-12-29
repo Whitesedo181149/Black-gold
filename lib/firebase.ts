@@ -20,7 +20,16 @@ import {
 import { getFirestore, doc, getDocFromServer } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
-const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
+const envFirebaseApiKey = (process.env.NEXT_PUBLIC_FIREBASE_API_KEY || '').trim();
+const effectiveFirebaseConfig = {
+  ...firebaseConfig,
+  apiKey:
+    envFirebaseApiKey && envFirebaseApiKey !== 'PASTE_API_KEY_HERE'
+      ? envFirebaseApiKey
+      : firebaseConfig.apiKey,
+};
+
+const app = getApps().length ? getApp() : initializeApp(effectiveFirebaseConfig);
 
 // Always bind explicitly to provisioned firestoreDatabaseId
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -126,6 +135,9 @@ export async function requestEmailChange(newEmail: string): Promise<void> {
 export function formatFirebaseAuthError(error: unknown): string {
   if (error && typeof error === 'object' && 'code' in error) {
     const code = String((error as { code?: unknown }).code || '');
+    if (code.startsWith('auth/api-key-not-valid') || code === 'auth/invalid-api-key') {
+      return 'Firebase Web API Key is not configured yet. Add NEXT_PUBLIC_FIREBASE_API_KEY in environment variables or update firebase-applet-config.json.';
+    }
     switch (code) {
       case 'auth/email-already-in-use':
         return 'An account with this email already exists. Please sign in or use Forgot Password.';
