@@ -250,7 +250,7 @@ export async function POST(req: NextRequest) {
       return finish(
         {
           error:
-            'PAYMENT_API_TOKEN is not configured on this server environment. If you are viewing a Shared or Published URL, please add PAYMENT_API_TOKEN and PAYMENT_WEBHOOK_SECRET in your deployment Secrets/Environment Variables, or test from the Development App URL.',
+            'Online PayQ checkout is not active on this host because server payment secrets (PAYMENT_API_TOKEN) are not configured here yet. Please configure environment secrets for your published Cloud Run deployment or test on the Development App URL.',
           gatewayStatus: safeStatus,
         },
         503,

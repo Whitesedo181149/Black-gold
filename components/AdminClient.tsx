@@ -634,7 +634,13 @@ export default function SuperAdminPage() {
   }, [authReady, user, isAdmin, passcodeUnlocked]);
 
   useEffect(() => {
-    if (!authReady || !user || !isAdmin || !passcodeUnlocked || activeModule !== 'monitoring') {
+    if (
+      !authReady ||
+      !user ||
+      !isAdmin ||
+      !passcodeUnlocked ||
+      (activeModule !== 'monitoring' && activeModule !== 'payments')
+    ) {
       return;
     }
     let cancelled = false;
@@ -5095,6 +5101,73 @@ export default function SuperAdminPage() {
                         </p>
                       </div>
                     </div>
+
+                    {/* Live PayQ Gateway & Webhook Configuration Status */}
+                    {monitoringData?.paymentGateway && (
+                      <div
+                        className={`mt-5 rounded-xl border p-4 text-xs ${
+                          monitoringData.paymentGateway.apiTokenConfigured
+                            ? 'border-emerald-500/30 bg-emerald-950/15'
+                            : 'border-amber-500/45 bg-amber-950/25'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="font-semibold text-[#f3f1eb]">
+                            Live Server Gateway &amp; Webhook Status ({monitoringData.paymentGateway.mode})
+                          </p>
+                          <span
+                            className={`rounded px-2 py-0.5 text-[10px] font-bold ${
+                              monitoringData.paymentGateway.apiTokenConfigured &&
+                              monitoringData.paymentGateway.webhookSecretConfigured
+                                ? 'border border-emerald-500/40 bg-emerald-950/40 text-emerald-300'
+                                : 'border border-amber-500/45 bg-amber-950/40 text-amber-200'
+                            }`}
+                          >
+                            {monitoringData.paymentGateway.apiTokenConfigured &&
+                            monitoringData.paymentGateway.webhookSecretConfigured
+                              ? 'API & WEBHOOK READY'
+                              : monitoringData.paymentGateway.apiTokenConfigured
+                                ? 'API READY · WEBHOOK SECRET MISSING'
+                                : 'SERVER SECRETS MISSING ON THIS HOST'}
+                          </span>
+                        </div>
+                        <div className="mt-2 grid grid-cols-1 gap-2 text-[11px] text-[#c9c5bc] sm:grid-cols-2">
+                          <div>
+                            <span className="text-[#8d8980]">PAYMENT_API_TOKEN:</span>{' '}
+                            <span className="font-mono-tabular font-semibold text-white">
+                              {monitoringData.paymentGateway.apiTokenConfigured
+                                ? `Configured (${monitoringData.paymentGateway.apiTokenFingerprint})`
+                                : 'Not Set on This Host'}
+                            </span>
+                          </div>
+                          <div>
+                            <span className="text-[#8d8980]">PAYMENT_WEBHOOK_SECRET:</span>{' '}
+                            <span className="font-mono-tabular font-semibold text-white">
+                              {monitoringData.paymentGateway.webhookSecretConfigured
+                                ? `Configured (${monitoringData.paymentGateway.webhookSecretFingerprint})`
+                                : 'Not Set on This Host'}
+                            </span>
+                          </div>
+                        </div>
+                        <p className="mt-2 break-all text-[11px] text-[#a8a49c]">
+                          PayQ Webhook URL:{' '}
+                          <span className="font-mono text-[#f3d27a]">
+                            {typeof window !== 'undefined'
+                              ? `${window.location.origin}/api/payments/webhook`
+                              : '/api/payments/webhook'}
+                          </span>
+                        </p>
+                        {!monitoringData.paymentGateway.apiTokenConfigured && (
+                          <p className="mt-2 text-[11px] text-amber-200">
+                            AI Studio Share preview links do not inherit Dev Secrets. To enable
+                            payments on a public live URL, publish to Cloud Run and add{' '}
+                            <span className="font-mono font-semibold">PAYMENT_API_TOKEN</span> and{' '}
+                            <span className="font-mono font-semibold">PAYMENT_WEBHOOK_SECRET</span>{' '}
+                            in your deployment Environment Variables / Secrets.
+                          </p>
+                        )}
+                      </div>
+                    )}
 
                     {/* Quick Verified Payment Ticket Recovery */}
                     <form
