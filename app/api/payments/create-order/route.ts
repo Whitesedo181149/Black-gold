@@ -16,7 +16,6 @@ import {
   readStr,
   writeFirestoreDocWithToken,
 } from '@/lib/firestore-rest';
-import { getServerToken } from '@/lib/server-token';
 import {
   createPayQOrder,
   getOrderByIdempotencyKey,
@@ -369,12 +368,11 @@ export async function POST(req: NextRequest) {
       updatedAtIso: nowIso,
     };
 
-    const serverToken = await getServerToken();
     const writeRes = await writeFirestoreDocWithToken(
       'paymentTransactions',
       orderId,
       txRecord,
-      serverToken,
+      bearerToken,
       { mode: 'create', timestamps: ['createdAt', 'updatedAt'] },
     );
 

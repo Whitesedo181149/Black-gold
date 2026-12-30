@@ -1,11 +1,20 @@
 'use client';
 
+import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { usePlatform } from './PlatformProvider';
 import { DEFAULT_LOGO_URL } from '@/lib/default-cms';
 
 export function SiteFooter() {
   const { settings } = usePlatform();
+  const [year, setYear] = useState(2026);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setYear(new Date().getUTCFullYear());
+    }, 0);
+    return () => clearTimeout(timer);
+  }, []);
 
   return (
     <footer className="relative z-10 mt-auto border-t border-[#d4af37]/20 bg-[#060608]/95 backdrop-blur-xl">
@@ -99,7 +108,7 @@ export function SiteFooter() {
 
         <div className="mt-10 flex flex-col items-start justify-between gap-4 border-t border-white/10 pt-6 text-xs text-[#8d8980] sm:flex-row sm:items-center">
           <p>
-            © {new Date().getUTCFullYear()} {settings.siteName}. All rights reserved.
+            © {year} {settings.siteName}. All rights reserved.
           </p>
           <p>18+ Adults Only · Voluntary Participation · No Compulsion</p>
         </div>

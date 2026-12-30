@@ -73,11 +73,16 @@ export function toFirestoreValue(val: unknown): FirestoreValue | undefined {
   return undefined;
 }
 
-export async function getFirestoreDocWithToken(
+export async function getFirestoreDocDetailedWithToken(
   collection: string,
   docId: string,
   bearerToken?: string,
-): Promise<FirestoreDocResponse | null> {
+): Promise<{
+  ok: boolean;
+  status: number;
+  doc: FirestoreDocResponse | null;
+  error?: string;
+}> {
   try {
     const headers: Record<string, string> = {};
     if (bearerToken) {
@@ -89,11 +94,32 @@ export async function getFirestoreDocWithToken(
       { headers },
       { timeoutMs: 5000, maxRetries: 1, idempotent: true },
     );
-    if (!res.ok) return null;
-    return (await res.json()) as FirestoreDocResponse;
-  } catch {
-    return null;
+    if (res.status === 404) {
+      return { ok: true, status: 404, doc: null };
+    }
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      return { ok: false, status: res.status, doc: null, error: txt.slice(0, 400) };
+    }
+    const doc = (await res.json()) as FirestoreDocResponse;
+    return { ok: true, status: res.status, doc };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 500,
+      doc: null,
+      error: err instanceof Error ? err.message : 'Firestore read failed',
+    };
   }
+}
+
+export async function getFirestoreDocWithToken(
+  collection: string,
+  docId: string,
+  bearerToken?: string,
+): Promise<FirestoreDocResponse | null> {
+  const res = await getFirestoreDocDetailedWithToken(collection, docId, bearerToken);
+  return res.doc;
 }
 
 export async function writeFirestoreDocWithToken(
@@ -409,12 +435,13 @@ export interface FirestoreRestWriteOp {
   data: Record<string, unknown>;
   timestamps?: string[];
   updateMaskFieldPaths?: string[];
+  preconditionUpdateTime?: string;
 }
 
-export async function commitFirestoreTransaction(
-  transaction: string,
+export async function commitFirestoreBatch(
   ops: FirestoreRestWriteOp[],
   bearerToken: string,
+  transaction?: string,
 ): Promise<{ ok: boolean; status: number; error?: string }> {
   const writes = ops.map((op) => {
     const fields: Record<string, FirestoreValue> = {};
@@ -439,12 +466,16 @@ export async function commitFirestoreTransaction(
       };
     }
 
+    const precondition = op.preconditionUpdateTime
+      ? { updateTime: op.preconditionUpdateTime }
+      : { exists: true };
+
     const maskPaths = op.updateMaskFieldPaths || Object.keys(fields);
     if (maskPaths.length > 0) {
       return {
         update: { name: docName, fields },
         updateMask: { fieldPaths: maskPaths },
-        currentDocument: { exists: true },
+        currentDocument: precondition,
         ...(fieldTransforms.length > 0 ? { updateTransforms: fieldTransforms } : {}),
       };
     }
@@ -454,7 +485,7 @@ export async function commitFirestoreTransaction(
         document: docName,
         fieldTransforms,
       },
-      currentDocument: { exists: true },
+      currentDocument: precondition,
     };
   });
 
@@ -468,7 +499,10 @@ export async function commitFirestoreTransaction(
           Authorization: `Bearer ${bearerToken}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ transaction, writes }),
+        body: JSON.stringify({
+          ...(transaction ? { transaction } : {}),
+          writes,
+        }),
       },
       { timeoutMs: 8000, maxRetries: 0, idempotent: false },
     );
@@ -481,9 +515,17 @@ export async function commitFirestoreTransaction(
     return {
       ok: false,
       status: 500,
-      error: err instanceof Error ? err.message : 'Transaction commit failed',
+      error: err instanceof Error ? err.message : 'Atomic batch commit failed',
     };
   }
+}
+
+export async function commitFirestoreTransaction(
+  transaction: string,
+  ops: FirestoreRestWriteOp[],
+  bearerToken: string,
+): Promise<{ ok: boolean; status: number; error?: string }> {
+  return commitFirestoreBatch(ops, bearerToken, transaction);
 }
 
 export async function queryTicketsByOrderId(

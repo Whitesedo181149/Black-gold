@@ -592,6 +592,16 @@ export const GATEWAY_FAILURE_STATUSES = new Set([
   'REJECTED',
 ]);
 
+export const GATEWAY_PENDING_STATUSES = new Set([
+  'PENDING',
+  'INITIATED',
+  'CREATED',
+  'PROCESSING',
+  'OPEN',
+  'IN_PROGRESS',
+  'AWAITING_PAYMENT',
+]);
+
 export interface NormalizedGatewayPayload {
   orderId: string;
   gatewayOrderId: string;
@@ -709,6 +719,10 @@ export function normalizeExternalGatewayPayload(
     d.error,
   ).slice(0, 200);
 
+  const isCancelled = GATEWAY_CANCELLED_STATUSES.has(rawStatus);
+  const isFailure = !isCancelled && GATEWAY_FAILURE_STATUSES.has(rawStatus);
+  const isPending = GATEWAY_PENDING_STATUSES.has(rawStatus);
+
   return {
     orderId,
     gatewayOrderId,
@@ -717,9 +731,9 @@ export function normalizeExternalGatewayPayload(
     upiUri,
     utrNumber,
     rawStatus,
-    isSuccess: GATEWAY_SUCCESS_STATUSES.has(rawStatus),
-    isFailure: GATEWAY_FAILURE_STATUSES.has(rawStatus),
-    isCancelled: GATEWAY_CANCELLED_STATUSES.has(rawStatus),
+    isSuccess: !isCancelled && !isFailure && !isPending && GATEWAY_SUCCESS_STATUSES.has(rawStatus),
+    isFailure,
+    isCancelled,
     amount,
     failureReason,
   };
@@ -905,20 +919,17 @@ export async function checkPayQOrderStatus(params: {
       return '';
     };
 
-    const txnStatus = pickFieldStr(
+    const explicitTxnStatus = pickFieldStr(
       result.txnStatus,
       result.txn_status,
       result.paymentStatus,
       result.payment_status,
       result.status,
+      result.state,
       json.txnStatus,
       json.txn_status,
-      topStatus,
-    ).toUpperCase();
-    const resultSubStatus = pickFieldStr(
-      result.status,
-      result.payment_status,
-      result.paymentStatus,
+      json.paymentStatus,
+      json.payment_status,
     ).toUpperCase();
 
     const rawUtr =
@@ -948,25 +959,27 @@ export async function checkPayQOrderStatus(params: {
         : params.fallbackAmount;
     const amount = Number.isFinite(parsedAmt) ? parsedAmt : params.fallbackAmount;
 
-    const isSuccess =
-      GATEWAY_SUCCESS_STATUSES.has(txnStatus) ||
-      GATEWAY_SUCCESS_STATUSES.has(topStatus) ||
-      GATEWAY_SUCCESS_STATUSES.has(resultSubStatus);
-
     const isCancelled =
-      !isSuccess &&
-      (GATEWAY_CANCELLED_STATUSES.has(txnStatus) ||
-        GATEWAY_CANCELLED_STATUSES.has(resultSubStatus) ||
-        message.toLowerCase().includes('cancelled') ||
-        message.toLowerCase().includes('canceled'));
+      GATEWAY_CANCELLED_STATUSES.has(explicitTxnStatus) ||
+      message.toLowerCase().includes('cancelled') ||
+      message.toLowerCase().includes('canceled');
 
     // PayQ returns topStatus === 'FAILURE' on HTTP 404/429 API errors too, so only treat real transaction failures as failed.
     const isTxnFailure =
-      !isSuccess &&
       !isCancelled &&
-      (GATEWAY_FAILURE_STATUSES.has(txnStatus) ||
-        GATEWAY_FAILURE_STATUSES.has(resultSubStatus) ||
+      (GATEWAY_FAILURE_STATUSES.has(explicitTxnStatus) ||
         (topStatus === 'FAILED' && !message.toLowerCase().includes('not found')));
+
+    const isExplicitPending = GATEWAY_PENDING_STATUSES.has(explicitTxnStatus);
+
+    // Never treat PayQ wrapper topStatus (e.g. status: "COMPLETED" when result.txnStatus is "PENDING") as a paid transaction.
+    const isSuccess =
+      !isCancelled &&
+      !isTxnFailure &&
+      !isExplicitPending &&
+      (explicitTxnStatus
+        ? GATEWAY_SUCCESS_STATUSES.has(explicitTxnStatus)
+        : Boolean(utrNumber) && GATEWAY_SUCCESS_STATUSES.has(topStatus));
 
     const failureReason =
       (typeof result.resultInfo === 'string' && result.resultInfo) ||
@@ -979,7 +992,7 @@ export async function checkPayQOrderStatus(params: {
       isFailure: isTxnFailure,
       isCancelled,
       isPending: !isSuccess && !isTxnFailure && !isCancelled,
-      rawStatus: txnStatus || topStatus || 'PENDING',
+      rawStatus: explicitTxnStatus || topStatus || 'PENDING',
       amount,
       utrNumber,
       gatewayOrderId: gatewayOrderId.slice(0, 128),

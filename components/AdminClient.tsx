@@ -302,7 +302,8 @@ export default function SuperAdminPage() {
     remainingAttempts: number;
     lockedUntilMs: number;
   } | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [nowMs, setNowMs] = useState(0);
+  const [clientOrigin, setClientOrigin] = useState('');
 
   // Admin datasets
   const [usersList, setUsersList] = useState<
@@ -471,6 +472,16 @@ export default function SuperAdminPage() {
     const secs = totalSec % 60;
     return mins > 0 ? `${mins}m ${String(secs).padStart(2, '0')}s` : `${secs}s`;
   };
+
+  useEffect(() => {
+    const syncTimer = setTimeout(() => {
+      setNowMs(Date.now());
+      if (typeof window !== 'undefined') {
+        setClientOrigin(window.location.origin);
+      }
+    }, 0);
+    return () => clearTimeout(syncTimer);
+  }, []);
 
   useEffect(() => {
     if (!adminLoginLockout?.locked && !passcodeLockout?.locked) return;
@@ -1190,12 +1201,28 @@ export default function SuperAdminPage() {
         cache: 'no-store',
       });
       const data = (await res.json().catch(() => ({}))) as {
+        ticketsIssued?: boolean;
         tickets?: TicketRecord[];
         error?: string;
         ticketErrorReason?: string;
       };
-      if (!res.ok) {
+      if (!res.ok && res.status !== 202) {
         throw new Error(data.ticketErrorReason || data.error || 'Failed to verify and issue tickets.');
+      }
+      if (data.ticketsIssued || (Array.isArray(data.tickets) && data.tickets.length > 0)) {
+        const issuedIds = (data.tickets || []).map((t) => t.ticketId).filter(Boolean);
+        setPaymentTxs((prev) =>
+          prev.map((item) =>
+            item.orderId === tx.orderId
+              ? {
+                  ...item,
+                  ticketsIssued: true,
+                  ticketGenerationStatus: 'ISSUED',
+                  ...(issuedIds.length > 0 ? { issuedTicketIds: issuedIds } : {}),
+                }
+              : item,
+          ),
+        );
       }
       await Promise.all([refreshPlatformData(), loadAdminDatasets()]);
       setStatusMsg({
@@ -1271,35 +1298,55 @@ export default function SuperAdminPage() {
     }
   };
 
-  const unissuedPaymentCandidates = useMemo(() => {
-    const priorityRank = (tx: PaymentTransactionRecord) => {
-      if (tx.status === 'PAYMENT_SUCCESSFUL') return 0;
-      if (tx.status === 'PAYMENT_PROCESSING') return 1;
-      if (tx.status === 'PAYMENT_PENDING') return 2;
-      return 3;
-    };
-    return paymentTxs
-      .filter(
-        (tx) =>
-          !tx.ticketsIssued &&
-          (tx.status === 'PAYMENT_SUCCESSFUL' ||
-            tx.status === 'PAYMENT_PROCESSING' ||
-            tx.status === 'PAYMENT_PENDING' ||
-            (tx.status === 'PAYMENT_FAILED' &&
-              (tx.failureReason || '').toLowerCase().includes('expired'))),
-      )
-      .sort((a, b) => priorityRank(a) - priorityRank(b));
-  }, [paymentTxs]);
+  const ticketsByOrderId = useMemo(() => {
+    const map = new Map<string, TicketRecord[]>();
+    for (const t of ticketsList) {
+      const oid = t.orderId || t.paymentOrderId;
+      if (!oid) continue;
+      const arr = map.get(oid);
+      if (arr) {
+        arr.push(t);
+      } else {
+        map.set(oid, [t]);
+      }
+    }
+    return map;
+  }, [ticketsList]);
 
-  const paidUnissuedCount = useMemo(
-    () => paymentTxs.filter((tx) => tx.status === 'PAYMENT_SUCCESSFUL' && !tx.ticketsIssued).length,
-    [paymentTxs],
+  const isOrderTicketGenerated = useCallback(
+    (tx: PaymentTransactionRecord) =>
+      Boolean(tx.ticketsIssued) ||
+      tx.ticketGenerationStatus === 'ISSUED' ||
+      (Array.isArray(tx.issuedTicketIds) && tx.issuedTicketIds.length > 0) ||
+      ticketsByOrderId.has(tx.orderId),
+    [ticketsByOrderId],
   );
+
+  const isOrderPaymentVerified = useCallback(
+    (tx: PaymentTransactionRecord) =>
+      tx.status === 'PAYMENT_SUCCESSFUL' &&
+      (Boolean(tx.gatewayVerifiedSig) ||
+        Boolean(tx.verifiedByAdmin) ||
+        Boolean(tx.paymentConfirmedAtIso) ||
+        Boolean(tx.utrNumber) ||
+        Boolean(tx.gatewayPaymentId)),
+    [],
+  );
+
+  const unissuedPaymentCandidates = useMemo(
+    () =>
+      paymentTxs.filter(
+        (tx) => isOrderPaymentVerified(tx) && !isOrderTicketGenerated(tx),
+      ),
+    [isOrderPaymentVerified, isOrderTicketGenerated, paymentTxs],
+  );
+
+  const paidUnissuedCount = unissuedPaymentCandidates.length;
 
   const paidAwaitingApprovalTxs = useMemo(() => {
     const q = approvalSearch.trim().toLowerCase();
     return paymentTxs.filter((tx) => {
-      if (tx.status !== 'PAYMENT_SUCCESSFUL' || tx.ticketsIssued) return false;
+      if (!isOrderPaymentVerified(tx) || isOrderTicketGenerated(tx)) return false;
       if (!q) return true;
       const u = userMapByUid.get(tx.userId);
       const hay = [
@@ -1318,33 +1365,47 @@ export default function SuperAdminPage() {
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [approvalSearch, paymentTxs, userMapByUid]);
+  }, [approvalSearch, isOrderPaymentVerified, isOrderTicketGenerated, paymentTxs, userMapByUid]);
 
-  const openPendingGatewayTxs = useMemo(() => {
+  const issuedPaidTxs = useMemo(() => {
     const q = approvalSearch.trim().toLowerCase();
     return paymentTxs.filter((tx) => {
-      if (
-        tx.ticketsIssued ||
-        (tx.status !== 'PAYMENT_PROCESSING' && tx.status !== 'PAYMENT_PENDING')
-      ) {
-        return false;
-      }
+      if (!isOrderTicketGenerated(tx)) return false;
       if (!q) return true;
       const u = userMapByUid.get(tx.userId);
+      const linkedTickets = ticketsByOrderId.get(tx.orderId) || [];
       const hay = [
         tx.orderId,
         tx.displayName,
         tx.userId,
         tx.drawName,
+        tx.drawId,
         tx.utrNumber || '',
+        tx.gatewayPaymentId || '',
+        ...(tx.issuedTicketIds || []),
+        ...linkedTickets.map((t) => `${t.ticketId} ${t.ticketNumber || ''}`),
         u?.priv?.email || '',
         u?.priv?.mobileNumber || '',
+        u?.priv?.fullName || '',
       ]
         .join(' ')
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [approvalSearch, paymentTxs, userMapByUid]);
+  }, [approvalSearch, isOrderTicketGenerated, paymentTxs, ticketsByOrderId, userMapByUid]);
+
+  const pendingOrCancelledOrderCount = useMemo(
+    () =>
+      paymentTxs.filter(
+        (tx) =>
+          !isOrderTicketGenerated(tx) &&
+          (tx.status === 'PAYMENT_PENDING' ||
+            tx.status === 'PAYMENT_PROCESSING' ||
+            tx.status === 'PAYMENT_CANCELLED' ||
+            tx.status === 'PAYMENT_FAILED'),
+      ).length,
+    [isOrderTicketGenerated, paymentTxs],
+  );
 
   const handleToggleAutoApprove = useCallback(async () => {
     if (!user || autoApproveBusy) return;
@@ -1494,8 +1555,8 @@ export default function SuperAdminPage() {
     }
     const paidQueue = paymentTxs.filter(
       (tx) =>
-        tx.status === 'PAYMENT_SUCCESSFUL' &&
-        !tx.ticketsIssued &&
+        isOrderPaymentVerified(tx) &&
+        !isOrderTicketGenerated(tx) &&
         !autoIssuedPaidOrdersRef.current.has(tx.orderId),
     );
     if (paidQueue.length === 0) return;
@@ -1562,6 +1623,8 @@ export default function SuperAdminPage() {
     authReady,
     autoApproveEnabled,
     isAdmin,
+    isOrderPaymentVerified,
+    isOrderTicketGenerated,
     loadAdminDatasets,
     passcodeUnlocked,
     paymentTxs,
@@ -2010,8 +2073,10 @@ export default function SuperAdminPage() {
     const activeDraws = draws.filter((d) => d.status === 'ACTIVE').length;
     const completedDraws = draws.filter((d) => d.status === 'COMPLETED').length;
 
-    const now = new Date();
-    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    const now = nowMs > 0 ? new Date(nowMs) : null;
+    const todayStart = now
+      ? new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+      : 0;
     const yesterdayStart = todayStart - 24 * 60 * 60 * 1000;
     const tomorrowStart = todayStart + 24 * 60 * 60 * 1000;
 
@@ -2036,7 +2101,7 @@ export default function SuperAdminPage() {
       drawSalesMap[t.drawId].revenue += price;
 
       const entryTime = parseFirestoreTimestamp(t.entryDate)?.getTime() ?? null;
-      if (entryTime !== null) {
+      if (now && entryTime !== null) {
         if (entryTime >= todayStart && entryTime < tomorrowStart) {
           soldTodayCount += 1;
           soldTodayRevenue += price;
@@ -2063,7 +2128,7 @@ export default function SuperAdminPage() {
       activeDraws,
       completedDraws,
     };
-  }, [usersList, ticketsList, draws]);
+  }, [usersList, ticketsList, draws, nowMs]);
 
   return (
     <>
@@ -2769,27 +2834,29 @@ export default function SuperAdminPage() {
                     {/* Counters & Search */}
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                       <div className="rounded-xl border border-amber-500/35 bg-amber-950/20 p-3.5">
-                        <p className="text-[11px] text-amber-200">Paid &amp; Waiting Approval</p>
+                        <p className="text-[11px] text-amber-200">Verified Paid · Awaiting Approval</p>
                         <p className="font-mono-tabular mt-1 text-2xl font-bold text-amber-300">
                           {paidUnissuedCount}
                         </p>
                       </div>
-                      <div className="rounded-xl border border-white/15 bg-black/45 p-3.5">
-                        <p className="text-[11px] text-[#a8a49c]">Open / Pending PayQ Sync</p>
-                        <p className="font-mono-tabular mt-1 text-2xl font-bold text-[#f3f1eb]">
-                          {openPendingGatewayTxs.length}
-                        </p>
-                      </div>
                       <div className="rounded-xl border border-emerald-500/35 bg-emerald-950/20 p-3.5">
-                        <p className="text-[11px] text-emerald-200">Total Approved &amp; Issued</p>
+                        <p className="text-[11px] text-emerald-200">Tickets Generated (Approved)</p>
                         <p className="font-mono-tabular mt-1 text-2xl font-bold text-emerald-300">
-                          {
-                            paymentTxs.filter(
-                              (t) => t.status === 'PAYMENT_SUCCESSFUL' && t.ticketsIssued,
-                            ).length
-                          }
+                          {paymentTxs.filter((t) => isOrderTicketGenerated(t)).length}
                         </p>
                       </div>
+                      <button
+                        type="button"
+                        onClick={() => setActiveModule('payments')}
+                        className="rounded-xl border border-white/15 bg-black/45 p-3.5 text-left transition-colors hover:border-[#d4af37]/50"
+                      >
+                        <p className="text-[11px] text-[#a8a49c]">
+                          Pending / Cancelled (Payments Tab)
+                        </p>
+                        <p className="font-mono-tabular mt-1 text-2xl font-bold text-[#f3f1eb]">
+                          {pendingOrCancelledOrderCount}
+                        </p>
+                      </button>
                     </div>
 
                     <div className="relative">
@@ -2798,7 +2865,7 @@ export default function SuperAdminPage() {
                         type="text"
                         value={approvalSearch}
                         onChange={(e) => setApprovalSearch(e.target.value)}
-                        placeholder="Search by user name, email, mobile, Order ID, UTR, or draw..."
+                        placeholder="Search by user name, email, mobile, Order ID, Ticket ID, UTR, or draw..."
                         className="w-full rounded-xl border border-white/15 bg-black/50 py-2.5 pl-9 pr-3 text-xs text-[#f3f1eb]"
                       />
                     </div>
@@ -2812,7 +2879,7 @@ export default function SuperAdminPage() {
                           1. Verified Paid Orders Awaiting Approval ({paidAwaitingApprovalTxs.length})
                         </h2>
                         <p className="mt-0.5 text-xs text-[#a8a49c]">
-                          Click a customer&apos;s photo to inspect their full profile, ticket numbers, and draws. Click Approve &amp; Generate Ticket to issue their ticket(s).
+                          Only orders with verified payments appear here (pending &amp; cancelled orders are excluded). Approved orders automatically move into Tickets Generated below.
                         </p>
                       </div>
                     </div>
@@ -2920,36 +2987,52 @@ export default function SuperAdminPage() {
                     </div>
                   </div>
 
-                  {/* Open / Processing PayQ Orders Ready to Sync */}
+                  {/* Approved & Tickets Generated Section */}
                   <div className="gold-border-surface rounded-2xl p-5 sm:p-6">
-                    <h2 className="font-display text-lg font-bold text-[#f3f1eb]">
-                      2. Open / Pending PayQ Payments ({openPendingGatewayTxs.length})
-                    </h2>
-                    <p className="mt-0.5 text-xs text-[#a8a49c]">
-                      Orders still awaiting PayQ confirmation. Click Sync PayQ to verify payment and move completed payments into the approval list above.
-                    </p>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h2 className="font-display text-lg font-bold text-[#f3f1eb]">
+                          2. Tickets Generated ({issuedPaidTxs.length})
+                        </h2>
+                        <p className="mt-0.5 text-xs text-[#a8a49c]">
+                          Orders approved and issued move here automatically with their generated Ticket IDs.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setActiveModule('tickets')}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-950/30 px-3 py-1.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-950/50"
+                      >
+                        <Ticket className="h-3.5 w-3.5" />
+                        <span>Open Full Ticket Ledger</span>
+                      </button>
+                    </div>
                     <div className="mt-4 space-y-3">
-                      {openPendingGatewayTxs.length === 0 ? (
+                      {issuedPaidTxs.length === 0 ? (
                         <div className="rounded-xl border border-white/10 bg-black/40 p-5 text-center text-xs text-[#8d8980]">
-                          No open pending PayQ orders right now.
+                          No generated tickets recorded yet.
                         </div>
                       ) : (
-                        openPendingGatewayTxs.slice(0, 25).map((tx) => {
+                        issuedPaidTxs.slice(0, 40).map((tx) => {
                           const userEntry = userMapByUid.get(tx.userId);
                           const photoUrl = userEntry?.pub.photoUrl;
                           const fullName = userEntry?.priv?.fullName || tx.displayName;
-                          const isBusy = txBusyId === tx.orderId;
+                          const linkedTickets = ticketsByOrderId.get(tx.orderId) || [];
+                          const ticketIdsDisplay =
+                            tx.issuedTicketIds && tx.issuedTicketIds.length > 0
+                              ? tx.issuedTicketIds
+                              : linkedTickets.map((t) => t.ticketNumber || t.ticketId);
                           return (
                             <div
                               key={tx.orderId}
-                              className="flex flex-col justify-between gap-3 rounded-xl border border-white/10 bg-black/45 p-4 text-xs sm:flex-row sm:items-center"
+                              className="flex flex-col justify-between gap-3 rounded-xl border border-emerald-500/30 bg-black/45 p-4 text-xs sm:flex-row sm:items-center"
                             >
                               <div className="flex min-w-0 items-center gap-3">
                                 <button
                                   type="button"
                                   onClick={() => openUserDetailByUid(tx.userId, fullName)}
                                   title="Click user photo for full profile & ticket breakdown"
-                                  className="h-10 w-10 shrink-0 overflow-hidden rounded-full border border-[#d4af37]/50 bg-[#141418] hover:ring-2 hover:ring-[#d4af37]"
+                                  className="h-10 w-10 shrink-0 overflow-hidden rounded-full border border-emerald-400/50 bg-[#141418] hover:ring-2 hover:ring-[#d4af37]"
                                 >
                                   {photoUrl ? (
                                     <img
@@ -2958,7 +3041,7 @@ export default function SuperAdminPage() {
                                       className="h-full w-full object-cover"
                                     />
                                   ) : (
-                                    <div className="flex h-full w-full items-center justify-center text-[#a8a49c]">
+                                    <div className="flex h-full w-full items-center justify-center text-emerald-300">
                                       <UserIcon className="h-4 w-4" />
                                     </div>
                                   )}
@@ -2968,17 +3051,23 @@ export default function SuperAdminPage() {
                                     <span className="font-mono-tabular font-bold text-[#f3d27a]">
                                       {tx.orderId}
                                     </span>
-                                    <span className="inline-flex items-center gap-1 rounded border border-white/15 bg-white/5 px-2 py-0.5 text-[10px] text-[#c9c5bc]">
-                                      <Clock className="h-3 w-3" />
-                                      {tx.status}
+                                    <span className="inline-flex items-center gap-1 rounded border border-emerald-500/45 bg-emerald-950/40 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
+                                      <CheckCircle2 className="h-3 w-3" />
+                                      TICKETS GENERATED
                                     </span>
                                   </div>
                                   <p className="mt-0.5 truncate text-[#f3f1eb]">
                                     {fullName} · {tx.drawName} · {tx.quantity} Ticket
                                     {tx.quantity > 1 ? 's' : ''} · ₹{tx.amount}
                                   </p>
+                                  <p className="font-mono-tabular text-[11px] text-emerald-300">
+                                    Tickets:{' '}
+                                    {ticketIdsDisplay.length > 0
+                                      ? ticketIdsDisplay.join(', ')
+                                      : 'Issued'}
+                                  </p>
                                   <p className="font-mono-tabular text-[11px] text-[#8d8980]">
-                                    UTR: {tx.utrNumber || 'Not submitted'} · Created: {tx.createdAtIso}
+                                    UTR / Ref: {tx.utrNumber || tx.gatewayPaymentId || tx.gatewayOrderId || 'Verified'}
                                   </p>
                                 </div>
                               </div>
@@ -2986,20 +3075,22 @@ export default function SuperAdminPage() {
                               <div className="flex flex-wrap items-center gap-2 shrink-0">
                                 <button
                                   type="button"
-                                  disabled={isBusy}
-                                  onClick={() => void handleAdminReconcileOrder(tx)}
-                                  className="inline-flex items-center gap-1 rounded-lg border border-[#d4af37]/45 bg-[#d4af37]/10 px-3 py-1.5 text-[11px] font-semibold text-[#f3d27a] hover:bg-[#d4af37]/20 disabled:opacity-50"
+                                  onClick={() => openUserDetailByUid(tx.userId, fullName)}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-[11px] font-semibold text-[#f3f1eb] hover:border-[#d4af37]/50"
                                 >
-                                  <RefreshCw className={`h-3 w-3 ${isBusy ? 'animate-spin' : ''}`} />
-                                  <span>Sync PayQ</span>
+                                  <Eye className="h-3.5 w-3.5" />
+                                  <span>User &amp; Tickets</span>
                                 </button>
                                 <button
                                   type="button"
-                                  disabled={isBusy}
-                                  onClick={() => void handleAdminApproveOrder(tx)}
-                                  className="gold-cta-btn rounded-lg px-3 py-1.5 text-[11px] font-semibold disabled:opacity-50"
+                                  onClick={() => {
+                                    setTicketSearch(tx.orderId);
+                                    setActiveModule('tickets');
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/45 bg-emerald-950/35 px-3 py-1.5 text-[11px] font-semibold text-emerald-200 hover:bg-emerald-950/55"
                                 >
-                                  Manual Approve &amp; Issue
+                                  <Ticket className="h-3.5 w-3.5" />
+                                  <span>View Ticket</span>
                                 </button>
                               </div>
                             </div>
@@ -5465,8 +5556,8 @@ export default function SuperAdminPage() {
                         <p className="mt-2 break-all text-[11px] text-[#a8a49c]">
                           PayQ Webhook URL:{' '}
                           <span className="font-mono text-[#f3d27a]">
-                            {typeof window !== 'undefined'
-                              ? `${window.location.origin}/api/payments/webhook`
+                            {clientOrigin
+                              ? `${clientOrigin}/api/payments/webhook`
                               : '/api/payments/webhook'}
                           </span>
                         </p>

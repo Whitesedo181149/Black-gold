@@ -158,10 +158,8 @@ class PlatformErrorBoundary extends Component<
 export function PlatformProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
-  const [isOnline, setIsOnline] = useState(
-    () => (typeof navigator !== 'undefined' ? navigator.onLine : true),
-  );
-  const [currentSessionId] = useState(() => getOrCreateBrowserSessionId());
+  const [isOnline, setIsOnline] = useState(true);
+  const [currentSessionId, setCurrentSessionId] = useState('ssr-session');
   const [sessionRevokedNotice, setSessionRevokedNotice] = useState(false);
   const [isEmailVerified, setIsEmailVerified] = useState(false);
   const [publicUser, setPublicUser] = useState<UserPublic | null>(null);
@@ -206,6 +204,8 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
 
         const email = firebaseUser.email || '';
         const displayName = firebaseUser.displayName || email.split('@')[0] || 'Participant';
+        const activeSessionId =
+          currentSessionId === 'ssr-session' ? getOrCreateBrowserSessionId() : currentSessionId;
         const [docs, adminFlag, sessionRec] = await Promise.all([
           ensureUserDocuments(
             firebaseUser.uid,
@@ -217,7 +217,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
           verified ? checkIsAdminUser(firebaseUser.uid, email) : Promise.resolve(false),
           registerOrTouchUserSession(
             firebaseUser.uid,
-            currentSessionId,
+            activeSessionId,
             getFriendlyDeviceLabel(),
             typeof navigator !== 'undefined' ? navigator.userAgent : '',
           ),
@@ -250,6 +250,15 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
+    const syncBrowserTimer = setTimeout(() => {
+      if (typeof navigator !== 'undefined') {
+        setIsOnline(navigator.onLine);
+      }
+      const sid = getOrCreateBrowserSessionId();
+      if (sid !== 'ssr-session') {
+        setCurrentSessionId(sid);
+      }
+    }, 0);
     const onOnline = () => {
       setIsOnline(true);
       if (auth.currentUser) {
@@ -260,6 +269,7 @@ export function PlatformProvider({ children }: { children: React.ReactNode }) {
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
     return () => {
+      clearTimeout(syncBrowserTimer);
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
     };

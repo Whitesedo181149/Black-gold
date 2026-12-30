@@ -16,7 +16,6 @@ import {
   readStr,
   writeFirestoreDocWithToken,
 } from '@/lib/firestore-rest';
-import { getServerToken } from '@/lib/server-token';
 import {
   getPaymentGatewayConfig,
   getServerPaymentConfirmation,
@@ -127,8 +126,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const serverToken = await getServerToken();
-    const fsMatches = await queryPaymentTxByUtr(utrNumber, serverToken);
+    const fsMatches = await queryPaymentTxByUtr(utrNumber, bearerToken);
     if (fsMatches.some((id) => id !== orderId)) {
       recordSecurityAlert(
         'PAYMENT_ANOMALY',
@@ -221,10 +219,13 @@ export async function POST(req: NextRequest) {
         ...(resolvedGatewayOrderId ? { gatewayOrderId: resolvedGatewayOrderId } : {}),
         ...(gatewayPaymentId ? { gatewayPaymentId } : {}),
         ...(gatewayVerifiedSig ? { gatewayVerifiedSig } : {}),
+        ...(webhookConfirmed
+          ? { ticketGenerationStatus: 'PENDING', paymentConfirmedAtIso: nowIso }
+          : {}),
         paymentSignature,
         updatedAtIso: nowIso,
       },
-      serverToken,
+      bearerToken,
       { mode: 'merge', timestamps: ['updatedAt'] },
     );
 

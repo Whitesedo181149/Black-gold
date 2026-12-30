@@ -356,6 +356,101 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidBatchEntryAfterDraw(entryPath, delta) {
+      return existsAfter(entryPath)
+        && getAfter(entryPath).data.userId == request.auth.uid
+        && getAfter(entryPath).data.drawId == incoming().drawId
+        && getAfter(entryPath).data.ticketCount is int
+        && getAfter(entryPath).data.ticketCount >= delta
+        && getAfter(entryPath).data.ticketCount <= 10
+        && getAfter(entryPath).data.lastBatchTickets is list
+        && getAfter(entryPath).data.lastBatchTickets.size() == delta;
+    }
+
+    function isValidUserBatchDrawUpdate(drawId) {
+      return isVerifiedUser()
+        && existing().status == 'ACTIVE'
+        && incoming().currentEntries > existing().currentEntries
+        && (incoming().currentEntries - existing().currentEntries) >= 1
+        && (incoming().currentEntries - existing().currentEntries) <= 10
+        && incoming().currentEntries <= existing().maxEntries
+        && incoming().diff(existing()).affectedKeys().hasOnly(['currentEntries', 'status', 'lockedAt', 'countdownEndsAtMs', 'updatedAt'])
+        && (
+          (incoming().currentEntries == existing().maxEntries && incoming().status == 'RESULT_PENDING') ||
+          (incoming().currentEntries < existing().maxEntries && incoming().status == 'ACTIVE')
+        )
+        && isValidBatchEntryAfterDraw(/databases/$(database)/documents/demonstrationEntries/$(drawId + '_' + request.auth.uid), incoming().currentEntries - existing().currentEntries);
+    }
+
+    function isValidPaidEntryOrderCheck(txPath, drawId, delta) {
+      return exists(txPath)
+        && get(txPath).data.userId == request.auth.uid
+        && get(txPath).data.drawId == drawId
+        && get(txPath).data.quantity == delta
+        && get(txPath).data.status == 'PAYMENT_SUCCESSFUL'
+        && get(txPath).data.ticketsIssued == false
+        && existsAfter(txPath)
+        && getAfter(txPath).data.ticketsIssued == true;
+    }
+
+    function isValidDrawAndPaymentForEntry(drawPath, delta) {
+      return exists(drawPath)
+        && existsAfter(drawPath)
+        && get(drawPath).data.status == 'ACTIVE'
+        && getAfter(drawPath).data.currentEntries == get(drawPath).data.currentEntries + delta
+        && (
+          !('ticketPrice' in get(drawPath).data) ||
+          get(drawPath).data.ticketPrice <= 0 ||
+          ('lastOrderId' in incoming() && isValidPaidEntryOrderCheck(/databases/$(database)/documents/paymentTransactions/$(incoming().lastOrderId), incoming().drawId, delta))
+        );
+    }
+
+    function isValidUserBatchEntryDelta(delta) {
+      return delta is int
+        && delta >= 1
+        && delta <= 10
+        && incoming().lastBatchTickets is list
+        && incoming().lastBatchTickets.size() == delta
+        && incoming().ticketId == incoming().lastBatchTickets[0]
+        && existsAfter(/databases/$(database)/documents/tickets/$(incoming().lastBatchTickets[0]))
+        && isValidDrawAndPaymentForEntry(/databases/$(database)/documents/demonstrationDraws/$(incoming().drawId), delta);
+    }
+
+    function isValidUserEntryCreate() {
+      return isVerifiedUser()
+        && incoming().userId == request.auth.uid
+        && incoming().ticketCount is int
+        && incoming().ticketCount >= 1
+        && incoming().ticketCount <= 10
+        && isValidUserBatchEntryDelta(incoming().ticketCount);
+    }
+
+    function isValidUserBatchEntryUpdate() {
+      return isVerifiedUser()
+        && existing().userId == request.auth.uid
+        && incoming().userId == existing().userId
+        && incoming().drawId == existing().drawId
+        && incoming().entryId == existing().entryId
+        && (incoming().createdAt == existing().createdAt || (!('createdAt' in existing()) && incoming().createdAt == request.time))
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['ticketId', 'displayName', 'ticketCount', 'lastBatchTickets', 'lastOrderId', 'createdAt', 'updatedAt'])
+        && incoming().ticketCount is int
+        && incoming().ticketCount <= 10
+        && (
+          ('ticketCount' in existing() && existing().ticketCount is int && existing().ticketCount >= 1)
+            ? isValidUserBatchEntryDelta(incoming().ticketCount - existing().ticketCount)
+            : isValidUserBatchEntryDelta(incoming().ticketCount - 1)
+        );
+    }
+
+    function isValidUserTicketEntrySync() {
+      return isVerifiedUser()
+        && existsAfter(/databases/$(database)/documents/demonstrationEntries/$(incoming().drawId + '_' + request.auth.uid))
+        && getAfter(/databases/$(database)/documents/demonstrationEntries/$(incoming().drawId + '_' + request.auth.uid)).data.userId == request.auth.uid
+        && getAfter(/databases/$(database)/documents/demonstrationEntries/$(incoming().drawId + '_' + request.auth.uid)).data.drawId == incoming().drawId
+        && incoming().ticketId in getAfter(/databases/$(database)/documents/demonstrationEntries/$(incoming().drawId + '_' + request.auth.uid)).data.lastBatchTickets;
+    }
+
     // --- Collection Rules ---
 
     // Startup connection check document
@@ -510,11 +605,11 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
       allow update: if isValidId(drawId)
-        && isAdmin()
         && isValidDraw(incoming())
         && incoming().drawId == existing().drawId
         && (incoming().createdAt == existing().createdAt || (!('createdAt' in existing()) && incoming().createdAt == request.time))
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (isValidUserBatchDrawUpdate(drawId) || isAdmin());
       allow delete: if isValidId(drawId) && isAdmin();
     }
 
@@ -529,7 +624,6 @@ service cloud.firestore {
       );
       allow list: if (isVerifiedUser() && resource.data.userId == request.auth.uid) || isAdmin();
       allow create: if isValidEntryId(entryId)
-        && isAdmin()
         && isValidEntry(incoming())
         && incoming().entryId == entryId
         && entryId == (incoming().drawId + '_' + incoming().userId)
@@ -542,10 +636,13 @@ service cloud.firestore {
         && incoming().lastBatchTickets.size() >= 1
         && incoming().lastBatchTickets.size() <= 10
         && incoming().ticketId == incoming().lastBatchTickets[0]
-        && exists(/databases/$(database)/documents/demonstrationDraws/$(incoming().drawId));
+        && (
+          isValidUserEntryCreate() ||
+          (isAdmin() && exists(/databases/$(database)/documents/demonstrationDraws/$(incoming().drawId)))
+        );
       allow update: if isValidEntryId(entryId)
-        && isAdmin()
-        && isValidEntry(incoming());
+        && isValidEntry(incoming())
+        && (isValidUserBatchEntryUpdate() || isAdmin());
       allow delete: if isValidEntryId(entryId) && isAdmin();
     }
 
@@ -554,13 +651,14 @@ service cloud.firestore {
       allow get: if isValidId(ticketId) && (isAdmin() || (isVerifiedUser() && resource != null && existing().userId == request.auth.uid));
       allow list: if (isVerifiedUser() && resource.data.userId == request.auth.uid) || isAdmin();
       allow create: if isValidId(ticketId)
-        && isAdmin()
         && isValidTicket(incoming())
         && incoming().ticketId == ticketId
+        && ((isVerifiedUser() && incoming().userId == request.auth.uid) || isAdmin())
         && incoming().ticketStatus == 'ACTIVE'
         && incoming().resultStatus == 'PENDING'
         && incoming().entryDate == request.time
-        && (!('createdAt' in incoming()) || incoming().createdAt == request.time);
+        && (!('createdAt' in incoming()) || incoming().createdAt == request.time)
+        && (isAdmin() || isValidUserTicketEntrySync());
       allow update: if isValidId(ticketId)
         && isAdmin()
         && isValidTicket(incoming())
@@ -659,18 +757,20 @@ service cloud.firestore {
 
     // Atomic Sequential Ticket Counter
     match /counters/{counterId} {
-      allow get: if isValidId(counterId) && isAdmin();
+      allow get: if isValidId(counterId) && isVerifiedUser();
       allow list: if isAdmin();
       allow create: if isValidId(counterId)
-        && isAdmin()
+        && isVerifiedUser()
         && incoming().keys().hasOnly(['count'])
         && incoming().count is int
-        && incoming().count >= 1;
+        && incoming().count >= 1
+        && (isAdmin() || incoming().count <= 10);
       allow update: if isValidId(counterId)
-        && isAdmin()
+        && isVerifiedUser()
         && incoming().diff(existing()).affectedKeys().hasOnly(['count'])
         && incoming().count is int
-        && incoming().count > existing().count;
+        && incoming().count > existing().count
+        && (isAdmin() || (incoming().count - existing().count) <= 10);
       allow delete: if false;
     }
 
@@ -679,15 +779,15 @@ service cloud.firestore {
       allow get: if isValidId(orderId) && (isAdmin() || (isVerifiedUser() && resource != null && existing().userId == request.auth.uid));
       allow list: if (isVerifiedUser() && resource.data.userId == request.auth.uid) || isAdmin();
       allow create: if isValidId(orderId)
-        && isAdmin()
+        && isVerifiedUser()
         && isValidPaymentTransaction(incoming())
         && incoming().orderId == orderId
         && incoming().status == 'PAYMENT_PENDING'
         && incoming().ticketsIssued == false
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (incoming().userId == request.auth.uid || isAdmin());
       allow update: if isValidId(orderId)
-        && isAdmin()
         && isValidPaymentTransaction(incoming())
         && incoming().orderId == existing().orderId
         && incoming().userId == existing().userId
@@ -699,7 +799,30 @@ service cloud.firestore {
         && incoming().expiresAtMs == existing().expiresAtMs
         && incoming().createdAtIso == existing().createdAtIso
         && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            isVerifiedUser()
+            && existing().userId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'utrNumber', 'upiApp', 'gatewayOrderId', 'gatewayPaymentId',
+              'paymentSignature', 'gatewayVerifiedSig', 'failureReason', 'cancelledAtIso',
+              'paymentConfirmedAtIso', 'ticketGenerationStatus', 'ticketErrorReason',
+              'escalatedToAdmin', 'ticketsIssued', 'issuedTicketIds',
+              'updatedAtIso', 'updatedAt'
+            ])
+            && !(incoming().status in ['REFUND_INITIATED', 'REFUND_COMPLETED', 'REFUND_FAILED'])
+            && (
+              existing().status in ['PAYMENT_PENDING', 'PAYMENT_PROCESSING'] ||
+              (existing().status == 'PAYMENT_SUCCESSFUL' && incoming().status == 'PAYMENT_SUCCESSFUL')
+            )
+            && (
+              incoming().ticketsIssued == existing().ticketsIssued ||
+              (existing().ticketsIssued == false && incoming().ticketsIssued == true && incoming().status == 'PAYMENT_SUCCESSFUL')
+            )
+          )
+        );
       allow delete: if isValidId(orderId) && isAdmin();
     }
   }

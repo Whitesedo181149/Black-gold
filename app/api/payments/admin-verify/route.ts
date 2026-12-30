@@ -15,7 +15,6 @@ import {
   readStr,
   writeFirestoreDocWithToken,
 } from '@/lib/firestore-rest';
-import { getServerToken } from '@/lib/server-token';
 import {
   recordServerPaymentConfirmation,
   reserveUtrForOrder,
@@ -79,8 +78,6 @@ export async function POST(req: NextRequest) {
     const ticketsIssued = readBool(f.ticketsIssued);
     const nowIso = new Date().toISOString();
 
-    const serverToken = await getServerToken();
-
     if (action === 'REJECT') {
       if (ticketsIssued) {
         return finish(
@@ -98,7 +95,7 @@ export async function POST(req: NextRequest) {
           escalatedToAdmin: false,
           updatedAtIso: nowIso,
         },
-        serverToken,
+        bearerToken,
         { mode: 'merge', timestamps: ['updatedAt'] },
       );
       if (!patchRes.ok) {
@@ -121,7 +118,7 @@ export async function POST(req: NextRequest) {
           409,
         );
       }
-      const fsMatches = await queryPaymentTxByUtr(finalUtr, serverToken);
+      const fsMatches = await queryPaymentTxByUtr(finalUtr, bearerToken);
       if (fsMatches.some((id) => id !== orderId)) {
         return finish(
           { error: `UTR ${finalUtr} is already associated with another payment order in Firestore.` },
@@ -160,7 +157,7 @@ export async function POST(req: NextRequest) {
         failureReason: '',
         updatedAtIso: nowIso,
       },
-      serverToken,
+      bearerToken,
       { mode: 'merge', timestamps: ['updatedAt'] },
     );
 

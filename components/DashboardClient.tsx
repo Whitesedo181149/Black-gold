@@ -129,6 +129,7 @@ function formatTicketDateLabel(entryDate: unknown): string {
   }
   if (!d || Number.isNaN(d.getTime())) return 'Instant Issue';
   return d.toLocaleString('en-IN', {
+    timeZone: 'Asia/Kolkata',
     day: '2-digit',
     month: 'short',
     year: 'numeric',

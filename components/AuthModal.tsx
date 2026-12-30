@@ -142,7 +142,7 @@ function AuthModalContent() {
   const inFlightSubmitRef = useRef(false);
 
   // Sign-In / Registration / Reset fields (survive browser refresh safely via sessionStorage)
-  const [loginEmail, setLoginEmail] = useState(() => readTransientSessionValue('bg_auth_login_email'));
+  const [loginEmail, setLoginEmail] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [loginLockout, setLoginLockout] = useState<{
     locked: boolean;
@@ -150,9 +150,9 @@ function AuthModalContent() {
     remainingAttempts: number;
     lockedUntilMs: number;
   } | null>(null);
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  const [regFullName, setRegFullName] = useState(() => readTransientSessionValue('bg_auth_reg_name'));
-  const [regEmail, setRegEmail] = useState(() => readTransientSessionValue('bg_auth_reg_email'));
+  const [nowMs, setNowMs] = useState(0);
+  const [regFullName, setRegFullName] = useState('');
+  const [regEmail, setRegEmail] = useState('');
   const [regPassword, setRegPassword] = useState('');
   const [regConfirmPassword, setRegConfirmPassword] = useState('');
   const [resetEmail, setResetEmail] = useState('');
@@ -218,6 +218,19 @@ function AuthModalContent() {
   const bankIfscCode = bankEdits.bankIfscCode ?? privateProfile?.bankIfscCode ?? '';
   const bankName = bankEdits.bankName ?? privateProfile?.bankName ?? '';
   const bankBranch = bankEdits.bankBranch ?? privateProfile?.bankBranch ?? '';
+
+  useEffect(() => {
+    const syncTimer = setTimeout(() => {
+      setNowMs(Date.now());
+      const savedLoginEmail = readTransientSessionValue('bg_auth_login_email');
+      if (savedLoginEmail) setLoginEmail((prev) => prev || savedLoginEmail);
+      const savedRegName = readTransientSessionValue('bg_auth_reg_name');
+      if (savedRegName) setRegFullName((prev) => prev || savedRegName);
+      const savedRegEmail = readTransientSessionValue('bg_auth_reg_email');
+      if (savedRegEmail) setRegEmail((prev) => prev || savedRegEmail);
+    }, 0);
+    return () => clearTimeout(syncTimer);
+  }, []);
 
   useEffect(() => {
     if (cooldownLeft <= 0) return;
